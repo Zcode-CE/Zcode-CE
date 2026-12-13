@@ -1,9 +1,3 @@
-# ZCode-CE 持续集成：类型检查 / Lint / 测试 / 格式 / 架构检查
-#
-# 本文件已在真实 GitHub runner 上验证并持续运行（CI / Release 两个 workflow 均为 active）。
-# 注意：不要在此处写死运行次数或版本号 —— 这类值会漂移；需要引用时用 `gh run list` 现取。
-# 首次验证记录与已知问题：.local/archive/21-release/R3b-ci.md
-
 name: CI
 
 on:
@@ -124,57 +118,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
-        run: pnpm typecheck
+      - name: Verify workspace
+        run: pnpm verify:pre-push
 
-      # CLI 各包是独立 tsc 工程，不在根 typecheck 的工程列表里；漏跑会让 shared 与 CLI 镜像
-      # 类型漂移一路绿到 Build check（2026-10-30 曾因此让 build-desktop-agent-cli 长期红）。
-      - name: Typecheck (CLI subtree)
-        run: pnpm typecheck:cli
-
-      - name: Lint
-        run: pnpm lint
-
-      - name: Format check
-        run: pnpm fmt:check
-
-      # 与本地 verify:pre-push 对齐：这两道门禁原先只在本地跑，CI 与 Release 都没有，
-      # 文档/许可漂移可以绿着合并且绿着发版（见 docs/operations/ci.md）。
-      - name: Doc freshness
-        run: node scripts/check-doc-freshness.mjs
-
-      - name: Doc index
-        run: node scripts/check-doc-index.mjs
-
-      - name: Licenses freshness
-        run: pnpm licenses:freshness
-
-      # 为什么必须先构建：exposureGateHttp 等测试断言的是**构建产物**，干净检出没有 dist
-      # 时会显式 skip（且 dist 早于 src 也 skip）⇒ 安全断言在 CI 一次都没跑过。
-      - name: Build server/web/server-cli dist (for dist-dependent tests)
-        run: pnpm --filter @zcode/server --filter @zcode/web --filter @zcode/server-cli build
-
-      - name: Test
-        run: pnpm test
-
-      - name: Architecture check
-        run: pnpm run architecture:check -- --changed
-
-      # 为什么必须有这一步：上面五步都**不解析打包器的模块解析**。
-      # tsc（NodeNext）与 `tsx --test` 按各包 package.json 的 exports 解析，agent bundle 的
-      # esbuild 别名表（apps/zcode-cli/packages/cli/scripts/build.mjs 的 resolveBuildAliases）
-      # 是**手写白名单 + 前缀改写**，只有真跑打包才会走到它。实测过一次完整漂移：
-      # 新增 shared 子路径 @zcode/shared/mcpDisabledTools 漏登记别名 ⇒ 上面五步全绿，
-      # 而 prepare:remote-assets / 桌面 agent 打包 / SEA 三条链同时断（报
-      # `Cannot read directory ".../shared/src/index.ts": not a directory`）。
-      # 这一步把该漂移提前到 PR。
-      #
-      # 先删 dist 再构建是刻意的：不删 dist 会直接打到上一次留下的产物，别名错误因此**看不见**
-      # （本地实测过这种假通过）。代价是一次全量重编译（约 35s）。
-      # 覆盖：7 个 workspace 包的 tsc 产物、esbuild 把 agent bundle 打成 cli/dist/zcode.cjs、
-      # 两个独立 MCP runtime（node-repl-host / browser-use-plugin）的产物校验，
-      # 以及 dev 运行链真正读的那批 stage（与 prepare:remote-assets 前段同一条脚本）。
-      # **它不是发布构建**：更重的平台化 seed / 安装包构建在 release.yml（见 docs/operations/ci.md）。
+      # 源码解析通过不能保证 esbuild 别名正确；清空旧 bundle 后验证实际分发入口。
       - name: Build check (agent bundle)
         run: |
           shopt -s nullglob

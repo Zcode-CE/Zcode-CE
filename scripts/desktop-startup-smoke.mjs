@@ -2,12 +2,10 @@
 /* eslint-disable max-lines -- 冒烟脚本按「启动 → CDP → 断言 → 诊断 → 清理」单文件实现；拆开会把失败诊断拆到多个文件里，反而更难排查。 */
 // 打包版启动冒烟：启动「解包后的发布产物」，用 CDP 断言它真的能起来并完成渲染。
 //
-// 为什么需要它：发布流水线的 build job 只做 install → bundle → upload，从不启动产物；
-// 构建期断言（asar 内容、native 边界、体积审计）全绿 ≠ 打包版能启动。issue #6 就是这种形态：
-// 包能构建、能安装、CI 全绿，但打包版 preload 因外置依赖缺失而失败 ⇒ 窗口在、渲染器不挂载。
+// 构建期检查无法发现 preload 外置依赖缺失导致的窗口白屏，需启动真实产物。
 //
 // 断言（三条都是硬门，任一失败退出码 1）：
-//   1. `window.zcode` 由 preload 通过 contextBridge 暴露（packages/desktop/src/preload/index.ts:231），
+//   1. `window.zcode` 由 preload 通过 contextBridge 暴露，
 //      打包版 preload 加载失败时它不存在 —— 这是「打包缺依赖」最直接的信号；
 //   2. `#root` 有子节点（renderer 真挂载了 React，不是白屏）；
 //   3. 主进程日志出现 `dom-ready fired`（启动链走到了窗口创建）。
@@ -607,12 +605,19 @@ async function main() {
       executable,
       ["--no-sandbox", "--disable-gpu", `--remote-debugging-port=${port}`],
       {
-        // 隔离业务数据与 Electron userData：后者同时决定单实例锁身份，
-        // 不隔离时本机已有的 ZCode-CE 会让本次启动直接退出（second-instance）。
+        // 仅覆盖服务数据根时，真实 HOME 的 setting.json 仍会把启动重定向到用户库。
         env: {
           ...process.env,
+          HOME: dataDir,
+          USERPROFILE: dataDir,
+          ZCODE_DESKTOP_HOME_DIR: dataDir,
           ZCODE_DATA_BASE_DIR: dataDir,
+          ZCODE_HOME: join(dataDir, ".zcode"),
+          ZCODE_SESSION_DB_PATH: join(dataDir, ".zcode", "cli", "db", "db.sqlite"),
+          ZCODE_CREDENTIAL_SECRET: undefined,
+          ZCODE_CREDENTIAL_SECRET_FILE: undefined,
           ZCODE_DESKTOP_USER_DATA_DIR: join(dataDir, "electron-userdata"),
+          ZCODE_DESKTOP_SESSION_DATA_DIR: join(dataDir, "electron-session"),
         },
         stdio: ["ignore", "pipe", "pipe"],
         // Linux/mac 用独立进程组，便于连同 host/agent 子进程一起干净收掉。

@@ -4,20 +4,7 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-/**
- * Release 流水线引用发行包路径的护栏（task-122）。
- *
- * 为什么需要它：release.yml 的 Smoke / Upload / Attach 三步曾写成
- * `dist/zcode/releases/*.tar.gz`，而 build-zcode.mjs 的产物是
- * `dist/zcode/releases/<版本>/zcode-<版本>.tar.gz` —— 中间多一层版本目录。
- * 该 glob 匹配不到任何文件时，bash 默认 nullglob 关闭，会把字面量 `*.tar.gz` 原样传给脚本，
- * tar 报「无法 open」并以 status 2 退出，直接阻断 npm 发布；文档里的同一条命令读者照跑也必失败。
- *
- * 这个护栏把「release.yml 引用的路径」与「build-zcode.mjs 声明的产物布局」对账。
- * 两侧都是现读的，不写第二份布局常量，所以任何一侧改了形状都会红。
- * 它守不住的东西写在文件末尾，别把它当成布局本身的证明。
- */
-
+// 版本目录不可省略：宽泛的 glob 在多版本并存时可能把旧包送去验证或发布。
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const workflowDir = resolve(repoRoot, ".github/workflows");
 const releaseWorkflowPath = resolve(workflowDir, "release.yml");
@@ -133,14 +120,7 @@ function countOccurrences(text, needle) {
   return text.split(needle).length - 1;
 }
 
-test("release.yml 里可执行的 releases 引用必须带版本目录", () => {
-  assertVersionQualified(
-    ".github/workflows/release.yml",
-    readFileSync(releaseWorkflowPath, "utf8"),
-  );
-});
-
-test("其余 workflow 与无头文档的可复现命令同样不得少一层", () => {
+test("所有工作流与无头文档中的 releases 路径都包含版本目录", () => {
   for (const name of readdirSync(workflowDir)) {
     if (!name.endsWith(".yml") && !name.endsWith(".yaml")) continue;
     assertVersionQualified(
