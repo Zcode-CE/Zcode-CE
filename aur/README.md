@@ -20,18 +20,12 @@ Electron 版本耦合给了发行版 —— Electron 大版本升级时应用可
 
 ## 更新流程
 
-发布新版本后：
+只跟随已公开、可下载的稳定版。仓库根版本可能领先公开版本，标签或草稿不能用来计算包地址。
 
-1. 改 `PKGBUILD` 的 `pkgver` / `_upstream_ver` / `_upstream_tag`
-2. 下载新的 `.pkg.tar.zst` 并更新 `sha256sums`
-   ```bash
-   gh release download v<新版本> --repo Zcode-CE/Zcode-CE \
-     --pattern "*linux-x64.pkg.tar.zst" --dir /tmp
-   sha256sum /tmp/*.pkg.tar.zst
-   ```
-3. 重新生成 `.SRCINFO`：`makepkg --printsrcinfo > .SRCINFO`
-4. 本地验证：`makepkg -f`
-5. 推送：`git push aur master`（AUR 的主分支是 `master`）
+1. 在 `aur/` 中将 `PKGBUILD` 的 `_upstream_ver` 改为发行版本（不带 `v`）。标签和 pacman 版本由它生成。
+2. 下载该标签下的 `ZCode-CE-<版本>-linux-x64.pkg.tar.zst`，用 `sha256sum` 计算文件摘要，核对 Release 资产后更新 `sha256sums`。
+3. 运行 `makepkg --printsrcinfo > .SRCINFO` 和 `makepkg --verifysource`，再做本地安装验证。
+4. 只在 AUR 包仓库中提交发布文件并推送到 `master`。
 
 ## 本地验证
 
