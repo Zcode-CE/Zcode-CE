@@ -20,9 +20,9 @@
  *     │◀────── complete(ok,value) ──│  脚本 return
  *     │  engine.complete(value) → settled=completed
  *
- * 失败/取消：run 的裁决归引擎所有。终结失败（脚本抛错 error-complete、子进程崩溃/非零退出、
- * 墙钟超时、子进程行 JSON 解析失败）都调 `engine.fail(error)`（结算 failed + journal failure_json）；
- * abort 信号是唯一的"真取消"，调 `engine.stop(initiator)`（结算 stopped；`signal.reason` 为
+ * 失败/取消：run 的裁决归引擎所有。脚本抛错调 `engine.fail(error)`（errored）；沙箱崩溃、
+ * 超时或协议损坏调 `engine.stop("interrupted", error)`（可恢复）。外部取消调
+ * `engine.stop(initiator)`（结算 stopped；`signal.reason` 为
  * `"model"` 即主代理 TaskStop，`"interrupted"` 即宿主 App 关闭时停下自己拥有的 run，否则算用户）。引擎自身的 run 级失败
  * （reportCap/inputHash/unknownActor）同样经 engine.settled 冒出。harness 侧的 first-wins
  * finalize 只管子进程清理（清 timer、关 stdin、kill child），不自造结算。
@@ -43,7 +43,12 @@ import {
   type WorkflowDriver,
   type WorkflowReportSink,
 } from "@zcode/dynamic-workflow";
-import { type ChildMessage, type ChildPayload, type ResponseMessage } from "./protocol.js";
+import {
+  type ChildMessage,
+  type ChildPayload,
+  malformedChildMessage,
+  type ResponseMessage,
+} from "./protocol.js";
 import { renderChildEntry } from "./child-source.js";
 import { writeChildEntryFile, type HarnessWarning } from "./child-entry-file.js";
 
@@ -82,9 +87,9 @@ export interface RunWorkflowOptions {
   askSpecs: ReadonlyMap<string, AskSpec>;
   /** 注入的 schema 校验器（引擎不 import schema 实现）。 */
   validate: ValidateFn;
-  /** 外部取消信号：中止在飞 ask 并 kill 子进程，run 结算 cancelled。 */
+  /** 外部取消信号：中止在飞 ask 并 kill 子进程，run 结算 stopped。 */
   signal?: AbortSignal;
-  /** 墙钟超时（ms）：到点 kill 子进程，run 结算 failed。缺省不限。 */
+  /** 墙钟超时（ms）：到点 kill 子进程，run 结算 stopped(interrupted)。缺省不限。 */
   timeoutMs?: number;
   /** 子进程堆上限（MB），映射为 `--max-old-space-size`。缺省 256。 */
   maxOldSpaceSizeMb?: number;
@@ -317,13 +322,12 @@ function bridge(deps: BridgeDeps): Promise<RunSettlement> {
       if (timer !== undefined) clearTimeout(timer);
       if (signal !== undefined) signal.removeEventListener("abort", onAbort);
       reader?.close();
+      child.stdin?.destroy();
       if (child.exitCode === null && child.signalCode === null) child.kill();
       resolve(settlement);
     };
 
-    // 终结失败（脚本抛错 / 子进程崩溃 / 超时 / 协议损坏）都是 run 失败：交给引擎的公有 fail()，
-    // 由它 first-wins 结算、driver 侧取消在飞 ask、journal 记 failed + failure_json——run 的裁决
-    // 归引擎所有，journal 与调用方看到的结果不分叉。子进程清理由 finalize（经 engine.settled）负责。
+    // 脚本自身失败：由引擎裁决 errored 并落 journal。子进程清理由 finalize 统一负责。
     const failRun = (error: WorkflowError): void => {
       if (finalized) return;
       engine.fail(error);
@@ -331,6 +335,8 @@ function bridge(deps: BridgeDeps): Promise<RunSettlement> {
     // 宿主侧故障（沙箱崩溃 / 超时 / 协议损坏）：stopped(interrupted)，可 resume。
     const interruptRun = (message: string, cause?: unknown): void => {
       if (finalized) return;
+      // readline 可能在 finalize 微任务之前继续派发同一批里的行，坏帧之后立即停止接收。
+      reader?.off("line", onLine);
       engine.stop(
         "interrupted",
         new WorkflowError("Interrupted", message, cause === undefined ? undefined : { cause }),
@@ -391,22 +397,27 @@ function bridge(deps: BridgeDeps): Promise<RunSettlement> {
     // 子进程退出后仍可能有 response 待写：给 stdin 挂 error 监听，避免 EPIPE 冒成未捕获异常。
     child.stdin?.on("error", () => undefined);
 
-    reader = createInterface({ input: child.stdout! });
-    reader.on("line", (line) => {
+    // Modified by ZCode: 参考上游 82a618d4，坏帧在进入引擎前中断，不把脚本原文写进故障记录。
+    function onLine(line: string): void {
       if (line.trim().length === 0) return;
-      let message: ChildMessage;
+      let message: unknown;
       try {
-        message = JSON.parse(line) as ChildMessage;
-      } catch (cause) {
-        // 子进程行 JSON 损坏：暴露而非吞掉。
+        message = JSON.parse(line);
+      } catch {
+        interruptRun("The workflow sandbox process emitted a line that is not valid NDJSON");
+        return;
+      }
+      const malformed = malformedChildMessage(message);
+      if (malformed !== undefined) {
         interruptRun(
-          `The workflow sandbox process emitted a line that is not valid NDJSON: ${line}`,
-          cause,
+          `The workflow sandbox process emitted a message with a malformed shape: ${malformed}`,
         );
         return;
       }
-      handleChildMessage(message, { engine, actorMap, child, failRun });
-    });
+      handleChildMessage(message as ChildMessage, { engine, actorMap, child, failRun });
+    }
+    reader = createInterface({ input: child.stdout! });
+    reader.on("line", onLine);
 
     child.on("error", (error) => {
       interruptRun(`Could not start the workflow sandbox process: ${error.message}`, error);
@@ -431,7 +442,7 @@ interface MessageDeps {
   failRun: (error: WorkflowError) => void;
 }
 
-/** 分发一条 child→parent 消息。ask/world-read 异步桥接到引擎并回 response（搭载最新预算）。 */
+/** 分发一条 child→parent 消息。request 异步桥接到引擎并回 response。 */
 function handleChildMessage(message: ChildMessage, deps: MessageDeps): void {
   const { engine, actorMap, child, failRun } = deps;
 

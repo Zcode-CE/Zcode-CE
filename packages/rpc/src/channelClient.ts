@@ -146,44 +146,55 @@ export class ChannelClient implements IChannelClient, IDisposable {
     });
   }
 
-  private requestEvent(channelName: string, name: string, arg?: any): Event<any> {
-    const id = this.lastRequestId++;
-    const emitter = new Emitter<any>({
-      onWillAddFirstListener: () => {
-        const doRequest = () => {
-          this.activeRequests.add(emitter);
-          this.sendRequest(RequestType.EventListen, id, channelName, name, arg);
-        };
+  private requestEvent(channelName: string, name: string, arg?: unknown): Event<unknown> {
+    // 读取并缓存 Event 不占用请求。末次退订或 EventError 后，同一 Event 下次订阅
+    // 必须分配新 ID 和处理器，否则会丢首帧，或把上一轮在途帧交给新监听者。
+    let emitter: Emitter<unknown> | undefined;
+    return (listener) => {
+      if (this.isDisposed) return Event.None(listener);
+      if (emitter) return emitter.event(listener);
 
-        if (this.state === State.Idle) {
-          doRequest();
-        } else {
-          this.whenInitialized().then(doRequest);
-        }
-      },
-      onDidRemoveLastListener: () => {
-        this.activeRequests.delete(emitter);
-        this.sendCancelOrDispose(RequestType.EventDispose, id);
-        this.handlers.delete(id);
-      },
-    });
+      const id = this.lastRequestId++;
+      let initializing: IDisposable | undefined;
+      const request = {
+        dispose: () => {
+          initializing?.dispose();
+          this.activeRequests.delete(request);
+          emitter = undefined;
+          current.dispose();
+          if (this.handlers.delete(id)) {
+            this.sendCancelOrDispose(RequestType.EventDispose, id);
+          }
+        },
+      };
+      const current = new Emitter<unknown>({ onDidRemoveLastListener: request.dispose });
+      emitter = current;
+      const subscription = current.event(listener);
+      this.activeRequests.add(request);
 
-    this.handlers.set(id, (response) => {
-      if (response.type === ResponseType.EventFire) {
-        emitter.fire(response.data);
-      } else if (response.type === ResponseType.EventError) {
-        // 订阅失败必须结束其监听器，不能把错误对象写入终端等正常事件流，也不能继续保留旧请求。
-        this.handlers.delete(id);
-        this.activeRequests.delete(emitter);
-        emitter.dispose();
-        const error = new Error(response.data.message);
-        error.name = response.data.name;
-        if (response.data.stack) error.stack = response.data.stack.join("\n");
-        console.error(`RPC event subscription failed: ${channelName}.${name}`, error);
-      }
-    });
+      const start = () => {
+        // Initialize 同帧的其他回调也可能先行退订。
+        if (emitter !== current) return;
+        this.handlers.set(id, (response) => {
+          if (response.type === ResponseType.EventFire) {
+            current.fire(response.data);
+          } else if (response.type === ResponseType.EventError) {
+            // 服务端已拒绝本轮监听，无需再发 EventDispose。
+            this.handlers.delete(id);
+            request.dispose();
+            const error = new Error(response.data.message);
+            error.name = response.data.name;
+            if (response.data.stack) error.stack = response.data.stack.join("\n");
+            console.error(`RPC event subscription failed: ${channelName}.${name}`, error);
+          }
+        });
+        this.sendRequest(RequestType.EventListen, id, channelName, name, arg);
+      };
 
-    return emitter.event;
+      if (this.state === State.Idle) start();
+      else initializing = Event.once(this.onDidInitialize)(start);
+      return subscription;
+    };
   }
 
   private sendRequest(

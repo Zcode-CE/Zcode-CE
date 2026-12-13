@@ -1,4 +1,4 @@
-// Modified by ZCode: X11 Windows argv 终止符 ["--"] 硬化(默认协议注册与单实例回传两处);自上游 zai-org/ZCode aac47556 (Apache-2.0) 行为对齐的 CE 适配。
+// Modified by ZCode: Windows 开发与打包注册均加 argv 终止符（上游 zai-org/ZCode aac47556，Apache-2.0）；Linux 打包态先确认桌面条目归属。
 /* oxlint-disable eslint(max-lines) -- Deep Link 路由必须在同一模块内保持协议校验和投递原子性。 */
 import { statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
@@ -21,9 +21,7 @@ import {
 import { registerLinuxDeepLinkProtocol } from "./desktopLinuxDeepLinkRegistration.js";
 
 interface DeepLinkWorkspaceGateOptions {
-  canOpenWorkspace?: (workspacePath: string) => boolean;
   confirmationCopy?: ExternalWorkspaceOpenDialogCopy;
-  onWorkspaceOpenBlocked?: (workspacePath: string) => void;
   /** 业务窗口解析器；必须排除 CUA indicator 等 Main 辅助窗口。 */
   resolveApplicationWindow?: () => BrowserWindow | null;
 }
@@ -269,13 +267,6 @@ export function handleDeepLink(
       return false;
     }
 
-    if (options.canOpenWorkspace && !options.canOpenWorkspace(workspacePath)) {
-      // 强制升级是进程级 gate，workspace deep link 不能先进入缓存/投递路径。
-      logger.warn("[deep-link] 工作区打开请求被当前启动 gate 阻止", { path: workspacePath });
-      options.onWorkspaceOpenBlocked?.(workspacePath);
-      return true;
-    }
-
     const targetWindow = options.resolveApplicationWindow
       ? options.resolveApplicationWindow()
       : (BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null);
@@ -428,19 +419,23 @@ export function registerDeepLinkProtocol(
     return;
   }
 
-  // 同上:打包态注册把 URL 固定在 -- 之后,阻断参数注入。
-  const ok =
-    process.platform === "win32"
-      ? app.setAsDefaultProtocolClient(scheme, process.execPath, ["--"])
-      : app.setAsDefaultProtocolClient(scheme);
-  if (!ok) {
-    logger.warn("[deep-link] 注册协议失败", { scheme });
-  } else {
-    logger.info("[deep-link] 注册协议成功", { scheme });
+  function registerElectronProtocolClient(): void {
+    // 同上:打包态注册把 URL 固定在 -- 之后,阻断参数注入。
+    const ok =
+      process.platform === "win32"
+        ? app.setAsDefaultProtocolClient(scheme, process.execPath, ["--"])
+        : app.setAsDefaultProtocolClient(scheme);
+    if (!ok) {
+      logger.warn("[deep-link] 注册协议失败", { scheme });
+    } else {
+      logger.info("[deep-link] 注册协议成功", { scheme });
+    }
   }
 
   if (process.platform === "linux" && app.isPackaged) {
+    // Electron 也会请求更改默认关联，不能绕过 XDG 对同名用户条目的归属检查。
     registerLinuxDeepLinkProtocol({
+      registerElectronProtocolClient,
       executablePath: process.execPath,
       homeDir: app.getPath("home"),
       productName: app.name,
@@ -449,7 +444,9 @@ export function registerDeepLinkProtocol(
       argv: process.argv,
       logger,
     });
+    return;
   }
+  registerElectronProtocolClient();
 }
 
 export function registerOAuthState(windowId: number, registration: OAuthStateRegistration): void {

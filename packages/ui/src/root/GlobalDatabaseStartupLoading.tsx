@@ -34,7 +34,6 @@ export function GlobalDatabaseStartupLoading({
   const phase = state?.phase ?? "starting";
   const labelId = startupLabelId(state, visible);
   const label = intl.formatMessage({ id: labelId });
-  const errorCode = state?.errorCode ?? "sql_failed";
   const canRetry = state ? canRetryDatabaseStartup(state) : false;
   const copy = async () => {
     try {
@@ -67,14 +66,8 @@ export function GlobalDatabaseStartupLoading({
         <h1 className="text-ui-lg font-medium" role={failed ? "alert" : undefined}>
           {label}
         </h1>
-        <p className="text-ui-base text-foreground-subtle">
-          {intl.formatMessage({
-            id: failed
-              ? state.failedPhase === "starting_services"
-                ? "startup.global.servicesFailed"
-                : `startup.global.error.${errorCode}`
-              : "startup.global.help",
-          })}
+        <p className={failed ? "text-ui-base" : "text-ui-base text-foreground-subtle"}>
+          {intl.formatMessage({ id: startupHelpId(state) })}
         </p>
         {!failed && labelId === "startup.global.waiting" ? (
           <p className="text-ui-base">
@@ -123,6 +116,15 @@ export function GlobalDatabaseStartupLoading({
       </div>
     </RootStartupLoading>
   );
+}
+
+function startupHelpId(state: DatabaseStartupState | null): string {
+  if (state?.phase !== "failed") return "startup.global.help";
+  if (state.failedPhase === "starting_services") return "startup.global.servicesFailed";
+  // 索引和会话库共用 corrupt，不能引导用户对错误的库执行恢复。
+  if (state.failedPhase === "preparing_host_storage" && state.errorCode === "corrupt")
+    return "startup.global.error.tasksIndexCorrupt";
+  return `startup.global.error.${state.errorCode ?? "sql_failed"}`;
 }
 
 /** 迁移提示覆盖本次准备；最后一个库之前不展示保存/收尾，避免跨库倒序。 */

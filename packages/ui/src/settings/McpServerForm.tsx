@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { McpSource, ZCodeMcpServer } from "@zcode/shared";
 import { Button } from "@/components/ui/button.js";
 import { Input } from "@/components/ui/input.js";
@@ -9,6 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select.js";
+import { Switch } from "@/components/ui/switch.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { McpDisabledToolsField } from "@/settings/McpDisabledToolsField.js";
 import { PluginScopeMenu } from "@/settings/PluginScopeMenu.js";
@@ -84,14 +85,13 @@ export function McpServerForm({
   onDelete?: (server: ZCodeMcpServer) => void;
 }) {
   const { intl } = useZCodeIntl();
-  const initialForm: FormState = initial
-    ? serverToForm(initial)
-    : {
-        ...EMPTY_FORM,
-        storageLevel: scopeKey === "user" ? "user" : "workspace",
-      };
-  const [form, setForm] = useState<FormState>(initialForm);
-  const [jsonDraft, setJsonDraft] = useState<string>(() => formToJsonDraft(initialForm));
+  const isolationHintId = useId();
+  const [form, setForm] = useState<FormState>(() =>
+    initial
+      ? serverToForm(initial)
+      : { ...EMPTY_FORM, storageLevel: scopeKey === "user" ? "user" : "workspace" },
+  );
+  const [jsonDraft, setJsonDraft] = useState(() => formToJsonDraft(form));
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [showEnv, setShowEnv] = useState(false);
   const formRef = useRef(form);
@@ -135,51 +135,18 @@ export function McpServerForm({
   }, [editorMode, intl, onEditorModeChange]);
 
   function update(patch: Partial<FormState>) {
-    setForm((prev) => {
-      const next = { ...prev, ...patch };
-      if (editorMode === "json") {
-        setJsonDraft(formToJsonDraft(next));
-      }
-      return next;
-    });
+    // JSON 模式也能切换存储位置，不能用旧表单覆盖刚粘贴的隔离配置和禁用工具。
+    setForm((prev) => ({ ...prev, ...patch }));
   }
 
-  function handleSaveClick() {
-    if (editorMode === "json") {
-      try {
-        const parsedForm = jsonDraftToForm(jsonDraft, form);
-        setForm(parsedForm);
-        setJsonError(null);
-
-        onSave(parsedForm, initial);
-      } catch (error) {
-        setJsonError(
-          error instanceof Error
-            ? error.message
-            : intl.formatMessage({ id: "settings.mcp.form.jsonParseError" }),
-        );
-      }
-      return;
-    }
-
-    onSave(form, initial);
-  }
-
-  const canSave = (() => {
-    if (editorMode !== "json") {
-      return Boolean(
-        form.name.trim() && (form.type === "stdio" ? form.command.trim() : form.url.trim()),
-      );
-    }
-    if (!jsonDraft.trim()) return false;
+  const saveDraft = (() => {
+    if (editorMode === "json" && !jsonDraft.trim()) return null;
     try {
-      const parsedForm = jsonDraftToForm(jsonDraft, form);
-      return Boolean(
-        parsedForm.name.trim() &&
-        (parsedForm.type === "stdio" ? parsedForm.command.trim() : parsedForm.url.trim()),
-      );
+      const draft = editorMode === "json" ? jsonDraftToForm(jsonDraft, form) : form;
+      const endpoint = draft.type === "stdio" ? draft.command : draft.url;
+      return draft.name.trim() && endpoint.trim() ? draft : null;
     } catch {
-      return false;
+      return null;
     }
   })();
 
@@ -334,6 +301,23 @@ export function McpServerForm({
             </div>
           )}
 
+          {/* Modified by ZCode: stdio 和远程传输共用连接隔离设置，不改变声明的存储位置。 */}
+          <div className="space-y-1">
+            <label className="flex w-fit items-center gap-2">
+              <Switch
+                checked={form.isolation === "workspace"}
+                onCheckedChange={(checked) => update({ isolation: checked ? "workspace" : "" })}
+                aria-describedby={isolationHintId}
+              />
+              <span className="text-ui-base font-medium text-foreground">
+                {intl.formatMessage({ id: "settings.mcp.form.shareProcess" })}
+              </span>
+            </label>
+            <p id={isolationHintId} className="text-ui-sm text-foreground">
+              {intl.formatMessage({ id: "settings.mcp.form.shareProcessHint" })}
+            </p>
+          </div>
+
           {form.type === "stdio" ? (
             <>
               <div className="space-y-1.5">
@@ -417,7 +401,11 @@ export function McpServerForm({
           ) : undefined
         }
       >
-        <Button size="lg" disabled={!canSave} onClick={handleSaveClick}>
+        <Button
+          size="lg"
+          disabled={!saveDraft}
+          onClick={() => saveDraft && onSave(saveDraft, initial)}
+        >
           {intl.formatMessage({ id: "common.save" })}
         </Button>
         <Button variant="ghost" size="lg" onClick={onCancel}>

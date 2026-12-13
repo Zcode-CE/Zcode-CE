@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve, sep } from "node:path";
+import { glob, readFile } from "node:fs/promises";
+import { dirname, resolve, sep } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
 import { tuiRuntimeWorkspaceBuildProjects } from "../zcode-distribution/runtime-dist-prerequisites.mjs";
 
@@ -21,114 +20,55 @@ import { tuiRuntimeWorkspaceBuildProjects } from "../zcode-distribution/runtime-
  * 它必须被显式补进 tuiRuntimeWorkspaceBuildProjects，而不是等下一次发版才发现。
  */
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const repoRoot = resolve(import.meta.dirname, "../..");
 // 与 sea-tui-assets.mjs 的 workspacePackageParentDirectories 同源：TUI 闭包会经由
-// @zcode/contracts 依赖仓库根的 @zcode/shared，只扫 apps/zcode-cli 子 workspace 会误判为缺失。
-const workspaceParentDirectories = ["apps/zcode-cli/packages", "apps/zcode-cli/tools", "packages"];
+// @zcode/contracts 依赖仓库根的 @zcode/shared，只扫 apps/zcode-cli 子 workspace 会漏掉它。
+const workspaceManifests = [
+  "apps/zcode-cli/packages/*/package.json",
+  "apps/zcode-cli/tools/*/package.json",
+  "packages/*/package.json",
+];
 
-function toRepoRelativePath(directory) {
-  return relative(repoRoot, directory).split(sep).join("/");
-}
-
-function readWorkspacePackages() {
+async function readWorkspacePackages() {
   const packages = new Map();
-  for (const parent of workspaceParentDirectories) {
-    const absoluteParent = resolve(repoRoot, parent);
-    if (!existsSync(absoluteParent)) continue;
-    for (const entry of readdirSync(absoluteParent, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const manifestPath = resolve(absoluteParent, entry.name, "package.json");
-      if (!existsSync(manifestPath)) continue;
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-      if (typeof manifest.name !== "string" || manifest.name.length === 0) continue;
-      const directory = resolve(absoluteParent, entry.name);
-      packages.set(manifest.name, {
-        directory,
-        relativePath: toRepoRelativePath(directory),
-        manifest,
-      });
-    }
+  for await (const path of glob(workspaceManifests, { cwd: repoRoot })) {
+    const source = await readFile(resolve(repoRoot, path), "utf8");
+    const { name, dependencies, scripts } = JSON.parse(source);
+    if (typeof name !== "string" || !name) continue;
+    packages.set(name, { relativePath: dirname(path).split(sep).join("/"), dependencies, scripts });
   }
   return packages;
 }
 
-/** TUI 运行时闭包：与 sea-tui-assets.mjs 的 runtimePackageNames 同一口径（只看 dependencies）。 */
-function collectTuiRuntimeClosure(packages) {
-  const closure = new Set();
-  const queue = ["@zcode/tui"];
-  while (queue.length > 0) {
-    const name = queue.shift();
-    if (closure.has(name)) continue;
-    closure.add(name);
-    const entry = packages.get(name);
-    if (!entry) continue;
-    for (const dependencyName of Object.keys(entry.manifest.dependencies ?? {})) {
-      if (packages.has(dependencyName)) queue.push(dependencyName);
+test("构建清单恰好覆盖 TUI 运行时闭包里所有没有 build 脚本的 workspace 包", async () => {
+  const packages = await readWorkspacePackages();
+  assert.ok(packages.has("@zcode/tui"), "未找到 @zcode/tui workspace 包");
+  // Set 迭代会访问新加入的包；与 SEA 一样，只沿 dependencies 递归，不追 devDependencies。
+  const closure = new Set(["@zcode/tui"]);
+  const expected = new Set();
+  for (const name of closure) {
+    const { relativePath, dependencies, scripts } = packages.get(name);
+    if (typeof scripts?.build !== "string") expected.add(relativePath);
+    for (const dependency of Object.keys(dependencies ?? {})) {
+      if (packages.has(dependency)) closure.add(dependency);
     }
   }
-  return closure;
-}
 
-/** TUI 运行时闭包里"没有 build 脚本"的 workspace 包（它们的 dist 必须由构建清单显式补）。 */
-function collectClosurePackagesWithoutBuildScript(packages) {
-  const entries = [];
-  for (const name of collectTuiRuntimeClosure(packages)) {
-    const entry = packages.get(name);
-    if (!entry) continue;
-    if (typeof entry.manifest.scripts?.build === "string") continue;
-    entries.push({ name, relativePath: entry.relativePath });
-  }
-  return entries.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
-}
-
-test("@zcode/shared 在 TUI 运行时闭包里，且它没有 build 脚本（本次缺陷的前提）", () => {
-  const packages = readWorkspacePackages();
-  assert.ok(
-    collectTuiRuntimeClosure(packages).has("@zcode/shared"),
-    "TUI 运行时闭包应包含 @zcode/shared",
-  );
+  assert.ok(closure.has("@zcode/shared"), "TUI 运行时闭包应包含 @zcode/shared");
   assert.equal(
-    packages.get("@zcode/shared").manifest.scripts?.build,
+    packages.get("@zcode/shared").scripts?.build,
     undefined,
     "@zcode/shared 现在有 build 脚本了：请重新核对 tuiRuntimeWorkspaceBuildProjects 是否还必要",
   );
-});
-
-test("TUI 运行时闭包里每个没有 build 脚本的 workspace 包都在构建清单里", () => {
-  const packages = readWorkspacePackages();
-  const declared = new Set(tuiRuntimeWorkspaceBuildProjects);
-  const missing = collectClosurePackagesWithoutBuildScript(packages)
-    .filter((entry) => !declared.has(entry.relativePath))
-    .map((entry) => `${entry.name} (${entry.relativePath})`);
   assert.deepEqual(
-    missing,
-    [],
-    "这些 TUI 运行时包没有 build 脚本、也不在 tuiRuntimeWorkspaceBuildProjects 里：" +
-      `${missing.join(", ")}。pnpm --filter "@zcode/cli..." build 会静默跳过它们，` +
-      "而 stageTuiRuntime 要求它们的 dist/index.js ⇒ 干净检出里 build-zcode 必然失败。" +
-      "请把它们加进 scripts/zcode-distribution/runtime-dist-prerequisites.mjs。",
+    new Set(tuiRuntimeWorkspaceBuildProjects),
+    expected,
+    "请在 runtime-dist-prerequisites.mjs 补齐缺少 dist 的工程，移除已退出闭包或已有 build 脚本的工程",
   );
 });
 
-test("清单里的每一条都对应一个真实的、缺 build 脚本的 TUI 运行时 workspace 包", () => {
-  const packages = readWorkspacePackages();
-  const expected = new Map(
-    collectClosurePackagesWithoutBuildScript(packages).map((entry) => [
-      entry.relativePath,
-      entry.name,
-    ]),
-  );
-  const stale = tuiRuntimeWorkspaceBuildProjects.filter((project) => !expected.has(project));
-  assert.deepEqual(
-    stale,
-    [],
-    `构建清单里有过期条目：${stale.join(", ")}（已不在 TUI 运行时闭包里，或它已有 build 脚本）` +
-      "。留着它们只会让构建多做无用功，并让清单不再可信。",
-  );
-});
-
-test("build-zcode 的构建段确实消费了这份清单", () => {
-  const source = readFileSync(resolve(repoRoot, "scripts/build-zcode.mjs"), "utf8");
+test("build-zcode 的构建段确实消费了这份清单", async () => {
+  const source = await readFile(resolve(repoRoot, "scripts/build-zcode.mjs"), "utf8");
   const body = source.match(/async function buildOutputs\([\s\S]*?\n\}/)?.[0] ?? "";
   assert.ok(body.length > 0, "未能从 build-zcode.mjs 中定位 buildOutputs");
   assert.ok(

@@ -21,6 +21,7 @@ import {
   withCredentialGenerationScope,
   type CredentialKeyStore,
   type CredentialRecordTarget,
+  type UnreadableCredential,
 } from "../src/credential-security/module.js";
 
 /**
@@ -119,8 +120,7 @@ const CORRUPT_CIPHERTEXT = "enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /** 保留来源与密钥指纹、破坏载荷：模拟「密钥还在但密文损坏」，与「换了密钥」区分。 */
 function damagePayload(ciphertext: string): string {
-  const [prefix, source, fingerprint] = ciphertext.split(":");
-  return `${prefix}:${source}:${fingerprint}:${Buffer.from("damaged").toString("base64url")}`;
+  return ciphertext.replace(/[^:]+$/, "damaged");
 }
 
 test("loadMany：缺失返回 null，空值返回空串，且不返回未请求的键", async () => {
@@ -133,6 +133,59 @@ test("loadMany：缺失返回 null，空值返回空串，且不返回未请求�
   // 结构上必须能区分「没有这个键」与「键存在但值为空」。
   assert.notEqual(values.empty, values.missing);
   assert.equal(writes.count, 0, "普通读取不写盘");
+});
+
+test("认证组快照区分缺键与坏值；部分修复或替换坏密文后旧请求不能提交", async () => {
+  const { target, cipher, filePath, writes } = await createTarget();
+  const record = await encryptAll(cipher, { good: "ok", a: "one", b: "two" });
+  record.a = damagePayload(record.a!);
+  record.b = damagePayload(record.b!);
+  await writeRecord(filePath, record);
+  const unreadable = new Map<string, UnreadableCredential>();
+  const values = await loadManyCredentialValues(target, ["a", "missing", "b", "good"], unreadable);
+  assert.deepEqual(values, { missing: null, good: "ok" });
+  assert.deepEqual([...unreadable.keys()], ["a", "b"]);
+  assert.equal(JSON.stringify(unreadable.get("a")), "{}", "比较依据不能泄露到序列化结果");
+  const expected = { expected: values, expectedUnreadable: unreadable };
+  const change = { a: "new", b: null, good: "next" };
+  for (const b of [await cipher.encrypt("fixed"), `${record.b}x`, undefined]) {
+    const current = { ...record };
+    if (b === undefined) delete current.b;
+    else current.b = b;
+    await writeRecord(filePath, current);
+    const before = await readFile(filePath);
+    assert.equal(await updateCredentialValuesMany(target, change, expected), false);
+    assert.deepEqual(await readFile(filePath), before);
+  }
+  assert.equal(writes.count, 0);
+  await writeRecord(filePath, record);
+  assert.equal(await updateCredentialValuesMany(target, change, expected), true);
+  assert.deepEqual(await loadManyCredentialValues(target, ["a", "b", "good"]), {
+    a: "new",
+    b: null,
+    good: "next",
+  });
+});
+
+test("不可读键锁内复检遇密钥不可用：不匹配或坏值均不能掩盖存储故障", async () => {
+  const { target, cipher, filePath } = await createTarget();
+  await writeRecord(filePath, { broken: damagePayload(await cipher.encrypt("old")) });
+  const unreadable = new Map<string, UnreadableCredential>();
+  await loadManyCredentialValues(target, ["broken"], unreadable);
+  const { target: unavailable } = await createTarget({
+    filePath,
+    keyStore: createFakeKeyStore("m".repeat(43)).store,
+  });
+  const before = await readFile(filePath);
+  await assert.rejects(() => loadManyCredentialValues(unavailable, ["broken"], new Map()), {
+    code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
+  });
+  await assert.rejects(
+    () =>
+      updateCredentialValuesMany(unavailable, { broken: null }, { expectedUnreadable: unreadable }),
+    { code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE },
+  );
+  assert.deepEqual(await readFile(filePath), before);
 });
 
 test("loadMany：读期间代次推进 ⇒ STORE_CHANGED，不返回可能已过期的结果", async () => {
@@ -348,18 +401,20 @@ test("deleteUnreadable：锁内已被修复 ⇒ 返回 null 不删（CAS 期望�
 
 test("saveIfAbsent：并发收敛到先写入者并返回实际值，不覆盖已有键", async () => {
   const { target, filePath, writes } = await createTarget();
-  const values = await Promise.all([
-    saveCredentialValueIfAbsent(target, "token", "first"),
-    saveCredentialValueIfAbsent(target, "token", "second"),
-    saveCredentialValueIfAbsent(target, "token", "third"),
-  ]);
-  assert.deepEqual(values, [
-    { value: "first", written: true },
-    { value: "first", written: false },
-    { value: "first", written: false },
-  ]);
+  const candidates = ["first", "second", "third"];
+  const values = await Promise.all(
+    candidates.map((value) => saveCredentialValueIfAbsent(target, "token", value)),
+  );
+  // 加密在锁外完成，Promise.all 的输入顺序不等于文件锁的获取顺序。
+  const winner = values.findIndex(({ written }) => written);
+  assert.notEqual(winner, -1, "必须有一个写入者");
+  const token = candidates[winner]!;
+  assert.deepEqual(
+    values,
+    candidates.map((_, index) => ({ value: token, written: index === winner })),
+  );
   assert.equal(writes.count, 1, "只有先写入者落盘");
-  assert.deepEqual(await loadManyCredentialValues(target, ["token"]), { token: "first" });
+  assert.deepEqual(await loadManyCredentialValues(target, ["token"]), { token });
   assert.equal(Object.keys(await readRecord(filePath)).length, 1);
 });
 

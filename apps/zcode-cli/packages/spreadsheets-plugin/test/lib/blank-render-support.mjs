@@ -7,7 +7,7 @@
 
 import { spawn } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { chmodSync, existsSync } from "node:fs";
+import { chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -179,7 +179,7 @@ ${tail}`;
  * 实测字符串相等），② 模型若重建工作表则退回库默认（portrait/100/0.7 边距）必散——
  * 打印指纹断言因此既有可达性又有牙齿。
  */
-export const TARGET_PRINT_SETUP = Object.freeze({
+const TARGET_PRINT_SETUP = Object.freeze({
   orientation: "landscape",
   scale: 90,
   fitToPage: true,
@@ -241,24 +241,9 @@ export function isTransparentPng(buffer) {
 }
 
 export async function readFixtureCalls(binDir) {
+  // 夹具日志不同于混有 CLI 文本的 stdout：跳过坏行会把一次重试悄悄抹掉。
   const text = await readFile(join(binDir, "calls.jsonl"), "utf8");
-  return text
-    .split("\n")
-    .map((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return null;
-      try {
-        return JSON.parse(trimmed);
-      } catch {
-        return null;
-      }
-    })
-    .filter((value) => value !== null);
-}
-
-/** 渲染链调用：非探测（非 -v / 非 --version）的 soffice/pdftoppm 调用。 */
-export function isRenderCall(entry) {
-  return (entry.tool === "soffice" || entry.tool === "pdftoppm") && entry.probe !== true;
+  return text === "" ? [] : text.trimEnd().split("\n").map((line) => JSON.parse(line));
 }
 
 /**
@@ -269,6 +254,8 @@ export async function prepareBlankRenderWorkspace(input) {
   const tempDir = input.tempDir ?? (await mkdtemp(join(tmpdir(), "zcode-e2e-blank-")));
   const binDir = join(tempDir, "bin");
   await mkdir(binDir, { recursive: true });
+  // 无图像能力时模型可以不调用任何渲染器，不能把这个分支与日志丢失混为一谈。
+  await writeFile(join(binDir, "calls.jsonl"), "");
   const fixtures = [
     ["soffice-fake.cjs", "soffice"],
     ["pdftoppm-fake.cjs", "pdftoppm"],
@@ -301,10 +288,11 @@ export async function prepareBlankRenderWorkspace(input) {
   // 直接整体赋 pageSetup 即可；printFingerprint 两种取法都兼容。
   Object.assign(sheet.pageSetup, TARGET_PRINT_SETUP);
   const inputPath = join(tempDir, "input.xlsx");
-  await workbook.xlsx.writeFile(inputPath);
+  const inputBytes = await workbook.xlsx.writeBuffer();
+  await writeFile(inputPath, inputBytes);
   const providerConfigPath = join(tempDir, "provider-config.json");
   await writeFile(providerConfigPath, input.providerConfigContent, "utf8");
-  return { tempDir, binDir, inputPath, providerConfigPath };
+  return { tempDir, binDir, inputPath, inputBytes, providerConfigPath };
 }
 
 /**
@@ -374,8 +362,4 @@ export function buildAgentEnv(input) {
 
 export async function removeWorkspace(tempDir) {
   await rm(tempDir, { recursive: true, force: true });
-}
-
-export function workspaceExists(tempDir) {
-  return existsSync(tempDir);
 }

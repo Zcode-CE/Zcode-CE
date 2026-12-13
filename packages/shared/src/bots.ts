@@ -37,10 +37,7 @@ export const botProviders = [
 export type BotProvider = (typeof botProviders)[number];
 export type FeishuBotProvider = Extract<BotProvider, "feishu" | "lark">;
 
-/**
- * 定时任务完成后的 Bot 回推目标。只保留未来仍稳定的会话地址；当前消息 id/context token
- * 属于一次入站交互，不能持久化后复用。该字段由 Host 注入，模型工具参数不直接暴露。
- */
+/** 仅校验旧协议中的 Bot 地址。它不构成授权，定时任务和立即运行均不向该地址发送结果。 */
 export const zcodeAutomationBotDeliveryTargetSchema = z
   .object({
     provider: z.enum(["feishu", "lark", "weixin"]),

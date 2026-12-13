@@ -2,13 +2,10 @@ import { createServiceDescriptor } from "#src/descriptors.js";
 import { ServiceChannels } from "@zcode/shared";
 
 /**
- * 工作区删除与数据清理的对外契约（spec：.local/reports/planning/workspace-purge/SPEC.md）。
+ * 工作区显示与数据清理（docs/development/workspace-registry.md §2.5）。
  *
  * 单元 = workspaceKey（`workspaceIdentity?.trim() || workspacePath`），不引入 project 实体。
- * 三种操作刻意分开，避免「删一点数据」和「删干净」混成同一个按钮：
- * - measureWorkspace：纯读，产出每项计数（驱动确认框文案与测试）；
- * - purgeWorkspace：彻底删除（不可撤销），注册表行最后删；
- * - removeWorkspaceFromList：只删注册表行，数据保留（重新打开目录即回来）。
+ * 显示偏好只改变注册表投影；本机清理是独立的不可撤销操作，不撤销授权。
  */
 
 /** 可清理项。registry 必须最后删（否则会留下不可见孤儿数据）。 */
@@ -21,11 +18,15 @@ export type WorkspacePurgeCategoryId =
   | "legacySnapshots"
   | "checkpoints"
   | "workspaceSettings"
-  | "hookTrust"
   | "workspaceRegistry";
 
 /** 明确不删的项及原因：既不计数为删除，也不在结果里伪装成已完成。 */
-export type WorkspacePurgeSkippedId = "cliSessions" | "subagentTranscripts" | "memory" | "mcpTrust";
+export type WorkspacePurgeSkippedId =
+  | "cliSessions"
+  | "subagentTranscripts"
+  | "memory"
+  | "mcpTrust"
+  | "hookTrust";
 
 export interface WorkspacePurgeCategoryMeasure {
   id: WorkspacePurgeCategoryId;
@@ -46,7 +47,7 @@ export interface WorkspacePurgeMeasure {
   /** 该工作区是否正在运行（有运行中的任务 / 自动化 / 闲时任务）⇒ 拒绝删除。 */
   running: boolean;
   categories: readonly WorkspacePurgeCategoryMeasure[];
-  /** 按 workspaceKey 无法精确命中的数据；这些项不会被本次删除。 */
+  /** 本次清理保留的数据和授权。 */
   skipped: readonly WorkspacePurgeSkipped[];
 }
 
@@ -71,6 +72,8 @@ export interface IWorkspaceMaintenanceService {
   measureWorkspace(ref: WorkspaceRef): Promise<WorkspacePurgeMeasure>;
   purgeWorkspace(ref: WorkspaceRef): Promise<WorkspacePurgeResult>;
   removeWorkspaceFromList(ref: WorkspaceRef): Promise<{ removed: boolean }>;
+  /** 仅在用户显式成功打开该目录后调用，恢复标签不调用。 */
+  restoreWorkspaceToList(ref: WorkspaceRef): Promise<void>;
 }
 
 export const IWorkspaceMaintenanceService = createServiceDescriptor<IWorkspaceMaintenanceService>(

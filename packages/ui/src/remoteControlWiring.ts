@@ -24,12 +24,6 @@ import {
  *   入口与面板共用，避免两处各判一次而分家。
  */
 
-/** 契约 §5 的 `webService:connectionInfo` 返回形状（运行时校验的入口）。 */
-export interface RemoteControlConnectionInfoPayload {
-  url: string;
-  linkWithToken: string;
-}
-
 /**
  * 入口状态映射。入口状态的可达值只由这里决定。
  *
@@ -72,17 +66,21 @@ export function resolveRemoteControlEntryStatus(
  */
 export function parseRemoteControlConnectionInfo(
   payload: unknown,
+  scope?: RemoteControlStartScope,
 ): RemoteControlConnectionInfo | null {
   if (!payload || typeof payload !== "object") return null;
-  const candidate = payload as Partial<RemoteControlConnectionInfoPayload>;
-  if (typeof candidate.url !== "string" || typeof candidate.linkWithToken !== "string") {
+  const candidate = payload as RemoteControlConnectionInfo;
+  if (!hasUsableRemoteControlLink(candidate, scope)) return null;
+  const { url, linkWithToken, alternatives } = candidate;
+  if (alternatives === undefined) return { url, linkWithToken };
+  if (
+    scope === "loopback" ||
+    !Array.isArray(alternatives) ||
+    !alternatives.every((item) => hasUsableRemoteControlLink(item, "lan"))
+  ) {
     return null;
   }
-  // 空白链接与"没有链接"同等对待（qrcode 会把纯空白编成一张看起来正常的码）。
-  if (!hasUsableRemoteControlLink({ url: candidate.url, linkWithToken: candidate.linkWithToken })) {
-    return null;
-  }
-  return { url: candidate.url, linkWithToken: candidate.linkWithToken };
+  return { url, linkWithToken, alternatives };
 }
 
 /** 面板需要的动作出口（由调用方接到平台层）。 */
@@ -133,7 +131,13 @@ export function buildRemoteControlWiring(
   if (!renderable) {
     return { renderable: false, entry: null, panel: null };
   }
-  const connection = parseRemoteControlConnectionInfo(input.connectionInfo);
+  const connection =
+    input.status.state === "running"
+      ? parseRemoteControlConnectionInfo(
+          input.connectionInfo,
+          input.status.loopback ? "loopback" : "lan",
+        )
+      : null;
   // 校验在唯一这一处（与 connectionInfo 同纪律）：面板组件不再自己判一次载荷形状。
   // 校验失败 ⇒ null（不知道），不是空数组 —— 后者会凭空造出"确定没人连着"这个事实。
   const connections = parseRemoteControlConnections(input.connections);

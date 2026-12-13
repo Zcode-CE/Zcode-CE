@@ -9,16 +9,7 @@ import {
   resolveChannelReplyParts,
 } from "../src/channel-mention.js";
 
-/**
- * X6 channel-mention 契约测试（上游 aac47556 搬运后的回归网）。
- *
- * 上游在该文件里没有任何测试；本仓把它作为 Bot 反向回复三端共用的严格 schema，
- * 解析规则出错的表现是「模型投递的回复投不出去 / 提及被解析成平台 ID」——静默失败。
- * 这里钉住四条语义：Host 来源解析、mentionName 必须由 Host 解析、正文长度界、冲突 ref。
- *
- * 运行：cd packages/shared && node --import tsx --test test/channelMentionResolve.test.ts
- */
-
+// Host 从可信消息解析引用，模型不能指定平台 ID。
 const mention = {
   type: "channelMention" as const,
   refId: "r1",
@@ -74,6 +65,11 @@ test("resolveChannelReplyParts 拒绝对同一 refId 的冲突描述", () => {
 test("resolveChannelReplyParts 拒绝空正文与超长正文", () => {
   assert.throws(() =>
     resolveChannelReplyParts(channelReplyPartsSchema.parse([{ type: "text", text: "   " }]), []),
+  );
+  const limit = "x".repeat(2000);
+  assert.equal(
+    channelContentText(resolveChannelReplyParts([{ type: "text", text: limit }], [])),
+    limit,
   );
   const long = "x".repeat(2001);
   assert.throws(() =>

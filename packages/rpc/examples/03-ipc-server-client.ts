@@ -102,9 +102,6 @@ async function main() {
     ProxyChannel.fromService<string>(new WindowInfoService("window-2"), disposables),
   );
 
-  // 等待连接建立
-  await new Promise((r) => setTimeout(r, 50));
-
   // ========== 客户端调用服务端 ==========
   console.log("\n[3] Clients calling server...");
 
@@ -148,7 +145,6 @@ async function main() {
   // ========== 模拟客户端断开 ==========
   console.log('\n[6] Client "window-1" disconnecting...');
   disconnectEmitter1.fire();
-  await new Promise((r) => setTimeout(r, 10));
 
   console.log(`Active connections after disconnect: ${server.connections.length}`);
   for (const conn of server.connections) {

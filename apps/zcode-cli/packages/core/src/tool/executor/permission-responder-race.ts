@@ -30,7 +30,8 @@ interface PermissionResponderRaceInput {
   onHookFailure?: (error: unknown) => void;
 }
 
-interface PermissionResponderRaceOutcome {
+// Modified by ZCode: 供统一审批入口透传应答来源，重判只适用于 hook 改写。
+export interface PermissionResponderRaceOutcome {
   result: PermissionBrokerResult;
   source: "hook" | "broker";
 }

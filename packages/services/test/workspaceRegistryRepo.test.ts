@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
@@ -15,14 +14,6 @@ import {
   enumerateTaskIndexWorkspaceEntries,
   mergeWorkspaceRegistryEntries,
 } from "../src/session/workspaceRegistryRepo.js";
-
-/**
- * 工作区注册表（M1.2）护栏：迁移只增不改、回填两源合并且幂等、真实库副本不受损。
- *
- * 为什么必须钉住：注册表会成为「可见工作区集合」的唯一真相源（docs/development/workspace-registry.md）。
- * 回填若不幂等或丢了归档-only 的 workspace，「会话看起来丢了」会以更难发现的形式回归；
- * 迁移若破坏既有 checksum，用户升级时会被挡在启动阶段。
- */
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -215,44 +206,54 @@ test("合并规则：identity 优先、空白 identity 回落 path；未删除�
   });
 });
 
-test("真实库的只读副本上跑迁移：checksum 不冲突、既有数据不变、注册表被填充", async () => {
-  const realPath = join(homedir(), ".zcode/v2/tasks-index.sqlite");
-  if (!existsSync(realPath)) return;
-  const dir = await mkdtemp(join(tmpdir(), "ws-registry-copy-"));
-  const copyPath = join(dir, "tasks-index.sqlite");
-  try {
-    await copyFile(realPath, copyPath);
-    for (const suffix of ["-wal", "-shm"]) {
-      if (existsSync(realPath + suffix)) await copyFile(realPath + suffix, copyPath + suffix);
+test("0003 旧库升级并回填：兼容冻结的校验和，保留任务内容及归档状态", async () => {
+  // 用户目录可能为空、正在写 WAL，或被更高版本打开过。只在临时库复建旧版本。
+  await withFreshDb((db) => {
+    db.exec(
+      "CREATE TABLE tasks_schema_migration (id TEXT PRIMARY KEY, checksum TEXT NOT NULL, time_applied INTEGER NOT NULL)",
+    );
+    const ledger = db.prepare("INSERT INTO tasks_schema_migration VALUES (?, ?, 1)");
+    for (const [id, checksum] of [
+      [
+        "0001_adopt_task_schema",
+        "3e8337b015d94b05dd31a6003f3acc649e821794cfa288bc0af3022698bd4d17",
+      ],
+      [
+        "0002_provider_selection",
+        "7244ef7c351f8d02750ab1953fff09f493a71befbf1b6e2d4bab726b0c6b48fc",
+      ],
+      [
+        "0003_official_glm_selection",
+        "8987adb50ae412a46c294141c1af89ccfc252f22d41351bdf4c7528f56edc8b4",
+      ],
+    ] as const) {
+      resolveTaskDatabaseMigrationAction(id)(db);
+      ledger.run(id, checksum);
     }
-    const db = new DatabaseSync(copyPath);
-    try {
-      const before = db.prepare("SELECT count(*) AS c FROM tasks").get() as unknown as {
-        c: number;
-      };
-      runTasksDatabaseMigrations(db, {});
-      const repo = createWorkspaceRegistryRepo({ database: db, now: () => Date.now() });
-      const result = backfillWorkspaceRegistry({ repo, database: db, now: () => Date.now() });
-      const after = db.prepare("SELECT count(*) AS c FROM tasks").get() as unknown as { c: number };
-      assert.equal(after.c, before.c, "迁移不得改动既有任务行");
-      // CI runner 上可能存在一个空的 ~/.zcode 库（由其它用例创建）；空库没有真实数据可回填，
-      // 本用例的前提不成立，直接跳过，避免把环境差异伪装成产品断言。
-      if (before.c === 0) return;
-      assert.ok(result.total >= 1, "真实数据副本上应回填出至少一个 workspace");
-      const applied = db
-        .prepare("SELECT count(*) AS c FROM tasks_schema_migration")
-        .get() as unknown as { c: number };
-      assert.ok(
-        applied.c >= 5,
-        "0004/0005 必须登记；既有 0001-0003 的 checksum 必须匹配（否则此处会抛错）",
-      );
-    } finally {
-      db.close();
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+    const scope = { key: "/old", path: "/old", createdAt: 100, updatedAt: 200 };
+    insertTask(db, { ...scope, taskId: "open" });
+    insertTask(db, { ...scope, taskId: "closed", archived: 1 });
+    const tasks = () => db.prepare("SELECT * FROM tasks ORDER BY task_id").all();
+    const before = tasks();
+    runTasksDatabaseMigrations(db, {});
+    const repo = createWorkspaceRegistryRepo({ database: db });
+    backfillWorkspaceRegistry({ repo, database: db, now: () => 300 });
+    assert.deepEqual(tasks(), before);
+    assert.deepEqual(
+      repo.list().map((row) => [row.workspaceKey, row.sessionCount, row.activeSessionCount]),
+      [["/old", 2, 1]],
+    );
+    assert.equal(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM tasks_schema_migration WHERE id IN ('0004_workspace_registry','0005_workspace_registry_active_session_count')",
+        )
+        .get()?.n,
+      2,
+    );
+  });
 });
+
 test("0005 迁移：老库（只有 0004）升级后新列存在、既有数据不丢、随后被真实计数覆盖", async () => {
   await withFreshDb((db) => {
     // 造出「0004 时代」的库：先跑一次完整迁移建出全部表，写入老数据，

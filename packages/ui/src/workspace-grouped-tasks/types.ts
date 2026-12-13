@@ -1,5 +1,12 @@
 import type { ZCodeTaskGroupColor } from "@zcode/services";
 
+export type SelectGroupedTask = (
+  workspacePath: string,
+  taskId: string,
+  workspaceIdentity?: string,
+  expectedUnreadAt?: number,
+) => void;
+
 interface TaskGroupMenuItem {
   id: string;
   title: string;

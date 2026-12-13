@@ -12,6 +12,7 @@ export interface HostShutdownResult {
 
 interface HostShutdownPhaseOptions {
   phaseTimeoutMs: number;
+  stopWritesForShutdown?: () => Promise<void>;
   log: (message: string, details: Record<string, unknown>) => void;
 }
 
@@ -21,6 +22,11 @@ export async function runHostShutdownPhases(
 ): Promise<HostShutdownResult> {
   const failedPhases: string[] = [];
   const timedOutPhases: string[] = [];
+  // Main 的设置屏障只能排空自己的队列。每个窗口需先关闭本地写入口，
+  // 超时或失败沿同一退出码上报，仍继续释放远端和本地资源。
+  if (options.stopWritesForShutdown) {
+    phases = [{ name: "settings-drain", run: options.stopWritesForShutdown }, ...phases];
+  }
 
   for (const phase of phases) {
     const startedAt = Date.now();

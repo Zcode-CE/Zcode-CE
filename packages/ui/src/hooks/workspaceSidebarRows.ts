@@ -80,26 +80,29 @@ function normalizeWorkspacePathKey(workspacePath: string): string {
 export function buildWorkspaceSidebarRows(params: {
   tabs: readonly WorkspaceTabState[];
   registryEntries: readonly WorkspaceRegistryEntry[];
+  hiddenKeys?: readonly string[];
   showAll: boolean;
 }): WorkspaceSidebarRow[] {
-  const tabByNormalizedPath = new Map<string, WorkspaceTabState>();
+  const hidden = params.hiddenKeys?.length ? new Set(params.hiddenKeys) : null;
+  const tabsByKey = new Map<string, WorkspaceTabState>();
   for (const tab of params.tabs) {
-    const normalizedPath = normalizeWorkspacePathKey(tab.workspacePath);
-    if (!tabByNormalizedPath.has(normalizedPath)) {
-      tabByNormalizedPath.set(normalizedPath, tab);
-    }
+    // 移除不关闭标签。缺口补列必须排除隐藏项，否则一次刷新就会把它补回；
+    // 远端只能按自己的完整身份匹配，不能按路径认领本机行或吞掉另一台远端。
+    const identity = tabIdentityOf(tab);
+    if (hidden?.has(identity ?? tab.workspacePath)) continue;
+    const key = identity ?? normalizeWorkspacePathKey(tab.workspacePath);
+    if (!tabsByKey.has(key)) tabsByKey.set(key, tab);
   }
 
   const rows: WorkspaceSidebarRow[] = [];
-  const listedNormalizedPaths = new Set<string>();
   // 主序列：注册表条目，按最近活动降序。远端条目排除的理由见 isLocallyOpenableRegistryEntry。
   const listedEntries = params.registryEntries
     .filter((entry) => isLocallyOpenableRegistryEntry(entry))
     .sort((left, right) => right.lastActivityAt - left.lastActivityAt);
   for (const entry of listedEntries) {
     const normalizedPath = normalizeWorkspacePathKey(entry.workspacePath);
-    const tab = tabByNormalizedPath.get(normalizedPath) ?? null;
-    listedNormalizedPaths.add(normalizedPath);
+    const tab = tabsByKey.get(normalizedPath) ?? null;
+    if (tab) tabsByKey.delete(normalizedPath);
     rows.push({
       workspaceKey: entry.workspaceKey,
       workspacePath: entry.workspacePath,
@@ -113,12 +116,7 @@ export function buildWorkspaceSidebarRows(params: {
   }
 
   // 注册表缺口：数据侧没有记录、但本客户端已经打开的工作区。见文件头 ②。
-  for (const tab of params.tabs) {
-    const normalizedPath = normalizeWorkspacePathKey(tab.workspacePath);
-    if (listedNormalizedPaths.has(normalizedPath)) {
-      continue;
-    }
-    listedNormalizedPaths.add(normalizedPath);
+  for (const tab of tabsByKey.values()) {
     const workspaceIdentity = tabIdentityOf(tab);
     rows.push({
       workspaceKey: buildTaskWorkspaceKey(tab.workspacePath, workspaceIdentity),

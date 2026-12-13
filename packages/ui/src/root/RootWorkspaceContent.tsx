@@ -29,7 +29,6 @@ interface RootWorkspaceContentProps {
   handleOpenFolderFromWorkspaceMenu: AppProps["onOpenFolderFromWorkspaceMenu"];
   handleOpenRemoteWorkspace?: AppProps["onOpenRemoteWorkspace"];
   handleCreateScratchWorkspace: AppProps["onCreateScratchWorkspace"];
-  remoteConnectionInProgress?: AppProps["remoteConnectionInProgress"];
   remoteWorkspaceSessions: NonNullable<AppProps["remoteWorkspaceSessions"]>;
   allowRemoteWorkspace: NonNullable<RootProps["allowRemoteWorkspace"]>;
   handleBackFromSettings: () => void;
@@ -39,13 +38,11 @@ interface RootWorkspaceContentProps {
   reconnectingRemoteWorkspaceKeys: AppProps["reconnectingRemoteWorkspaceKeys"];
   remoteWorkspaceErrorByWorkspaceKey: AppProps["remoteWorkspaceErrorByWorkspaceKey"];
   reconnectingRemoteWorkspaceLogsByWorkspaceKey: AppProps["reconnectingRemoteWorkspaceLogsByWorkspaceKey"];
-  remoteConnectionLogs?: AppProps["remoteConnectionLogs"];
   allowOpenWorkspace: NonNullable<RootProps["allowOpenWorkspace"]>;
   isDesktop?: RootProps["isDesktop"];
   isMacDesktop?: RootProps["isMacDesktop"];
   isWindowsDesktop?: RootProps["isWindowsDesktop"];
   supportsEmbeddedBrowser: NonNullable<RootProps["supportsEmbeddedBrowser"]>;
-  windowsWindowControlsRightPaddingPx?: number;
 }
 
 export function RootWorkspaceContent({
@@ -67,7 +64,6 @@ export function RootWorkspaceContent({
   handleOpenFolderFromWorkspaceMenu,
   handleOpenRemoteWorkspace,
   handleCreateScratchWorkspace,
-  remoteConnectionInProgress,
   remoteWorkspaceSessions,
   allowRemoteWorkspace,
   handleBackFromSettings,
@@ -77,13 +73,11 @@ export function RootWorkspaceContent({
   reconnectingRemoteWorkspaceKeys,
   remoteWorkspaceErrorByWorkspaceKey,
   reconnectingRemoteWorkspaceLogsByWorkspaceKey,
-  remoteConnectionLogs,
   allowOpenWorkspace,
   isDesktop,
   isMacDesktop,
   isWindowsDesktop,
   supportsEmbeddedBrowser,
-  windowsWindowControlsRightPaddingPx,
 }: RootWorkspaceContentProps) {
   const workspaceKey = workspaceIdentity?.trim() || workspaceShellPath;
 
@@ -142,7 +136,6 @@ export function RootWorkspaceContent({
               reconnectingRemoteWorkspaceLogsByWorkspaceKey={
                 reconnectingRemoteWorkspaceLogsByWorkspaceKey
               }
-              remoteConnectionLogs={remoteConnectionLogs}
               workspaceAbsPath={workspaceShellPath}
               workspaceRemoteSessionId={workspaceRemoteSessionId}
               workspaceIdentity={workspaceIdentity}
@@ -153,7 +146,6 @@ export function RootWorkspaceContent({
               onOpenFolderFromWorkspaceMenu={handleOpenFolderFromWorkspaceMenu}
               onOpenRemoteWorkspace={handleOpenRemoteWorkspace}
               onCreateScratchWorkspace={handleCreateScratchWorkspace}
-              remoteConnectionInProgress={remoteConnectionInProgress}
               onReturnToWorkspace={handleBackFromSettings}
               allowOpenWorkspace={allowOpenWorkspace}
               allowRemoteWorkspace={allowRemoteWorkspace}
@@ -180,12 +172,9 @@ export function RootWorkspaceContent({
             isDesktop={isDesktop}
             isMacDesktop={isMacDesktop}
             isWindowsDesktop={isWindowsDesktop}
-            windowsWindowControlsRightPaddingPx={windowsWindowControlsRightPaddingPx}
             captionWorkspacePath={activeWorkspacePath}
             onBack={activeWorkspacePath ? handleBackFromSettings : undefined}
             onCreateTask={handleCreateTask}
-            onOpenWorkspace={handleOpenWorkspace}
-            allowOpenWorkspace={allowOpenWorkspace}
             onLogin={onLogin}
             onLogout={handleLogout}
             user={user}

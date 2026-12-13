@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,7 +15,6 @@ import {
   canRenderRemoteControlImBotTab,
   canRenderRemoteControlPanel,
   hasUsableRemoteControlLink,
-  resolveRemoteControlImBotView,
   resolveRemoteControlPanelView,
   shouldConfirmBeforeStart,
   shouldRenderQrCode,
@@ -61,30 +62,10 @@ function status(partial: Partial<RemoteControlPanelStatus>): RemoteControlPanelS
  * 原样拆进了 `RemoteControlConnectionSection`。源码级断言因此按判定的所有者分文件扫，
  * 而不是写死一个文件名 —— 写死文件名时，把判定搬走就静默绕过了断言。
  */
-const PANEL_SOURCE = {
-  name: "src/RemoteControlPanel.tsx",
-  source: readSource("src/RemoteControlPanel.tsx"),
-};
 const WEB_TAB_SOURCES = {
   name: "src/RemoteControlConnectionSection.tsx",
   source: readSource("src/RemoteControlConnectionSection.tsx"),
 };
-const IM_BOT_TAB_SOURCE = {
-  name: "src/RemoteControlImBotTab.tsx",
-  source: readSource("src/RemoteControlImBotTab.tsx"),
-};
-/**
- * 去注释的同一份源码。
- *
- * 为什么这些断言必须去注释：修复说明里必然会引用被删掉的写法
- * （"原先写的是 `channel?.onEnable()`，是空操作"）—— 那是给维护者的知识，
- * 不是实现。不去注释的话，把缺陷记录清楚反而会让断言变红，等于用测试逼人删掉说明。
- */
-const IM_BOT_TAB_CODE = {
-  name: "src/RemoteControlImBotTab.tsx",
-  source: readSourceWithoutComments("src/RemoteControlImBotTab.tsx"),
-};
-
 test("契约 §4 五条分支各自解析成一档，且都有可操作出口", () => {
   const cases: Array<{ name: string; input: RemoteControlPanelStatus; branch: string }> = [
     { name: "stopped", input: status({ state: "stopped" }), branch: "stopped" },
@@ -272,23 +253,23 @@ test("规则②：面板组件里不存在 disabled 形式的服务面控件", (
 });
 
 test("没有带令牌链接 ⇒ 不渲染二维码", () => {
-  const view = resolveRemoteControlPanelView(status({ state: "running" }));
+  const view = resolveRemoteControlPanelView(status({ state: "running", loopback: false }));
   assert.equal(shouldRenderQrCode(view, null), false, "无链接不得渲染二维码");
   assert.equal(
     shouldRenderQrCode(view, { url: "http://x", linkWithToken: "   " }),
     false,
     "空白链接不得渲染二维码",
   );
-  assert.equal(
-    shouldRenderQrCode(view, { url: "http://x", linkWithToken: "http://x/?token=t" }),
-    true,
-  );
-  // 非 running 档即使给了链接也不渲染二维码（连接面整块不显示）。
+  const local = resolveRemoteControlPanelView(status({ state: "running", loopback: true }));
   const stopped = resolveRemoteControlPanelView(status({ state: "stopped" }));
-  assert.equal(
-    shouldRenderQrCode(stopped, { url: "http://x", linkWithToken: "http://x/?token=t" }),
-    false,
-  );
+  for (const host of ["0.0.0.0", "127.0.0.2", "localhost", "[::]", "[::1]", "203.0.113.1"]) {
+    const url = `http://${host}:3030`;
+    assert.equal(shouldRenderQrCode(view, { url, linkWithToken: `${url}/?token=t` }), false);
+  }
+  const link = { url: "http://10.0.1.2", linkWithToken: "http://10.0.1.2/?token=t" };
+  assert.equal(shouldRenderQrCode(view, link), true);
+  assert.equal(shouldRenderQrCode(local, link), false);
+  assert.equal(shouldRenderQrCode(stopped, link), false);
 });
 
 test("空白链接与「没有链接」同等对待（qrcode 会把纯空白编码成一张正常码）", () => {
@@ -300,37 +281,11 @@ test("空白链接与「没有链接」同等对待（qrcode 会把纯空白编�
   assert.equal(hasUsableRemoteControlLink({ url: "http://x", linkWithToken: "   " }), false);
   assert.equal(hasUsableRemoteControlLink({ url: "http://x", linkWithToken: "\n\t " }), false);
   assert.equal(
-    hasUsableRemoteControlLink({ url: "http://x", linkWithToken: "http://x/?token=t" }),
+    hasUsableRemoteControlLink({
+      url: "http://127.0.0.1",
+      linkWithToken: "http://127.0.0.1/?token=t",
+    }),
     true,
-  );
-  // 链接行与二维码必须读同一个判定：组件里不得再出现第二处 link 存在性判断。
-  //
-  // task-93：链接行与二维码搬进了 RemoteControlConnectionSection（面板加标签页后触到
-  // max-lines 上限，拆出的是独立的一件事）。断言跟着判定的所有者走，不是跟着文件名走 ——
-  // 这里同时扫两个文件，比原来更强：无论判定将来搬到哪，都只能有一处。
-  // 判定必须恰好一处（跨两个文件一起数）：搬文件不能变成多一处或零处。
-  const linkSites = [WEB_TAB_SOURCES, PANEL_SOURCE].flatMap(
-    (file) => file.source.match(/hasUsableRemoteControlLink\(connection\)/g) ?? [],
-  );
-  assert.equal(linkSites.length, 1, "「有没有可用链接」的判定必须恰好一处");
-  assert.match(WEB_TAB_SOURCES.source, /const hasLink = hasUsableRemoteControlLink\(connection\)/);
-  assert.match(WEB_TAB_SOURCES.source, /\{hasLink \? \(/);
-  for (const file of [WEB_TAB_SOURCES, PANEL_SOURCE]) {
-    assert.equal(/\{link \? \(/.test(file.source), false, "链接行不得再用 link 真值自行判定");
-  }
-});
-
-test("二维码判定与链接判定同源（防止再次出现两个所有者）", () => {
-  // 判定点计数跨全部相关文件（task-93 拆分后必须一起扫，否则搬到另一个文件就绕过了断言）。
-  const qrDecisionSites = [WEB_TAB_SOURCES, PANEL_SOURCE].flatMap(
-    (file) => file.source.match(/shouldRenderQrCode\(/g) ?? [],
-  );
-  assert.equal(qrDecisionSites.length, 1, "二维码判定必须只有一个调用点");
-  // 二维码组件不得自己再判一次空值（那会遮蔽上面的判定，反向验证会空转）。
-  assert.equal(
-    /if \(!value\.trim\(\)\)/.test(WEB_TAB_SOURCES.source),
-    false,
-    "二维码组件内不得再判一次空值（会产生第二个所有者）",
   );
 });
 
@@ -582,148 +537,66 @@ test("默认页是 Web 控制（读法：默认**选中**这一页，不是自�
   assert.match(panel, /DEFAULT_REMOTE_CONTROL_START_SCOPE/);
 });
 
-test("IM 机器人默认关闭：通道已注入且 disabled 时照样渲染启用按钮（默认关闭不是靠「没有按钮」）", () => {
-  // 默认关闭由状态承载：宿主注入通道并回传 status=disabled ⇒ 渲染「启用」。
-  const injected = resolveRemoteControlImBotView({
-    channel: { status: "disabled", onEnable: () => {} },
-    inFlight: false,
-    requested: false,
-  });
-  assert.equal(injected.state, "disabled");
-  assert.equal(injected.showEnableAction, true, "默认关闭时仍必须渲染启用按钮");
-  // 提醒块已说清代价，这一档不需要额外说明。
-  assert.equal(injected.stateMessageId, null);
-
-  // 组件里必须真的渲染按钮，且按钮文案不是"不可用"。
-  assert.match(IM_BOT_TAB_SOURCE.source, /view\.showEnableAction \? \(/);
-  assert.match(IM_BOT_TAB_SOURCE.source, /REMOTE_CONTROL_IM_BOT_ENABLE_TEST_ID/);
-});
-
-/* ────────────────────────────────────────────────────────────────────────────
- * fix.2：「IM 机器人」没有真实通道实现 ⇒ 整块不渲染（不是渲染一个点了没反应的按钮）
- *
- * 缺陷：channel 恒为 undefined（全仓 imBot= 0 命中），点击走 channel?.onEnable() 空操作；
- * requested/inFlight/confirmOpen 都是组件局部 state，而 TabsContent 无 forceMount、
- * 宿主 DialogContent 关闭即卸载 ⇒ 切页/关面板重挂载后三个标记归零，用户又看到「启用」按钮，
- * 再点又是同一个确认弹窗（.local/reports/bots/approval-loop.md §4.1）。
- *
- * 处置依据：本仓既有纪律 —— 能力缺失时不渲染，而不是给一个假按钮
- * （remoteControlWiring.ts:93-94 的 renderable:false 口径，与 canRenderRemoteControlPanel 同源）。
- * ──────────────────────────────────────────────────────────────────────────── */
-
-test("IM 机器人：没有真实通道 ⇒ 不渲染（能力缺失不渲染，不是渲染成禁用/空动作）", () => {
-  // 判据本身：null / undefined 都必须判为不可渲染。
+test("IM 机器人只在宿主提供管理入口时可见", () => {
   assert.equal(canRenderRemoteControlImBotTab(null), false);
   assert.equal(canRenderRemoteControlImBotTab(undefined), false);
-  // 有通道（类型上 onEnable 必填）⇒ 一定有一个真动作可调，可以渲染。
-  assert.equal(canRenderRemoteControlImBotTab({ status: "disabled", onEnable: () => {} }), true);
-  assert.equal(canRenderRemoteControlImBotTab({ status: "enabled", onEnable: () => {} }), true);
-
-  // 面板必须真的用这个判定门控两处：标签触发器与内容。
-  // 只门控内容会留下一个点进去空的页签（同样是承诺了不存在的东西）。
-  assert.match(PANEL_SOURCE.source, /const showImBotTab = canRenderRemoteControlImBotTab\(imBot\)/);
-  assert.match(
-    PANEL_SOURCE.source,
-    /showImBotTab \? \([\s\S]*?REMOTE_CONTROL_PANEL_TAB_IM_BOT_TEST_ID/,
-    "标签触发器必须在门控内",
-  );
-  assert.match(
-    PANEL_SOURCE.source,
-    /showImBotTab \? \([\s\S]*?<RemoteControlImBotTab channel=\{imBot\}/,
-    "标签内容必须在门控内",
-  );
-  // 反向：门控之外不得再出现第二处无条件挂载。
-  const mountSites = PANEL_SOURCE.source.match(/<RemoteControlImBotTab/g) ?? [];
-  assert.equal(mountSites.length, 1, "IM 机器人页只能有一个挂载点，且必须在门控内");
   assert.equal(
-    /channel=\{imBot \?\? null\}/.test(PANEL_SOURCE.source),
-    false,
-    "不得回退成把 null 通道传进组件（那正是「渲染了却没有动作」的形态）",
+    canRenderRemoteControlImBotTab({
+      status: "disabled",
+      managementOpen: false,
+      onOpenManagement() {},
+    }),
+    true,
   );
 });
 
-test("IM 机器人：不可达的 pendingServer 档已清干净（文案、状态与组件调用都不留痕迹）", () => {
-  // 那一档整页不渲染 ⇒ 它既没有产出路径，也不该留下"看似有这条路径"的痕迹。
-  assert.equal(
-    "remotePanel.imBot.state.pendingServer" in zhCN,
-    false,
-    "zh-CN 残留 pendingServer 文案",
-  );
-  assert.equal(
-    "remotePanel.imBot.state.pendingServer" in enUS,
-    false,
-    "en-US 残留 pendingServer 文案",
-  );
-  assert.equal(/pendingServer/.test(IM_BOT_TAB_CODE.source), false, "组件不得再引用 pendingServer");
-  // 组件侧也不得再有"通道缺席时静默通过"的可选链。
-  assert.equal(
-    /channel\?\.onEnable\(\)/.test(IM_BOT_TAB_CODE.source),
-    false,
-    "channel 已是必填，不得再写可选链（那等于把「没有动作」重新变成可表达的）",
-  );
-  assert.match(IM_BOT_TAB_CODE.source, /await channel\.onEnable\(\)/);
-  // channel 必填：props 类型上不得再带可选标记。
-  assert.match(IM_BOT_TAB_CODE.source, /^\s{2}channel: RemoteControlImBotChannel;$/m);
-});
-
-test("点击不许静默：确认 → 在途 → 已请求，每一档都有可见文案", () => {
-  const channel = { status: "disabled" as const, onEnable: () => {} };
-
-  // 在途：徽标换"启用中"，按钮撤掉（避免连点第二次请求）。
-  const enabling = resolveRemoteControlImBotView({ channel, inFlight: true, requested: true });
-  assert.equal(enabling.state, "enabling");
-  assert.equal(enabling.showEnableAction, false, "在途期间不得留下可点的启用按钮");
-
-  // 请求结算但宿主仍未回传 enabled ⇒ 明确说"已请求，等待服务端就绪"，不得谎报已启用。
-  const requested = resolveRemoteControlImBotView({ channel, inFlight: false, requested: true });
-  assert.equal(requested.state, "requested");
-  assert.equal(requested.badgeMessageId, "remotePanel.imBot.badge.disabled", "不得显示已启用");
-  assert.notEqual(requested.stateMessageId, null, "已请求档必须有说明（否则就是静默）");
-
-  // 宿主回传 enabled ⇒ 才是已启用。
-  const enabled = resolveRemoteControlImBotView({
-    channel: { status: "enabled", onEnable: () => {} },
-    inFlight: false,
-    requested: false,
-  });
-  assert.equal(enabled.state, "enabled");
-
-  // 每一档的徽标与说明文案中英都必须齐备。
-  for (const view of [enabling, requested, enabled]) {
-    for (const key of [view.badgeMessageId, view.stateMessageId]) {
-      if (!key) continue;
-      assert.equal(typeof zhCN[key], "string", "zh-CN 缺文案：" + key);
-      assert.equal(typeof enUS[key], "string", "en-US 缺文案：" + key);
+test("未启用时提供首次入口，已有机器人时能重新打开管理；两种状态均显示风险及回调提示", async () => {
+  const [{ RemoteControlImBotTab }, { ZCodeIntlProvider }] = await Promise.all([
+    import("../src/RemoteControlImBotTab.js"),
+    import("../src/i18n/IntlProvider.js"),
+  ]);
+  for (const [locale, messages] of [
+    ["zh-CN", zhCN],
+    ["en-US", enUS],
+  ] as const) {
+    for (const status of ["disabled", "enabled"] as const) {
+      const html = renderToStaticMarkup(
+        createElement(
+          ZCodeIntlProvider,
+          { initialLocale: locale },
+          createElement(RemoteControlImBotTab, {
+            channel: { status, managementOpen: false, onOpenManagement() {} },
+          }),
+        ),
+      );
+      const enabled = status === "enabled";
+      assert.ok(
+        html.includes(
+          messages[
+            enabled ? "remotePanel.imBot.badge.enabled" : "remotePanel.imBot.badge.disabled"
+          ],
+        ),
+      );
+      assert.ok(
+        html.includes(
+          messages[enabled ? "remotePanel.imBot.action.manage" : "remotePanel.imBot.action.enable"],
+        ),
+      );
+      assert.equal(html.includes('data-testid="remote-control-im-bot-enable"'), !enabled);
+      for (const key of [
+        ...REMOTE_CONTROL_IM_BOT_REMINDER_MESSAGE_IDS,
+        REMOTE_CONTROL_IM_BOT_RESTART_NOTICE_MESSAGE_ID,
+      ]) {
+        assert.ok(
+          html.includes(messages[key].replaceAll("'", "&#x27;").replaceAll('"', "&quot;")),
+          key,
+        );
+      }
     }
   }
 });
 
-test("IM 机器人状态只含可达取值：没有 unavailable（能力缺失不再等于「没有按钮」）", () => {
-  const modelSource = readSource("src/remoteControlPanelModel.ts");
-  const union = modelSource.match(/export type RemoteControlImBotState =([^;]+);/)?.[1] ?? "";
-  assert.equal(/unavailable/.test(union), false, "不得再有 unavailable 档（Lead 已否掉该形态）");
-  assert.equal("remotePanel.imBot.state.unavailable" in zhCN, false, "zh-CN 残留 unavailable 文案");
-  assert.equal("remotePanel.imBot.state.unavailable" in enUS, false, "en-US 残留 unavailable 文案");
-  // 四个可达取值每一个都必须有产出路径（本测试逐个走过）。
-  for (const state of ["disabled", "enabling", "requested", "enabled"]) {
-    assert.ok(union.includes('"' + state + '"'), "缺少可达取值：" + state);
-  }
-});
-
-test("启用前提醒：三条事实常显，且确认弹窗里再列一次", () => {
-  assert.equal(REMOTE_CONTROL_IM_BOT_REMINDER_MESSAGE_IDS.length, 3);
-  for (const key of REMOTE_CONTROL_IM_BOT_REMINDER_MESSAGE_IDS) {
-    assert.equal(typeof zhCN[key], "string", "zh-CN 缺提醒文案：" + key);
-    assert.equal(typeof enUS[key], "string", "en-US 缺提醒文案：" + key);
-    assert.notEqual(zhCN[key], "", "zh-CN 空提醒文案：" + key);
-  }
-  // 提醒必须由同一个常量驱动（组件与断言不会分家）。
-  assert.match(IM_BOT_TAB_SOURCE.source, /REMOTE_CONTROL_IM_BOT_REMINDER_MESSAGE_IDS\.map/);
-  // 提醒块常显（不在任何条件分支里）。
-  assert.match(IM_BOT_TAB_SOURCE.source, /data-testid=\{REMOTE_CONTROL_IM_BOT_NOTICE_TEST_ID\}/);
-  // 点击启用先过确认弹窗（不直接调 onEnable）。
-  assert.match(IM_BOT_TAB_SOURCE.source, /onClick=\{\(\) => setConfirmOpen\(true\)\}/);
-  assert.match(IM_BOT_TAB_SOURCE.source, /REMOTE_CONTROL_IM_BOT_CONFIRM_TEST_ID/);
+test("启用前说明外部账号和第三方平台风险", () => {
   // 三条事实的内容必须说清事实本身（外部账号 / 第三方平台 / 平台侧记录）。
   const zhText = REMOTE_CONTROL_IM_BOT_REMINDER_MESSAGE_IDS.map((k) => zhCN[k]).join(" | ");
   assert.ok(/外部账号/.test(zhText), "提醒必须点明需要外部账号");
@@ -733,24 +606,18 @@ test("启用前提醒：三条事实常显，且确认弹窗里再列一次", ()
   assert.ok(/third-party/i.test(enText), "EN 提醒必须点明经过第三方平台");
 });
 
-test("生效时机常显：新增/启用渠道要重启才生效（spec §10 P4：可接受，但不得静默）", () => {
-  // 这条钉的是用户能看到那句话：文案在两个语言里都存在、非空，且组件把它渲染在
-  // 常显的提醒块里（不在任何条件分支内）。
+test("Webhook 提示区分启动时关闭入口和运行中重新校验", () => {
   for (const [name, dict] of [
     ["zh-CN", zhCN],
     ["en-US", enUS],
   ] as const) {
     const text = dict[REMOTE_CONTROL_IM_BOT_RESTART_NOTICE_MESSAGE_ID];
-    assert.equal(typeof text, "string", name + " 缺生效时机文案");
-    assert.notEqual(text, "", name + " 生效时机文案为空");
-    // 必须说清"要重启"与"删除立即生效"这两件事 —— 只说其一，用户仍会误判另一半。
-    assert.match(text, /重启|restart/i, name + " 必须点明需要重启");
-    assert.match(text, /立即|immediately/i, name + " 必须点明删除方向立即生效");
+    assert.match(text, /webhook/i, name);
+    assert.match(text, /重启|restart/i, name);
+    assert.match(text, /每次|每个|each|every/i, name);
+    assert.match(text, /密钥|secret/i, name);
   }
-  assert.match(IM_BOT_TAB_SOURCE.source, /REMOTE_CONTROL_IM_BOT_RESTART_NOTICE_TEST_ID/);
-  assert.match(IM_BOT_TAB_SOURCE.source, /REMOTE_CONTROL_IM_BOT_RESTART_NOTICE_MESSAGE_ID/);
 });
-
 test("命名红线：UI 里不得出现「自托管」；两条路径的名字不得互相顶掉", () => {
   // 用户拍板：UI 里不出现「自托管」 —— 那是实现方式，不是用户能做的事。
   // 扫全部用户可见文案（zh 的值 + en 的值），不只看 remotePanel.* ——

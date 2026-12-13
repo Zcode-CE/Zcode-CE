@@ -6,11 +6,7 @@ import {
   type BotsConfigFile,
 } from "@zcode/shared";
 import type { ICredentialService } from "../credential/credential.js";
-import {
-  FeishuSdkUnavailableError,
-  startFeishuBotWebSocket,
-  type FeishuWebSocketClient,
-} from "./providers/feishuProvider.js";
+import { FeishuSdkUnavailableError, startFeishuBotWebSocket } from "./providers/feishuProvider.js";
 import {
   acquireFeishuWebSocketLock,
   assertBotCallbackSucceeded,
@@ -20,7 +16,6 @@ import {
   type BotRuntimeLogger,
   type BotRuntimeStatusSink,
   waitFor,
-  waitForAbort,
 } from "./channelRuntime.js";
 
 interface FeishuChannelRuntimeDeps {
@@ -63,7 +58,21 @@ export function createFeishuChannelRuntime(deps: FeishuChannelRuntimeDeps) {
   }
 
   async function runBot(bot: BotConfig, signal: AbortSignal): Promise<void> {
-    let client: FeishuWebSocketClient | null = null;
+    function setConnectionState(state: "connecting" | "reconnecting" | "connected") {
+      if (signal.aborted) return;
+      if (state !== "connected") deps.onConnectionInvalidated?.(bot.id);
+      deps.statusSink.setRuntimeStatus({
+        botId: bot.id,
+        provider: bot.provider,
+        status: "connected",
+        messageId:
+          state === "connected"
+            ? "bots.runtime.feishuWebSocketRunning"
+            : "bots.runtime.feishuWebSocketConnecting",
+        message: `Feishu WebSocket is ${state === "connected" ? "running" : state}.`,
+      });
+    }
+
     while (!signal.aborted) {
       let lock: Awaited<ReturnType<typeof acquireFeishuWebSocketLock>>;
       try {
@@ -82,50 +91,31 @@ export function createFeishuChannelRuntime(deps: FeishuChannelRuntimeDeps) {
           botId: bot.id,
           provider: bot.provider,
           status: "error",
+          messageId: undefined,
           message: `Feishu WebSocket lock failed: ${error instanceof Error ? error.message : String(error)}`,
         });
         await waitFor(5_000, signal);
         continue;
       }
       if (!lock) {
+        if (signal.aborted) return;
         deps.statusSink.setRuntimeStatus({
           botId: bot.id,
           provider: bot.provider,
           status: "idle",
+          messageId: undefined,
           message: "Feishu WebSocket is handled by another ZCode window.",
         });
         await waitFor(BOT_RUNTIME_LOCK_RETRY_MS, signal);
         continue;
       }
-      let retryAfterError = false;
       try {
-        deps.statusSink.setRuntimeStatus({
-          botId: bot.id,
-          provider: bot.provider,
-          status: "connected",
-          messageId: "bots.runtime.feishuWebSocketConnecting",
-          message: "Feishu WebSocket is connecting.",
-        });
-        deps.onConnectionInvalidated?.(bot.id);
-        client = await startFeishuBotWebSocket({
+        if (signal.aborted) return;
+        setConnectionState("connecting");
+        const client = await startFeishuBotWebSocket({
           bot,
           signal,
-          onConnectionStateChange: (state) => {
-            if (state === "reconnecting") deps.onConnectionInvalidated?.(bot.id);
-            deps.statusSink.setRuntimeStatus({
-              botId: bot.id,
-              provider: bot.provider,
-              status: "connected",
-              message:
-                state === "reconnecting"
-                  ? "Feishu WebSocket is reconnecting."
-                  : "Feishu WebSocket is running.",
-              messageId:
-                state === "reconnecting"
-                  ? "bots.runtime.feishuWebSocketConnecting"
-                  : "bots.runtime.feishuWebSocketRunning",
-            });
-          },
+          onConnectionStateChange: setConnectionState,
           deps: {
             loadCredential: (key) => deps.credentialService.load(key),
           },
@@ -142,47 +132,29 @@ export function createFeishuChannelRuntime(deps: FeishuChannelRuntimeDeps) {
             return callbackResult.replies[0];
           },
         });
-        deps.statusSink.setRuntimeStatus({
-          botId: bot.id,
-          provider: bot.provider,
-          status: "connected",
-          // 修复：运行状态会直接展示到 UI。补充 messageId，让前端按当前语言渲染，message 仅作为旧版本兜底。
-          message: "Feishu WebSocket is running.",
-          messageId: "bots.runtime.feishuWebSocketRunning",
-        });
-        // Bugfix：首次 ready 不是长连接生命周期终点。SDK 重连耗尽必须进入 catch，
-        // 才能更新错误状态、关闭 client、释放跨窗口锁并进入外层恢复循环。
-        await Promise.race([waitForAbort(signal), client.terminated]);
-      } catch (error) {
-        if (signal.aborted) {
-          return;
+        try {
+          setConnectionState("connected");
+          // SDK 包装层同时处理取消；在此另设 abort 监听会在每次重试后残留。
+          await client.terminated;
+        } finally {
+          client.close();
         }
+      } catch (error) {
+        if (signal.aborted) return;
+        const loadFailed = error instanceof FeishuSdkUnavailableError;
         deps.statusSink.setRuntimeStatus({
           botId: bot.id,
           provider: bot.provider,
           status: "error",
-          message: `Feishu WebSocket failed: ${error instanceof Error ? error.message : String(error)}`,
+          // 状态按字段合并，连接错误不能沿用上一次的「运行中」或组件加载提示。
+          messageId: loadFailed ? "bots.runtime.feishuSdkLoadFailed" : undefined,
+          message: loadFailed
+            ? error.message
+            : `Feishu WebSocket failed: ${error instanceof Error ? error.message : String(error)}`,
         });
-        // Modified by ZCode: 缺 SDK 是永久性条件（本仓库不随包分发
-        // @larksuiteoapi/node-sdk），重试永远不会成功。继续 5s 自旋只会刷日志、
-        // 并把用户面永久停在一个不会自愈的 error 上。这里直接退出 runBot，
-        // 让状态停在上面那条可操作错误上。
-        if (error instanceof FeishuSdkUnavailableError) {
-          return;
-        }
-        retryAfterError = true;
+        // Modified by ZCode: 加载组件失败无法靠重连恢复；交由宿主修复安装或部署后重新启动。
+        if (loadFailed) return;
       } finally {
-        if (client) {
-          try {
-            client.close();
-          } catch (error) {
-            deps.logger.debug(
-              undefined,
-              `close Feishu WebSocket failed bot=${bot.id}: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
-          client = null;
-        }
         await lock.release().catch((error: unknown) => {
           deps.logger.warn(
             undefined,
@@ -190,10 +162,8 @@ export function createFeishuChannelRuntime(deps: FeishuChannelRuntimeDeps) {
           );
         });
       }
-      // 修复原因：重试退避不能占着旧 client 和跨窗口锁等待，必须先完整清理资源。
-      if (retryAfterError) {
-        await waitFor(5_000, signal);
-      }
+      // 退避时让其他窗口也能接管该应用。
+      await waitFor(5_000, signal);
     }
   }
 

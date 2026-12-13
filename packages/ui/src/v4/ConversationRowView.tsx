@@ -108,6 +108,7 @@ import {
   isConversationReasoningRowVisible,
   type ConversationRowRenderContext,
 } from "@/v4/conversationRowContext.js";
+import { ProviderToolCallRow } from "@/v4/ProviderToolCallRow.js";
 import { toolCallRowToLegacyNode } from "@/v4/toolCallRowAdapter.js";
 import { CodeCommentAttachmentChip } from "@/v4/composer/CodeCommentAttachmentChip.js";
 import {
@@ -2158,6 +2159,14 @@ function ConversationRowViewImpl({
     case "timelineMarker":
       return <TimelineMarkerRowView row={row} context={context} />;
     case "toolCall":
+      // 服务端工具名不是本地工具身份；在 Todo 过滤和工作流、文件等操作分发前分流。
+      if (row.providerExecuted) {
+        return (
+          <RowShell rowId={row.rowId} className="py-0">
+            <ProviderToolCallRow row={row} />
+          </RowShell>
+        );
+      }
       // 只在 ToolCallBlock 内返回 null 会留下空 RowShell 和多余间距；
       // 在行分发处按同一工具身份规则裁剪，设置关闭时不产生任何 Todo DOM。
       if (

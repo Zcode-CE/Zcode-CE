@@ -51,7 +51,7 @@ const FAKE_ZCODE_BASE: Record<string, unknown> = {
   notifyRendererReady: () => {},
   showTaskNotification: () => {},
   syncWindowTabs: () => {},
-  syncWindowUnreadCount: () => {},
+  syncWindowUnreadTasks: () => {},
   syncActiveTaskSession: () => {},
   onFocusTab: () => () => {},
   onNewTask: () => () => {},

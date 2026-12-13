@@ -10,6 +10,10 @@ export interface SkillMetadata {
 export interface SkillSummary {
   id: string;
   name: string;
+  /**
+   * 发现时由共享扫描策略限制为最多 1024 个 UTF-16 码元，不拆开代理对。
+   * 仅超限时列表与 CLI 报 skill_description_too_long 警告；技能仍可加载，正文与源文件不变。
+   */
   description: string;
   body: string;
   path: string;

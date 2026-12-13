@@ -144,7 +144,9 @@ function getTodoReminderTurnCounts(
 
     if (
       turnsSinceLastTodoWrite === undefined &&
-      entry.message.toolCalls?.some((toolCall) => toolCall.name === "TodoWrite")
+      entry.message.toolCalls?.some(
+        (toolCall) => !toolCall.providerExecuted && toolCall.name === "TodoWrite",
+      )
     ) {
       turnsSinceLastTodoWrite = assistantTurnsAfterCurrentEntry;
     }

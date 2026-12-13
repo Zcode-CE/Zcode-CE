@@ -106,8 +106,7 @@ export const WorkflowRunStatusHeader = memo(function WorkflowRunStatusHeader({
   resumable: boolean;
   run: WorkflowRunState | undefined;
   /**
-   * 「已保存」芯片与「保存」/「再次运行」（docs/dynamic-workflow/transcript-and-notifications.md
-   * 「Saving the run, and running it again」）。同一个 run 在完成卡与这里必须说同一句话，所以两处
+   * 「已保存」芯片与「保存」/「再次运行」。同一个 run 在完成卡与这里必须说同一句话，所以两处
    * 用的是同一个控制器造出来的这两个节点，本组件只负责摆位置：动词排在 Stop 之前，芯片在第二行。
    * `null` / 缺席即没有服务上下文（那时一个控件都不画）。
    */

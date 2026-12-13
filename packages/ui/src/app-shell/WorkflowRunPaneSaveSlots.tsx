@@ -1,5 +1,5 @@
-// run 侧板状态头上的「保存 / 再次运行」接线（docs/dynamic-workflow/transcript-and-notifications.md
-// 「Saving the run, and running it again」）。
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
+// run 侧板状态头上的「保存 / 再次运行」接线。
 //
 // 与完成卡共用同一个控制器（经 `WorkflowRunSaveSlotsBoundary` 挂载），因此同一个 run 在两处说
 // 同一句话；侧板这边只多两件事：候选从父会话的行窗口建，那条用户消息也发进父会话。
@@ -39,7 +39,7 @@ export function WorkflowRunPaneSaveSlots({
 
 function useWorkflowRunPaneSaveHost(params: WorkflowRunPaneSaveParams): WorkflowRunSaveSlotsHost {
   const { rows, run, tab } = params;
-  // 灰度门（docs/dynamic-workflow/launch.md「Gray release」）与 Resume 同一道；命令走侧板所在的
+  // 灰度门与 Resume 同一道；命令走侧板所在的
   // 那条会话连接（与 Stop / Resume 同一个 sendCommand）。
   const { enabled } = useDynamicWorkflowAvailability();
   const { sendCommand } = useV4Conversation();

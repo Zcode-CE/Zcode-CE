@@ -11,24 +11,7 @@ import { createWeixinBotProvider } from "../src/bots/providers/weixinProvider.js
 import { BotAttachmentUrlRejectedError } from "../src/bots/attachmentUrlGuard.js";
 import { getAppConfigDir, setDataBaseDir } from "../src/paths.js";
 
-/**
- * 微信渠道附件下载的安全回归（S1 + T4）。
- *
- * 背景：入站 payload 里的 download_url（或 attachments[].downloadUrl）完全由请求方
- * 控制。botsService.resolveAttachmentBytes 原先是「先调用 provider.downloadAttachment、
- * 再回退通用 guarded 路径」，而 weixin 的 downloadAttachment 曾是裸 fetch——没有目标
- * 判据也没有超时，等于把「让服务端请求任意 URL」开放给能打到入站面的人。
- *
- * 两层防护各自独立钉死（单层被改掉时另一层仍承重）：
- * - provider 层：weixinProvider.downloadAttachment 复用 fetchBotAttachmentFromUrl；
- * - choke point：resolveAttachmentBytes 在调 provider 之前先 assertAllowedAttachmentUrl。
- *
- * 判别实验（修复前实测，非源码推理）：起一个 127.0.0.1 探针 server，用真实
- * handleProviderCallbackResponse 投递带 downloadUrl 的附件——修复前 server 被命中 1 次
- * （服务端真的对回环发起了请求）；修复后 0 次。第二条用例就是这个实验的固化版。
- *
- * 运行：cd packages/services && node --import tsx --test test/botWeixinAttachmentGuard.test.ts
- */
+// 分别验证渠道下载和真实回调，避免其中一层的拒绝掩盖另一层的回归。
 
 test("provider 层：weixin downloadAttachment 拒绝指向回环的 downloadUrl", async () => {
   const provider = createWeixinBotProvider({ loadCredential: async () => null });
@@ -77,16 +60,7 @@ function weixinBot() {
   };
 }
 
-/**
- * 真实回调投递 + 本地 127.0.0.1 探针 server。
- *
- * 微信首条入站消息会被 handleWeixinFirstActivation 拦下（写 weixinActivatedAt + 回
- * 欢迎语），附件不在首条消息里处理；先投一条普通消息完成激活，第二条才带附件。
- * 两条消息的回复发送都会因缺 weixin token 抛错——抛错点在 send、在任何网络请求
- * 之前，与本判据无关；断言它正是「缺 token」这一已知错误，证明业务处理已走到
- * 回复阶段（而非在别处早退把缺陷藏起来）。
- */
-async function withWeixinCallbackProbe(run: () => Promise<void>): Promise<void> {
+test("微信回调处理附件并回复，不能向回环地址发送请求", async () => {
   const home = await mkdtemp(join(tmpdir(), "zcode-weixin-guard-"));
   setDataBaseDir(home);
   const hits: string[] = [];
@@ -114,58 +88,45 @@ async function withWeixinCallbackProbe(run: () => Promise<void>): Promise<void> 
       settingService: {
         get: async () => ({ lastWorkspaceSession: [{ kind: "local", workspacePath: home }] }),
         update: async () => undefined,
-        updateDataBaseDir: async () => undefined,
         ensureDefaultProject: async () => ({ path: home, created: false }),
       } as never,
       runStartupBackgroundTasks: false,
     });
-    for (const withAttachment of [false, true]) {
-      try {
-        await service.handleProviderCallbackResponse("weixin", {
-          botId: "bot-1",
-          msgs: [
+    try {
+      // 首条消息只激活微信。两次都应走到发送回复，不能因回调提前返回而误判为安全。
+      for (const message of [
+        { text: "激活" },
+        {
+          text: "请查看这份附件",
+          attachments: [
             {
-              from_user_id: "u-1",
-              text: withAttachment ? "请查看这份附件" : "激活",
-              ...(withAttachment
-                ? {
-                    attachments: [
-                      {
-                        kind: "file",
-                        id: "a1",
-                        filename: "probe.bin",
-                        downloadUrl: probe,
-                        providerMetadata: { weixinAesKey: "0".repeat(16) },
-                      },
-                    ],
-                  }
-                : {}),
+              kind: "file",
+              id: "a1",
+              filename: "probe.bin",
+              downloadUrl: probe,
+              providerMetadata: { weixinAesKey: "0".repeat(16) },
             },
           ],
-        });
-      } catch (error) {
-        assert.match(
-          error instanceof Error ? error.message : String(error),
+        },
+      ]) {
+        await assert.rejects(
+          service.handleProviderCallbackResponse("weixin", {
+            botId: "bot-1",
+            msgs: [{ from_user_id: "u-1", ...message }],
+          }),
           /Weixin iLink bot token is missing/,
-          "sendOutbound 崩溃必须是缺 token（证明业务处理已走到回复阶段，而非别处早退）",
+          message.text,
         );
       }
+    } finally {
+      // 同步关闭只发起回收，读状态时的延迟写入可能与删除临时目录竞争。
+      await service.disposeAllAndWait();
     }
-    service.disposeAll();
-    await run();
   } finally {
     console.log = originalLog;
-    server.close();
+    await server[Symbol.asyncDispose]();
     setDataBaseDir(null);
     await rm(home, { recursive: true, force: true });
   }
-  assert.equal(hits.length, 0, "SSRF 目标不得被请求：" + JSON.stringify(hits));
-}
-
-test("choke point：真实回调投递里 downloadUrl 指向回环 ⇒ 服务端不得发出请求", async () => {
-  await withWeixinCallbackProbe(async () => {
-    // 断言在 withWeixinCallbackProbe 的 finally：hits.length === 0。
-    // 反向验证（修复前实测）：把 botsService 的 choke point 与 weixinProvider 的
-    // fetchBotAttachmentFromUrl 都摘掉 ⇒ hits 变 1，本用例即失败。
-  });
+  assert.deepEqual(hits, [], "不应向本机发送附件请求");
 });

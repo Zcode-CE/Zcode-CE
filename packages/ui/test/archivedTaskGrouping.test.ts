@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { groupArchivedTasksByWorkspace } from "../src/workspace-archived-tasks/groupArchivedTasks.js";
+import {
+  getArchivedTaskPage,
+  groupArchivedTasksByWorkspace,
+} from "../src/workspace-archived-tasks/groupArchivedTasks.js";
+import { deleteArchivedTask } from "../src/workspace-archived-tasks/deleteArchivedTask.js";
 
 /**
  * W4 批次 1 的纯逻辑：归档任务按工作区分组（跨工作区视图）。
@@ -38,4 +42,41 @@ test("标签由调用方给出，单工作区也只有一个组", () => {
   );
   assert.equal(groups.length, 1);
   assert.equal(groups[0]?.label, "Backend");
+});
+
+test("归档单组也默认收起，同路径工作区独立展开与分页，计数保留完整成员", () => {
+  const rows = Array.from({ length: 22 }, (_, index) => ({
+    workspacePath: "/repo",
+    workspaceIdentity: index === 0 ? "remote" : undefined,
+    taskId: String(Math.max(0, index - 1)),
+  }));
+  const [remote, local] = groupArchivedTasksByWorkspace(
+    rows,
+    (task) => task.workspaceIdentity ?? task.workspacePath,
+    () => "Repo",
+  );
+  const expanded = new Set<string>();
+  assert.deepEqual(getArchivedTaskPage(local!, expanded, 20).items, []);
+  expanded.add("/repo");
+  assert.deepEqual(getArchivedTaskPage(local!, expanded, 20).items, rows.slice(1, 21));
+  assert.equal(getArchivedTaskPage(local!, expanded, 20).hasMore, true);
+  assert.deepEqual(getArchivedTaskPage(remote!, expanded, 20).items, []);
+  assert.deepEqual(getArchivedTaskPage(local!, expanded, 40).items, rows.slice(1));
+  assert.equal(local!.items.length, 21);
+});
+
+test("确认删除时已恢复的任务不能删除或清草稿；成功后只清精确目标", async () => {
+  const target = { workspacePath: "/repo", workspaceIdentity: "remote", taskId: "shared" };
+  const removed: (typeof target)[] = [];
+  let archived = false;
+  const service = {
+    deleteArchivedTask: async (task: { workspaceIdentity?: string }) =>
+      task.workspaceIdentity === "remote" && archived,
+  };
+  const remove = () => deleteArchivedTask(service, target, (task) => removed.push(task));
+  await remove();
+  assert.deepEqual(removed, []);
+  archived = true;
+  await remove();
+  assert.deepEqual(removed, [target]);
 });

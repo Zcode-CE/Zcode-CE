@@ -36,6 +36,7 @@ import {
   type ProjectConfigFile,
 } from "./project-config.adapter.js";
 import { resolvePluginConfigSources, type PluginConfigSources } from "./plugin-config-sources.js";
+import type { SkillSessionOptions } from "../skills/session-policy.js";
 
 export type {
   PluginConfigScope,
@@ -96,6 +97,7 @@ export interface ConfigResult {
        */
       workspaceHookRuntimeRoot?: WorkspaceHookRuntimeRoot;
     };
+    skills: SkillSessionOptions;
     plugins: PluginConfigSources;
     mcp: {
       serverSources: Record<string, McpServerConfigSource>;
@@ -135,9 +137,7 @@ export function createConfig(options: ConfigFactoryOptions = {}): ConfigResult {
  * toggle 恒报 workspace_hooks_bundle_changed、授权后永不匹配。生产运行时（create-app）走
  * 本函数，同步 createConfig 保留给不参与 Hook 信任的装配调用方。
  */
-export async function createConfigAsync(
-  options: ConfigFactoryOptions = {},
-): Promise<ConfigResult> {
+export async function createConfigAsync(options: ConfigFactoryOptions = {}): Promise<ConfigResult> {
   const discovery = discoverProjectConfigs(options);
   const workspacePath = resolve(options.workingDirectory ?? process.cwd());
   // 与快照使用同一批 sources：reviewItemId 才能一一对应，映射不完整会被记成 unverifiable。
@@ -314,6 +314,16 @@ function assembleConfig(
         uiThemePath: projectUiThemePath,
         ...(workspaceHookSnapshot ? { workspaceHookSnapshot } : {}),
         workspaceHookRuntimeRoot,
+      },
+      // skills.roots 合并后只剩值，看不出是谁声明的。按来源分别保留，项目永远不能
+      // 覆盖、冒充用户授权；同层仍按最后一次明确声明的数组解析。
+      skills: {
+        workingDirectory: workspacePath,
+        userConfigPath: options.skipUserConfig ? undefined : userConfigResult.path,
+        userRoots: userConfigResult.config.skills?.roots,
+        projectRoots: projectConfigResult.config.skills?.roots,
+        projectConfigPaths: projectSummary.discoveredPaths,
+        explicitProjectConfigPath: options.projectConfigPath && resolve(options.projectConfigPath),
       },
       plugins: pluginConfigSources,
       mcp: {

@@ -1,18 +1,27 @@
 // --- 来源与归属 ---
 // 归属: ZCode-CE 自研（self）。无上游来源。
-// 目的: check_pdf.mjs 的回归测试。夹具是**程序化拼装的最小 PDF**（零第三方依赖），
-//       不依赖任何 PDF 库 —— 与 documents-plugin/test/checkOfficePrefix.test.mjs 用真实库产物
-//       打盲区的动机一致，但这里刻意不用真实库产物：校验器的契约是「结构」，而结构可以逐字节控制。
+// 目的: check_pdf.mjs 的结构夹具用程序化拼装的最小 PDF，逐字节控制错误；
+//       大字符集的复制回归另用真实 PDFKit 产物，防止生成器和校验器同时漏掉错误。
 // 变异验证: 每个负例都对应一条真实失效形态，去掉对应检查项后该用例必须变红（否则断言没有牙齿）。
 // ---------------------------------------------------------------------------
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import PDFDocument from "pdfkit";
+import { openSync } from "fontkit";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { decodeStream, parsePdf } from "../scripts/lib/pdf-structure.mjs";
+import { collectDocumentText, normalizeModel, renderPdf } from "../scripts/lib/pdf-render.mjs";
+import { checkPdf } from "../scripts/lib/pdf-checks.mjs";
 
+// 使用仓库已有的 PDF.js 字体，不依赖系统字体，也不随插件分发。
+const font = fileURLToPath(
+  import.meta.resolve("pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf"),
+);
 const CHECKER = fileURLToPath(new URL("../scripts/check_pdf.mjs", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "check-pdf-"));
 test.after(() => rmSync(workDir, { recursive: true, force: true }));
@@ -92,7 +101,9 @@ function buildPdf(options = {}) {
           return `<${units.join(" ")}>`;
         })
         .join(" ");
-      body = preamble + `1 beginbfrange\n<0001> <${codes.length.toString(16).padStart(4, "0")}> [${destinations}]\nendbfrange\nendcmap\nend\nend\n`;
+      body =
+        preamble +
+        `1 beginbfrange\n<0001> <${codes.length.toString(16).padStart(4, "0")}> [${destinations}]\nendbfrange\nendcmap\nend\nend\n`;
     } else {
       const entries = codes
         .map(
@@ -163,6 +174,59 @@ test("正例：结构完整、页数一致、文本层可断言", () => {
   assert.equal(result.report.summary.pages, 2);
 });
 
+test("报告不得覆盖 PDF 或源文本，同一文件的链接别名也不例外", () => {
+  const { bytes, text } = buildPdf({ text: "输入保护" });
+  const pdf = write("protected.pdf", bytes);
+  const source = write("protected.txt", text);
+  const hard = join(workDir, "source-alias");
+  linkSync(source, hard);
+  const outputs = [pdf, source, hard];
+  if (process.platform !== "win32") {
+    const soft = join(workDir, "input-link");
+    symlinkSync(pdf, soft);
+    outputs.push(soft);
+  }
+  for (const out of outputs) {
+    const result = runChecker([pdf, "--text", source, "--out", out]);
+    assert.equal(result.code, 2, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(readFileSync(pdf), bytes);
+    assert.equal(readFileSync(source, "utf8"), text);
+  }
+});
+
+test("报告写入失败只输出一份 JSON，保留页面和失败项；独立报告可覆盖", () => {
+  const pdf = write("report.pdf", buildPdf({ pageCount: 2 }).bytes);
+  const failed = runChecker([pdf, "--out", workDir]);
+  assert.equal(failed.code, 1);
+  assert.equal(failed.report.summary.pages, 2);
+  assert.equal(failed.report.verdict, "fail");
+  assert.deepEqual(failedIds(failed.report), ["output"]);
+  const out = write("report.json", "old".repeat(4096));
+  const ok = runChecker([pdf, "--out", out]);
+  assert.equal(ok.code, 0);
+  assert.equal(readFileSync(out, "utf8"), ok.stdout);
+});
+
+test("生成器拒绝将交付物写回模型或指定字体，不能先清理用户文件", () => {
+  const builder = fileURLToPath(new URL("../scripts/pdf-build.mjs", import.meta.url));
+  const model = write("input.json", "{}");
+  const font = write("user-font.ttf", "font");
+  const linked = join(workDir, "alias.pdf");
+  linkSync(model, linked);
+  for (const out of [model, linked, font]) {
+    const result = spawnSync(
+      process.execPath,
+      [builder, "--in", model, "--font-file", font, "--out", out],
+      { encoding: "utf8" },
+    );
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /--out must differ/);
+    assert.equal(readFileSync(model, "utf8"), "{}");
+    assert.equal(readFileSync(font, "utf8"), "font");
+  }
+});
+
 test("页数不符必须失败（页脚越界被库静默加页的失效形态）", () => {
   const { bytes } = buildPdf({ pageCount: 4 });
   const result = runChecker([write("pages.pdf", bytes), "--count", "2"]);
@@ -222,6 +286,57 @@ test("bfrange 目标数组含多码元项时不得错位（PDFKit 写连续全�
   assert.equal(shifted.code, 1);
   const textOk = runChecker([pdf, "--text", write("bfrange-array.txt", "中——文\n")]);
   assert.equal(textOk.code, 0);
+});
+
+test("文件属性不要求出现在页面上；正文、项目符号和页脚仍校验字形", async () => {
+  const model = normalizeModel({
+    info: { title: "文件标题", author: "作者" },
+    footer: { text: "© {page}" },
+    blocks: [{ type: "list", items: ["Résumé"] }],
+  });
+  const path = join(workDir, "metadata.pdf");
+  const face = { file: font, postscriptName: openSync(font).postscriptName };
+  await renderPdf({
+    PDFDocument,
+    model,
+    fonts: { body: face, bold: face },
+    outPath: path,
+  });
+  const sourceText = collectDocumentText(model);
+  const { report } = checkPdf(path, { contains: ["Résumé", "•", "©"], sourceText });
+  assert.equal(report.verdict, "pass", JSON.stringify(report.checks));
+  model.blocks.push({ type: "heading", text: model.info.title });
+  const mismatch = checkPdf(path, { contains: [], sourceText: collectDocumentText(model) });
+  assert.deepEqual(failedIds(mismatch.report), ["glyphs"]);
+});
+
+test("同一字体超过 256 个字形时，ToUnicode 的范围声明与实际条数一致且可完整取字", async () => {
+  const letters = openSync(font).characterSet.filter((cp) =>
+    /\p{L}/u.test(String.fromCodePoint(cp)),
+  );
+  const text = String.fromCodePoint(...letters.slice(0, 320));
+  const doc = new PDFDocument({ font: null });
+  doc.font(font).text(text);
+  doc.end();
+  const bytes = await buffer(doc);
+
+  // PDFKit #1659：按 256 个映射拆组却只声明 1 条，宽松的取字器能读，PDFium 会拒绝整张表。
+  const { objects } = parsePdf(bytes);
+  const ref = objects
+    .values()
+    .map(({ dict }) => /\/ToUnicode\s+(\d+)\s+0\s+R/.exec(dict))
+    .find(Boolean);
+  assert.ok(ref, "嵌入面必须提供 ToUnicode");
+  const cmap = decodeStream(objects.get(Number(ref[1]))).toString("latin1");
+  let ranges = 0;
+  for (const [, declared, body] of cmap.matchAll(/(\d+)\s+beginbfrange([\s\S]*?)endbfrange/g)) {
+    const actual = body.match(/<[\da-f]+>\s*<[\da-f]+>\s*\[/gi)?.length ?? 0;
+    assert.equal(Number(declared), actual);
+    ranges += actual;
+  }
+  assert.ok(ranges > 1, "夹具必须跨越单组映射的边界");
+  const result = runChecker([write("large-subset.pdf", bytes), "--contains", text]);
+  assert.equal(result.code, 0);
 });
 
 test("视觉检查默认声明为未执行；--require-visual 时必须失败", () => {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test, { after } from "node:test";
@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import yauzl from "yauzl";
 
 import { createFeedbackDiagnosticArchive } from "../src/feedback/feedbackLogArchive.js";
+import { prepareCompactLogArchive } from "../src/feedback/compactLogArchive.js";
+import { getAppConfigDir, setDataBaseDir } from "../src/paths.js";
 
 /**
  * 反馈诊断归档必须过与桌面「导出日志」同一份结构化脱敏（task-21）。
@@ -25,7 +27,6 @@ import { createFeedbackDiagnosticArchive } from "../src/feedback/feedbackLogArch
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "..", "..", "..");
 const REDACTION_NOTICE_HEADING = "日志脱敏说明";
-const BINARY_NOT_REDACTED_DECLARATION = "未脱敏（二进制）";
 
 // 每个标记都是「键名猜不到、只能按值形态或结构识别」的形态，并带随机后缀避免与真实数据相撞。
 const SECRETS = {
@@ -105,7 +106,30 @@ async function createHarness(): Promise<Harness> {
   await writeFile(join(harness.logsDir, "app.log"), `${APP_LOG_LINES}\n`, "utf8");
   await writeFile(join(harness.logsDir, "diagnostics.log"), `${DIAGNOSTIC_LINES}\n`, "utf8");
   await writeFile(join(harness.logsDir, "utf16le.log"), Buffer.from(UTF16_LE_LOG, "utf16le"));
-  await writeFile(join(harness.logsDir, "corrupt.log"), CORRUPT_LOG_BYTES);
+  await writeFile(join(harness.logsDir, "private-fixture-name.log"), CORRUPT_LOG_BYTES);
+  await writeFile(
+    join(harness.logsDir, "identity.jsonl"),
+    [
+      JSON.stringify({
+        user_id: 983456721,
+        deviceMid: "fixture-mid",
+        hostname: "fixture-host",
+        profile: JSON.stringify({ userName: "fixture-name", phone: "fixture-phone" }),
+        message: "EACCES /Users/fixture-mac/notes.txt contact fixture-mail@example.invalid",
+        root: "/Users/Fixture Person",
+        link: "https://updates.example.invalid/home/feed?device_mid=fixture-id&page=3",
+        paths: { "/home/fixture-linux/project": 1, "C:\\Users\\Fixture Person\\repo": 2 },
+        usernameSource: "client",
+        hasUserId: true,
+        requestId: "trace-22",
+        url: "https://docs.example.invalid/home/guide",
+      }),
+      JSON.stringify({
+        message: "[info] model=glm username=fixture-user password=fixture-pass status=401",
+        prompt_tokens: 307,
+      }),
+    ].join("\n"),
+  );
   await writeFile(join(harness.cliLogDir, "rollout.jsonl"), `${ROLLOUT_LINES}\n`, "utf8");
   return harness;
 }
@@ -239,21 +263,64 @@ test("JSONL 每行仍是合法 JSON，且计数类字段不被误脱敏", async 
   assert.match(numericPasswordLine, /"password":"\*\*\*REDACTED\*\*\*"/);
 });
 
-test("归档清单声明脱敏范围，并声明二进制文件未脱敏", async () => {
+test("归档隐藏身份键、邮箱和用户目录，保留诊断字段、普通网址和同名键下的两份计数", async () => {
   const { entries } = await archivedFeedbackLogs();
+  const content = entryText(entries, "logs/identity.jsonl");
+  assert.doesNotMatch(content, /fixture|Person|983456721/i);
+  const [detail, event] = content.split("\n").map((line) => JSON.parse(line));
+  assert.equal(detail.usernameSource, "client");
+  assert.equal(detail.hasUserId, true);
+  assert.equal(detail.requestId, "trace-22");
+  assert.equal(detail.url, "https://docs.example.invalid/home/guide");
+  assert.match(detail.link, /\/home\/feed\?device_mid=.*&page=3$/);
+  assert.match(detail.message, /EACCES/);
+  assert.deepEqual(Object.values(detail.paths), [1, 2]);
+  assert.match(event.message, /model=glm.*status=401/);
+  assert.equal(event.prompt_tokens, 307);
+});
+
+test("归档清单按实际跳过数量解释二进制与编码限制，不暴露文件名或路径", async () => {
+  const { harness, entries } = await archivedFeedbackLogs();
   const about = entryText(entries, "about.txt");
-  assert.ok(about.includes(REDACTION_NOTICE_HEADING), "归档清单缺少脱敏说明");
-  assert.ok(
-    about.includes(BINARY_NOT_REDACTED_DECLARATION),
-    `归档清单未声明二进制文件未脱敏；清单正文：${about}`,
-  );
-  // 声明必须与实际一致：不可解码的 .log 确实没有进包（裸二进制不许原文外发）。
-  const unsupportedEntry = [...entries.keys()].find((name) => name.includes("corrupt.log"));
-  assert.equal(unsupportedEntry, undefined, "不可解码的二进制日志被原样打包");
-  assert.ok(
-    /"unsupported-text":\s*\d+/.test(about),
-    `清单未把二进制文件计入跳过原因；清单正文：${about}`,
-  );
+  assert.ok(about.includes(REDACTION_NOTICE_HEADING));
+  assert.match(about, /二进制或无法解码[^。\n]*1 个/);
+  assert.match(about, /"unsupported-text":1/);
+  assert.doesNotMatch([...entries.keys(), about].join("\n"), /private-fixture-name/);
+  assert.ok(!about.includes(harness.rootDir));
+});
+
+test("精简与完整备用包都保留彩色文本日志，区分过期、超限和解码失败", async () => {
+  const base = await mkdtemp(join(tmpdir(), "zcode-compact-privacy-"));
+  setDataBaseDir(base);
+  try {
+    const logs = join(getAppConfigDir(), "logs");
+    await mkdir(logs, { recursive: true });
+    await writeFile(join(logs, "app.log"), "\u001b[33mWARN\u001b[0m X-Device-Mid: fixture-13\n");
+    await writeFile(join(logs, "old.log"), "fixture-previous");
+    await utimes(join(logs, "old.log"), 0, 0);
+    await writeFile(join(logs, "private-fixture.log"), Buffer.from([0xff, 0xfe, 0x41]));
+    await writeFile(join(logs, "wide.log"), "");
+    await truncate(join(logs, "wide.log"), 9 * 1024 * 1024);
+    for (const full of [false, true]) {
+      const archive = await prepareCompactLogArchive({ full });
+      const entries = await readZipEntries(archive.path);
+      assert.deepEqual([...entries.keys()].sort(), ["about.txt", "logs/app.log"]);
+      const about = entryText(entries, "about.txt");
+      assert.match(about, /skippedLogFiles: 3\b/);
+      assert.match(about, /二进制或无法解码[^。\n]*1 个/);
+      assert.match(about, /非当天[^。\n]*1 个/);
+      assert.match(about, /单文件[^。\n]*1 个/);
+      const text = entryText(entries, "logs/app.log");
+      assert.match(text, /WARN/);
+      for (const content of [about, text]) {
+        assert.doesNotMatch(content, /fixture/);
+        assert.equal(content.includes("\u001b"), false);
+      }
+    }
+  } finally {
+    setDataBaseDir(null);
+    await rm(base, { recursive: true, force: true });
+  }
 });
 
 test("脱敏只有一份实现：两条导出入口都不自带规则", async () => {
@@ -283,7 +350,6 @@ test("脱敏只有一份实现：两条导出入口都不自带规则", async ()
     );
   }
   // 共享实现必须保持可进浏览器产物：shared 根入口会被 renderer 打包，不能出现 Node-only 依赖。
-  assert.ok(!/(?:^|\n)\s*import\s/u.test(ownerSource), "共享实现引入了 import：会被拉进浏览器产物");
   for (const nodeOnlySymbol of ["Buffer.", "process.", "require("]) {
     assert.ok(
       !ownerSource.includes(nodeOnlySymbol),

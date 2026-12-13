@@ -1,273 +1,159 @@
-# 无头服务端：Docker（本地构建，不推镜像）
+# 无头服务端：本地 Docker 部署
 
-> 本页讲**把无头服务端跑在 Docker 容器里**这条形态（ce.3 起提供本地资产）。
-> 本版**不发布镜像到任何 registry**：镜像由你在本地 `docker build` 出来。
-> 平台能力矩阵与「为什么必须 glibc」见 [headless-server.md](./headless-server.md) §10；
-> 参数、安全默认值与旋钮以 [headless-server.md](./headless-server.md) §3–§5.1 为准，本页只讲容器形态与实测。
+从源码构建，不需要从镜像仓库获取 ZCode。服务在容器里运行，浏览器访问宿主机的 `127.0.0.1:3030`。它不会接管桌面端的会话或远程连接。
 
-## 1. 快速开始（compose，推荐）
+## 1. 首次启动（Compose）
 
-```bash
-# 1) 准备令牌（compose 会读同目录 .env）
-printf "ZCODE_SERVER_TOKEN=%s\n" "$(openssl rand -hex 16)" > .env
-: > tokens.txt        # compose 会把它挂成令牌文件（追加即可轮换，见 §6）
-
-# 2) 构建 + 启动（首次会构建镜像，约几分钟）
-docker compose up -d --build
-
-# 3) 探活（本机）
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3030/                                   # 200
-TOKEN=$(grep -o "[0-9a-f]\{32\}" .env)
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3030/api/server-info                   # 401（无令牌）
-curl -s -o /dev/null -w "%{http_code}\n" "http://127.0.0.1:3030/api/server-info?token=$TOKEN"    # 200
-```
-
-然后浏览器打开 `http://127.0.0.1:3030/?token=<令牌>`（首次访问带 `?token=` 即可，之后由 Cookie 记住）。
-
-`compose.yaml` 的默认值是**保守的**：端口只发布到宿主回环（`127.0.0.1:3030:3030`）。
-
-## 2. 手工构建与运行（不用 compose）
+下面以 Linux x64、常规 Docker Engine（未启用用户命名空间映射）为例。需要 BuildKit、Docker Compose ≥ 2.17、OpenSSL 和 `setfacl`（`acl` 包）。Node 和 pnpm 版本见 [mise.toml](../../mise.toml)。在仓库根执行：
 
 ```bash
-# 构建上下文是 dist/zcode/（`pnpm build:zcode` 的产物目录）
-docker build -f Dockerfile -t zcode-headless:local \
-  --build-arg ZCODE_RELEASE=3.14.3-ce.2 dist/zcode
-
-docker run -d --name zcode \
-  -p 127.0.0.1:3030:3030 \
-  -v "$PWD/workspace:/workspace" \
-  -v zcode-data:/data \
-  zcode-headless:local \
-  --web --host 0.0.0.0 --no-open --workspace /workspace --token="$(openssl rand -hex 16)"
+pnpm install --frozen-lockfile && pnpm build:zcode --allow-placeholder-base-url
 ```
 
-第一次启动会在日志里打印访问地址（含令牌）：`docker logs zcode | head`。
+这一步生成 `dist/zcode/releases/<版本>/zcode-<版本>.tar.gz`。本地镜像只用包体，不分发 `install.sh`，因此无需配置下载站点。**构建失败就停下，不要用已有分发包继续。**
 
-## 3. 容器里有什么
-
-| 路径                       | 内容                                                           |
-| -------------------------- | -------------------------------------------------------------- |
-| `/opt/zcode/bin/zcode.mjs` | 入口（runner）：解析参数、起服务、转发日志与信号               |
-| `/opt/zcode/server/`       | 服务端（`entry-http.js` + 原生载荷 `node-pty`）                |
-| `/opt/zcode/web/`          | 面板静态资源                                                   |
-| `/opt/zcode/agent/`        | 内置 agent CLI（`zcode.cjs`，版本随包）                        |
-| `/workspace`               | 工作区（默认工作目录，**挂进来**）                             |
-| `/data`                    | 数据目录（= 容器内的 `~/.zcode`：设置、provider 凭据、任务库） |
-
-### 3.1 镜像体积（本机实测）
-
-构建前先知道它有多大：
-
-| 项                                                       | 实测值                                      |
-| -------------------------------------------------------- | ------------------------------------------- |
-| **最终镜像** `zcode-headless:local`                      | **801 MB**（精确 800,941,581 B）            |
-| 其中：基础镜像 `node:24-slim`                            | 330 MB                                      |
-| 其中：分发包层（`ADD` 自动解包的 tar.gz，解包后 391 MB） | 391 MB（tar.gz 本身 78,754,447 B ≈ 76 MiB） |
-| 其中：非 root 用户与目录初始化                           | 61.4 kB                                     |
-
-**怎么自己量**：
+仅在**全新部署**时创建一个空工作区和两份独立的秘密。已有数据卷须沿用原凭据主密钥，已有访问令牌见 §6。容器以 UID 10001 运行；使用 rootless Docker 或 userns-remap 时，把下方 `host_uid` 改为该 UID 映射到宿主的数字，不能直接照抄。
 
 ```bash
-docker build -f Dockerfile -t zcode-headless:local --build-arg ZCODE_RELEASE=<版本> dist/zcode
-docker images zcode-headless:local                      # 看 SIZE 列
-docker history zcode-headless:local --format "{{.Size}}\t{{.CreatedBy}}"   # 看逐层构成
+(
+  set -euC
+  umask 077
+  host_uid=10001
+  mkdir workspace .zcode-docker
+  openssl rand -hex 32 > .zcode-docker/tokens.txt
+  openssl rand -hex 32 > .zcode-docker/credential-secret
+  setfacl -m "u:$host_uid:rwX" workspace
+  setfacl -m "u:$host_uid:r" .zcode-docker/tokens.txt .zcode-docker/credential-secret
+)
 ```
 
-**为什么这么大**：镜像里装的是**自包含分发包**（Node 运行时依赖 + agent bundle + web 面板资源 + glibc 版 `node-pty`），
-不是一份薄薄的胶水层 —— 这是"解包即用、不依赖宿主环境"换来的体积。若在意体积，走 npm 形态（不产生镜像层）。
-
-> 数字是**本机实测快照**（`node:24-slim` + `zcode-3.14.3-ce.2.tar.gz`，Linux x64）。
-> 换基础镜像或换分发包版本都会变 —— 按上面的命令自己量，不要把这个数当常量。
-> 镜像以 **非 root** 用户（uid 10001）运行；`ENTRYPOINT` 是 `node /opt/zcode/bin/zcode.mjs`，
-> `CMD` 默认 `--web --host 0.0.0.0 --no-open --workspace /workspace`。
-
-## 4. 数据在哪（卷）
-
-- `/data`（named volume `zcode-data`）：设置、provider 凭据、任务库。**删卷 = 丢配置**。
-- `/workspace`：你自己的工作区（bind mount 到你机器上的目录）。
-
-容器内的数据根是 `ZCODE_DATA_BASE_DIR=/data`（`Dockerfile` 里写死，并带 `VOLUME ["/data"]`）⇒ 业务数据落在 `/data/.zcode/v2`。实测的目录形态：
-
-```text
-/data/.zcode/v2/tasks-index.sqlite          # 任务索引（会话列表）
-/data/.zcode/v2/provider_config.json       # provider 配置与凭据
-/data/.zcode/v2/certs/                     # 自签 CA
-/data/.zcode/v2/runtime/                   # 运行时状态
-```
-
-不要把宿主机的 `~/.zcode` 直接挂进 `/data`：那会把宿主的凭据交给容器（见 §8）。
-
-### 4.1 备份与恢复（可照做）
-
-备份（先停容器 —— 任务库跑在 WAL 模式，运行中复制会得到撕裂的快照）：
+`mkdir` 遇到已有目录会报错，`set -C` 禁止覆盖文件。任一步失败先修复，不要清空文件重试。挂载现有项目时，按 §3 授权，不要递归放开家目录的权限。
 
 ```bash
-docker compose stop                      # ① 先停，保证 WAL 已落盘
-docker volume inspect zcode-ce_zcode-data   # ② 看卷的实际挂载点（可选，用于核对）
-mkdir -p backup
-docker run --rm -v zcode-ce_zcode-data:/data -v "$PWD/backup:/backup" alpine \
-  tar czf /backup/zcode-data.tgz -C /data .  # ③ 打包整个卷
-docker compose start                     # ④ 起回来
+docker compose up -d --build --wait
+docker compose ps
 ```
 
-> 卷名是 `<compose 项目名>_zcode-data`。本项目目录名不是 `zcode-ce` 时卷名会不同 ——
-> 用 `docker volume ls` 或 `docker compose config --volumes` 确认，别照抄。
+从宿主的 `.zcode-docker/tokens.txt` 安全取得第一条**访问令牌**，在本机浏览器打开 `http://127.0.0.1:3030/?token=<访问令牌>`。首次通过后使用 Cookie。不要粘贴主密钥，也不要分享含令牌的网址、截图或浏览器历史。
 
-恢复（三步，顺序不能反）：
+## 2. 镜像如何选包
+
+Compose 使用 `dist/zcode` 作为构建上下文，附加上下文 `source` 提供仓库根 `package.json`。镜像按源码版本取唯一对应的归档，并核对包内版本。缺包或版本不一致会失败，不按文件名排序，不回退到旧版。版本相同不代表源码相同；每次更新源码都要重新执行 §1 的分发包构建。
+
+不用 Compose 时也要先完成 §1 的构建和目录准备，再执行：
 
 ```bash
-docker compose down                      # ① 停掉并移除容器（不要加 -v，那会删卷）
-docker volume rm zcode-ce_zcode-data     # ② 删掉旧卷（或先改名留底）
-docker volume create zcode-ce_zcode-data
-docker run --rm -v zcode-ce_zcode-data:/data -v "$PWD/backup:/backup" alpine \
-  tar xzf /backup/zcode-data.tgz -C /data   # ③ 还原
-docker compose up -d
+docker build -f Dockerfile --build-context source=. -t zcode-headless:local dist/zcode &&
+docker run -d --name zcode -p 127.0.0.1:3030:3030 \
+  --mount type=volume,src=zcode-data,dst=/data \
+  --mount "type=bind,src=$PWD/workspace,dst=/workspace" \
+  --mount "type=bind,src=$PWD/.zcode-docker/tokens.txt,dst=/run/zcode-tokens,readonly" \
+  --mount "type=bind,src=$PWD/.zcode-docker/credential-secret,dst=/run/zcode-credential-secret,readonly" \
+  zcode-headless:local
 ```
 
-实测：备份产出 `zcode-data.tgz`（空部署约 24 KB），还原后 `/data/.zcode/v2` 目录结构与权限位完整，服务照常启动、令牌仍有效。
+手工命令使用名为 `zcode-data` 的卷；Compose 的卷名默认有项目名前缀。不要以为切换启动方式会自动接上同一份数据。
 
-### 4.2 ⚠️ 备份不可移植到另一台机器（真实的坑）
+## 3. 挂载与权限
 
-会话与工作区记录里存的是绝对路径。任务索引库的 `tasks` / `workspace_registry` 表都有 `workspace_path` 列
-（`packages/services/src/session/tasksDatabase/schema-v1.ts`），存的是**当时那台机器上的绝对路径**，例如：
+- `./workspace` → `/workspace`：可读写的工作区，也是进程工作目录。
+- Compose 卷 `zcode-data` → `/data`：容器主目录和服务数据根共用该卷。`/data/.zcode/v2` 保存设置、任务索引和加密凭据，默认会话库在 `/data/.zcode/cli/db/db.sqlite`。升级前若已有部署，请先按[数据目录](data-layout.md)核对原容器中的会话库位置，确认已备份再重建。
+- `./.zcode-docker/tokens.txt` → `/run/zcode-tokens`：只读，`ZCODE_SERVER_AUTH_TOKENS_FILE`，每行一条访问令牌。
+- `./.zcode-docker/credential-secret` → `/run/zcode-credential-secret`：只读，`ZCODE_CREDENTIAL_SECRET_FILE`，32–4096 字节，换行也属于密钥。
 
-```text
-/home/alice/projects/api
-/home/alice/.zcode/workspace/default
-```
+三个绑定源都必须事先存在；Compose 不会把缺失的文件创建成目录。`docker compose config -q` 只检查配置，不能判断路径存在、容器用户权限或密钥是否匹配。
 
-把这些记录还原到**另一台机器**上时：
-
-- 路径**可能根本不存在**（用户名不同、目录布局不同、容器里的 `/workspace` 与宿主路径不同）；
-- 即使路径存在，也**不保证是同一个项目** —— 服务会把它当成同一个工作区（`workspace_key` 就是路径本身，除非有 `workspaceIdentity`）；
-- 表现是：**列表里出现点不开的工作区**，或**打开后看到的不是原来那个项目**。
-
-⇒ **正确用法**：把备份当作同一台机器上的灾难恢复手段（换盘、重装容器、回滚误操作），
-而不是迁移工具。跨机器搬数据请连同工作区目录一起搬，并在目标机上用同样的绝对路径挂载。
-
-### 4.3 我们不提供什么（如实声明）
-
-| 不提供                                  | 说明                                                                                                                                                                                                                                                                                 |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **导出 / 导入**（把数据在机器之间搬运） | 没有这样的命令或界面。备份就是"打包卷"，见 §4.1；跨机搬运的坑见 §4.2                                                                                                                                                                                                                 |
-| **服务端同步 / 多实例共享数据**         | 没有。一个数据目录对应**一个**服务实例；两个实例同时写同一份任务库会互相破坏（WAL 依赖本机文件锁，见 [数据与配置](data-layout.md)）                                                                                                                                                  |
-| **跨版本迁移**                          | 没有迁移工具，也没有降级路径。数据库迁移是**单向**的（`packages/services/src/session/tasksDatabase/migrations.ts` 按 id 显式分派，未知 id 直接抛错），**升级后不要再用旧版本打开同一个数据目录**。跨版本的协议兼容性也未测（见 [网页远控](../development/web-remote-control.md) §8） |
-
-> 与 [数据与配置](data-layout.md) 的口径一致：那里说的"**无需任何迁移**"指的是**改产品身份（ZCode → ZCode-CE）不影响数据路径**，
-> 不是说我们提供跨版本/跨机器的迁移能力。两件事不要混读。
-
-## 5. 从局域网 / 其它机器访问
-
-两个条件缺一不可：
-
-1. **容器内必须绑非回环地址**：`--host 0.0.0.0`。容器里绑 `127.0.0.1` 只对**容器自己**可见，
-   宿主机与局域网都连不上 —— 这是最常见的"起了但打不开"原因。
-2. **宿主端口要发布到非回环**：把 compose 的 `127.0.0.1:3030:3030` 改成 `"3030:3030"`（或指定网卡 IP）。
+绑定挂载会遮住镜像内同名目录。现有项目要让容器用户能遍历目录、读写目标文件，新增文件也要考虑宿主用户的权限。出现 `EACCES` 时检查 UID 映射、ACL 和宿主安全策略；不要改用 root 或 `chmod 777`。用下面的命令检查运行用户的访问权限，不输出秘密：
 
 ```bash
-# 改了端口发布后
-docker compose up -d
-ss -ltnp | grep 3030            # 确认监听在 0.0.0.0 而不是 127.0.0.1
+docker compose exec zcode sh -ec '
+  test -w /workspace && test -x /workspace && test -w /data &&
+  test -r "$ZCODE_SERVER_AUTH_TOKENS_FILE" && test -r "$ZCODE_CREDENTIAL_SECRET_FILE"'
 ```
 
-**明文 HTTP 的风险**：我们的暴露面提醒会警告"非回环 + 明文"（下发的 Cookie 不带 `Secure`，同网段可嗅探）。
-跨网络请走 TLS 终结的反向代理/隧道，并透传 `X-Forwarded-Proto: https`。
+## 4. 备份与恢复
 
-## 6. 令牌与轮换
+卷、工作区和秘密是三份独立的资产。**凭据主密钥由部署者保管，服务不会自动生成。** 单独加密备份主密钥，保留原始字节；丢失它无法靠新密钥解开旧凭据。工作区另行备份。`docker compose down -v` 会删除数据卷。
 
-- **非回环必须带令牌**：不设 `--token` 又绑 `0.0.0.0` 时，runner 会在**解析参数阶段**就拒绝启动（fail-closed），
-  因为服务端的 `/api/*`、`/ws`、`/ws/host` 对能访问该地址的人全部开放。
-- **令牌来源**：`--token=<值>`（compose 用 `.env` 插值）、或令牌文件 `ZCODE_SERVER_AUTH_TOKENS_FILE`（与前者**取并集**）。
-- **别把令牌打进镜像**：本页的两个示例都由运行方注入。
-
-**轮换（实测）**：
+停止写入后再备份整个卷，避免复制到不一致的 SQLite 数据。下面的归档包含敏感数据，存放在工作区以外：
 
 ```bash
-# 方式 A（推荐，实测有效）：只改文件 + 把 HUP 送给 server 进程
-printf "%s\n" "$NEW" >> tokens.txt      # 追加（见下方"陷阱"）
-docker exec zcode sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline | grep -q entry-http.js && kill -HUP ${p#/proc/} && break; done'
-docker logs --tail 5 zcode | grep token-reload     # 审计事件 + "令牌文件已重载"
+docker compose stop zcode &&
+(umask 077; set -C; docker compose run --rm --no-deps -T --entrypoint tar zcode -czf - -C /data . > "$HOME/zcode-data.tgz") &&
+tar -tzf "$HOME/zcode-data.tgz" >/dev/null &&
+docker compose start zcode
 ```
 
-两个实测过的陷阱：
-
-1. **`docker kill --signal=HUP <容器>` 到不了 server**：容器 PID 1 是 runner（`bin/zcode.mjs`），server 是它的子进程；
-   PID 1 对未注册的信号按约定忽略 ⇒ 文件不会重载。要么用上面那条把 HUP 直接送给 `entry-http.js` 进程，
-   要么**改 `--token` 重建容器**（`docker compose up -d --force-recreate`）。
-2. **单文件 bind mount 会钉住 inode**：`printf "%s" > tokens.txt`（覆盖式）会新建 inode，容器里看到的仍是旧文件；
-   必须**追加**（`>>`）或用目录挂载。
-
-另外：`--token` 注入的令牌不受文件重载影响（它由命令行给出）；要一次性作废旧令牌，重建容器最干净。
-
-## 7. 日志、健康检查、升级
+恢复时保持原实例停止，先还原工作区和匹配的秘密。选一个**从未使用过**的项目名，在新卷中恢复，保留旧卷以便核对：
 
 ```bash
-docker compose logs -f --tail 100          # 服务日志（含审计事件）
-docker inspect -f "{{.State.Health.Status}}" zcode-ce-zcode-1   # healthy
+docker compose -p zcode-restore run --rm --no-deps -T --entrypoint tar zcode -xzf - -C /data . < "$HOME/zcode-data.tgz" &&
+docker compose -p zcode-restore up -d --build --wait
 ```
 
-- 健康检查探的是 `/api/server-info`：**200 或 401 都算健康**（服务在听；无令牌本来就该 401）。
-- **升级**：`docker compose build --no-cache --build-arg ZCODE_RELEASE=<新版本>` 后 `up -d`；`/data` 卷保留。
-- **停止**：`docker stop` → 实测退出码 **0**、约 1 秒（runner 会优雅收尾）。
+后续管理恢复实例也要带 `-p zcode-restore`。一个卷只供一个实例写入。记录使用容器内绝对路径；跨机恢复要让相同路径仍指向同一项目。数据库升级可能不可逆，不要用旧版打开升级后的卷。详见[数据与配置](data-layout.md)。
 
-## 8. 安全边界（"更安全的 AI 编写环境"成立的前提）
+## 5. 从其他机器访问
 
-**容器是外层边界**：宿主只把**你挂进去的目录**暴露给容器；容器里的 agent 的写入范围 = 这些挂载 + 容器内可写层。
-这确实比"直接在宿主机上跑 agent"更有边界。
+容器内监听 `0.0.0.0:3030`，宿主只发布回环端口。跨机优先使用 SSH 隧道，在客户端执行 `ssh -N -L 3030:127.0.0.1:3030 <服务器>`，然后仍访问本机地址。
 
-但**容器内没有沙箱**，请按事实理解：
+若代理终结 TLS 再转发到容器的 HTTP 端口，在 Compose 服务的 `environment` 中同时登记外部主机和浏览器来源：
 
-1. agent 能**读写挂载进来的所有路径**（`/workspace` 与 `/data` 都算）；
-2. agent 能**出网**（容器默认有网络）；
-3. agent 能读到**挂载进来的凭据**：`/data` 里的 provider key、令牌文件等；
-4. 因此 **`-v $HOME:/workspace` 这类整盘挂载会把"边界"直接抹掉** —— 只挂你愿意让 agent 改的那一个目录。
+```yaml
+ZCODE_SERVER_TRUSTED_HOSTS: panel.example.com
+ZCODE_SERVER_TRUSTED_ORIGINS: https://panel.example.com
+```
 
-推荐做法：一个项目一个工作区目录；需要更大权限时显式再加一个挂载，而不是整盘挂家目录。
+使用非默认端口时在来源中写明端口。按容器看到的直连代理地址设置 `ZCODE_SERVER_TRUSTED_PROXIES`，不要照搬宿主机的回环地址。见[反向代理部署](headless-server-reverse-proxy.md)。
 
-### 8.1 ⚠️ 容器管不了没挂进去的目录 —— 这是容器边界本身，不是缺陷
+直接发布到局域网时也要登记浏览器使用的宿主地址，它不一定是容器网卡地址。不要把明文 HTTP 暴露给不可信网络。
 
-最常见的困惑是："agent 在容器里看不到我机器上的某个目录。" 这是**容器的定义**：容器只能看到
-**显式挂进去**的路径。不是配置漏了，也不是 bug —— 换成 Docker 就必然如此。
+## 6. 访问令牌与轮换
 
-两条替代路径，按需求选：
+镜像默认只使用令牌文件。`--no-token` 在这里禁止启动器额外生成并打印随机令牌，**不关闭文件鉴权**。非回环监听时文件缺失、不可读、为空或只有注释都会拒绝启动。无需在 `.env`、构建参数或命令行中传入令牌。
 
-| 你的需求                      | 该用哪条                                    | 怎么做                                                                                                                                                                                                                |
-| ----------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 让 agent 管**几个**特定目录   | **① 显式多挂目录**（仍是容器形态）          | 在 `compose.yaml` 的 `volumes:` 下逐条加 `- /宿主机/路径:/workspace/名字`，然后 `docker compose up -d`。一个项目挂一个目录，保持"写范围 = 挂载"这条可审计的边界                                                       |
-| 让 agent 管**主机上任意路径** | **② 用 npm 形态直接在主机上跑**（不要容器） | `npx zcode-ce --web …`（或解包后 `node bin/zcode.mjs --web`，见 [无头服务器](headless-server.md) §3）。它跑在主机上，因此能访问主机的文件系统 —— **代价是失去了容器这层边界**，agent 的写入范围变成服务进程的权限范围 |
+已有部署可将仍要保留的令牌逐行放进 `.zcode-docker/tokens.txt`，包括需要沿用的显式令牌。每行可用空格追加设备标签；标签会进日志。不要把令牌文件当作主密钥。
 
-**取舍说清**：容器给你的是**可审计的写范围**（= 挂载清单），代价是"没挂的看不见"。
-主机形态给你的是**全盘可达**，代价是 agent 与你的其它进程同权限。**不要**为了图方便用 `-v /:/workspace` 把边界抹掉 ——
-那等于用容器的复杂度换了一个没有边界的运行环境。
+轮换时在宿主准备完整的新令牌列表，设好 §1 的读取权限后原子替换文件，再执行：
 
-> 这条边界与本版已知限制一致（发版说明里也写了同一句）：**容器形态只能管理挂载进去的目录**。
+```bash
+docker compose up -d --force-recreate --wait
+```
 
-## 9. 为什么基础镜像必须是 glibc（不能用 Alpine）
+只读单文件挂载不能由面板改写，宿主通过重命名替换文件后，已有挂载仍可能指向旧文件。重建容器会重新绑定并断开旧连接；仅向容器 PID 1（启动器）发送 `SIGHUP` 不会通知 HTTP 子进程。**不要同时更换凭据主密钥。**
 
-内置的 `node-pty` 原生载荷是 **glibc 构建**：musl（Alpine）上服务与面板能起来（需自带满足 `engines` 的 Node），
-但**终端功能不可用** —— 创建终端时原生 `fork()` 会段错误（exit 139）；本版已改为在"创建终端之前"拦断并给出可操作错误。
-所以 `Dockerfile` 默认 `node:24-slim`（Debian/glibc）。若坚持用 Alpine：需自装 Node ≥24、接受终端不可用，
-且该组合**不是本版承诺的形态**（矩阵见 [headless-server.md](./headless-server.md) §10）。
+## 7. 健康检查、排错与升级
 
-## 10. 本页结论的实测证据（2026-09-24，Linux x64，Docker 29.8.0 rootless）
+```bash
+docker compose ps
+docker compose logs --tail 100 zcode
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3030/
+```
 
-镜像：`node:24-slim` + `zcode-3.14.3-ce.2.tar.gz`（单阶段，非 root uid 10001），容器命令 `--web --host 0.0.0.0 --no-open --workspace /workspace --token=…`。
+健康检查只要求容器内 `GET /` 返回 `200`，表示 Web 面板入口可用，不代表登录、凭据解密或模型调用成功。不要循环匿名请求 `/api/server-info` 探活：该接口受保护，连续 `401` 会触发鉴权限流。
 
-| #   | 实测项                     | 结果                                                                                                                                                                                        |
-| --- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | `GET /`                    | **200**（面板外壳）；面板资源 `assets/index-*.js` **200**                                                                                                                                   |
-| 2   | `GET /api/server-info`     | 无令牌 **401**；带令牌 **200**（返回 `workspaces`/`capabilities`）                                                                                                                          |
-| 3   | `GET /ws`                  | 无令牌 **401**                                                                                                                                                                              |
-| 4   | 容器内终端                 | **可用**：以 uid 10001 在容器内 `pty.spawn("/bin/sh", …)` ⇒ `terminal-exit=0 output="PTY-HELLO\r\n10001\r\n/workspace"`                                                                     |
-| 5   | 卷持久化                   | 在 `/data` 写标记 → `docker restart` → 标记仍在、服务 200、令牌仍有效                                                                                                                       |
-| 6   | `SIGTERM`（`docker stop`） | **exit=0**，约 **1 s**                                                                                                                                                                      |
-| 7   | 令牌轮换                   | 把 HUP 送给 `entry-http.js` 子进程 ⇒ 日志 `令牌文件已重载：/run/zcode-tokens ⇒ 3 条` + 审计 `token-reload`，新令牌 **200**；同一时刻 `docker kill -s HUP <容器>` **无效果**（见 §6 陷阱 1） |
-| 8   | `compose` 路径             | `docker compose config/build/up` 全通；`/` 200、无令牌 401、带令牌 200；`down -v` 清理干净                                                                                                  |
-| 9   | 健康检查                   | `healthy`（`start_period` 之后）                                                                                                                                                            |
+升级前按 §4 备份，更新源码后重跑 §1 的依赖安装、分发包构建和 `docker compose up -d --build --wait`，**跳过秘密初始化**。需要停机用 `docker compose stop`。
 
-## 11. 未验证 / 边界
+## 8. 安全边界
 
-- **未做**：把面板终端**经 `/ws` RPC 真点开**（需要客户端驱动 RPC）—— 第 4 项验证的是"容器内 pty 能开"，不是"面板上的终端面板点开过"。
-- **未做**：镜像推送到 registry（本版明确不推）、多架构（arm64）镜像、GPU/CUA 相关形态。
-- **未验证**：WSL 作为承载环境。
-- 本页所有"✅ 已实测"都指上面的容器与版本组合；换基础镜像/换宿主后请自行复测。
+容器内的 Agent 可以执行命令、出网、修改工作区和数据卷，也能读取只读挂载中的秘密。只读防改写，不防泄露。只挂载愿意交给 Agent 的项目，别挂整个家目录、宿主 `~/.zcode`、根文件系统或 Docker 套接字。不要把秘密放在项目工作区内。
+
+## 9. 平台限制
+
+基础镜像使用 Debian 的 `node:24-slim`。分发包里的 `node-pty` 依赖 glibc，Alpine/musl 不能提供同样的终端能力。平台范围见[无头服务器发行包](headless-server.md) §10。
+
+## 10. 部署验收
+
+在目标机器逐项核对，不能用配置解析代替运行验证：
+
+1. `GET /` 和面板静态资源返回 `200`。
+2. 新浏览器会话不带令牌请求 `/api/server-info` 得 `401`；用 §1 的链接登录后得 `200`。
+3. 无令牌的 WebSocket 升级请求被拒绝。
+4. 在面板终端执行 `id -u` 和 `pwd`，核对 UID 10001 与 `/workspace`。
+5. 重建后原会话可见，凭据仍可解密，项目文件未丢失。
+6. `docker compose stop` 能正常结束进程。
+7. 轮换后新令牌可用，被移除的令牌失效。
+8. `docker compose up -d --build --wait` 成功，端口仅发布到宿主回环。
+9. 持续运行后仍为 `healthy`，日志没有周期性探活引起的鉴权失败。
+
+2026-09-24 的 Linux x64、Docker 29.8.0 rootless 实测覆盖面板与 API、WebSocket 拒绝、容器内 pty、卷持久化、正常停止、向 HTTP 子进程发送 HUP、Compose 生命周期和健康状态。该记录不覆盖当前镜像的构建选包、密钥挂载、面板终端全链路、arm64 或 WSL。

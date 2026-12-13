@@ -1,9 +1,6 @@
 # 远程资产 CDN 运维手册
 
-> 面向对象：维护本项目**公共发布点**的人。本文只讲**怎么管**（认证、日常操作、发布、排障）；
-> 「为什么要这样设计、客户端怎么消费资产」见[远程工作区](../development/remote-workspace.md)。
-> 本文出现的 `<bucket>`、`<域名>` 是占位符：**本项目的具体值不在仓库里**（见 §12）。
-> 任何自建静态托管（对象存储 + 自定义域名、或任意静态服务器）都可以按本文操作。
+本文介绍远端组件的装配、发布和排障。`<bucket>`、`<域名>` 表示部署参数。客户端的下载规则和公开发布根的核验记录见[远程工作区](../development/remote-workspace.md#2-默认行为)。
 
 ---
 
@@ -90,7 +87,7 @@ node scripts/upload-remote-assets-r2.mjs --root .tmp/r2-publish \
   `components/` 内容寻址会自动去重复用，不必重复上传已存在的制品。
 - **顺序很重要**：客户端指向该 CDN 后，用户拿到新版本就会立刻去取新资产 ⇒
   **先发布资产、再发版**。反过来会出现「版本已分发但资产还没有」的窗口期。
-  上传失败**不应阻塞发版**（它是独立步骤，不是 CI 的发布门禁）。
+  上传和桌面发布是独立作业。上传失败会使该次上传任务失败，不会自动阻止另一次标签发布。
 
 发布后验收（可直接粘贴，`<域名>` 换成本项目域名）：
 
@@ -105,8 +102,7 @@ done < <(find . -type f | sed 's|^\./||')
 [ $fail = 0 ] && echo "ALL_OK"
 ```
 
-再加一次 sha256 抽查（下载远端组件与 manifest 声明比对）就完整了；本地端到端版本可以直接跑
-`pnpm exec tsx scripts/verify-remote-assets.mjs`（不需要真实 CDN）。
+下载组件并和清单比对 SHA-256。发布前用 `pnpm exec tsx scripts/verify-remote-assets.mjs --root .tmp/r2-publish` 验证本地发布根，包含[首条 RPC 与断开回收](../development/remote-workspace.md#51-不上真实远端也能验推荐先做这一步)。
 
 ---
 
@@ -189,25 +185,21 @@ curl -sS -o /dev/null -w "%{http_code}\n" "https://<域名>/no-such-file.json"
 
 ---
 
-## 11. 它已经是客户端的**默认**基址（已决定：路线 A）
+## 11. 客户端默认基址
 
-**决定（2026-09-23）**：走路线 A —— 在发布流水线里注入构建期默认基址，
-**本仓库发布的安装包默认指向本社区 CDN、开箱可用**；源码里的常量默认值仍是官方 CDN，自建者行为不变。
+社区安装包在构建时注入社区 CDN 发布根。源码构建未配置发布根时使用官方 CDN。能否自动安装取决于发布根是否已提供同版本清单和组件。
 
 「**值就是发布根**」：`ZCODE_CDN_BASE_URL`（构建期 define）与 `ZCODE_REMOTE_ASSET_CDN_BASE_URL`（运行期）都
 **按字面值**使用（`<值>/<版本>/manifest-*.json` + `<值>/components/…`）；只有官方默认值保留它自己的
 `/zcode/electron/releases/<版本>` 前缀。契约测试见 `packages/desktop/test/remoteCdnBaseUrl.test.ts`。
 
-配好方式：仓库 variable `ZCODE_CDN_BASE_URL` = 发布根（见 §12 的 CI 自动发布）。
-采用这条路线时同时接受：① 域名长期可用（红线 1）；② 资产必须先于版本发布；③ 上传失败不阻塞发版（§4）。
-**不要把域名写死进源码**：源码里的默认值应当是「官方 CDN」，具体部署点在构建/运行期注入。
+仓库变量 `ZCODE_CDN_BASE_URL` 填写发布根，详见 §12。已发布客户端依赖这个地址，请保持域名长期可用。
 
 ---
 
-## 12. CI 自动发布（GitHub Actions，手动触发）
+## 12. 用 GitHub Actions 手动发布
 
-仓库发布流水线里有一个 **`upload-remote-assets`** job（`.github/workflows/release.yml`）：
-生成 → 装配 → 上传（走本仓 `scripts/upload-remote-assets-r2.mjs`）→ 上传后逐个 HEAD 自检。
+[Release](../../.github/workflows/release.yml) 的 `remote-assets` 作业生成、装配并校验资源。`upload-remote-assets` 下载同一份产物，调用 `scripts/upload-remote-assets-r2.mjs` 上传，再逐个执行 HEAD 检查。
 
 **部署方需要做的三件事**：
 
@@ -224,24 +216,13 @@ curl -sS -o /dev/null -w "%{http_code}\n" "https://<域名>/no-such-file.json"
 **为什么账号/桶名走 secret、发布根走 variable**：域名是公开信息（客户端要访问它）；
 账户 ID 与桶名是**部署方私有标识**，写进仓库等于随公开仓库分发。本仓库任何文件都不出现它们。
 
-**触发**：Actions → Release → **Run workflow**（只手动触发）。不跑 CI 构建矩阵时按 §4 的三条命令在本机发布
-（本机需先 `wrangler login`）。
+在 Actions → Release → Run workflow 勾选 `upload_remote_assets`，上传本次 `remote-assets` 作业生成并校验过的资源。默认手动构建和推送标签都不写入对象桶。只想发布资产时，也可在本机 `wrangler login` 后执行 §4 的命令。
 
-**失败后果：不阻塞发版。** 该 job 只在手动触发时运行，tag 发版完全跳过它；资产也可随时补传
-（客户端每次连接都会重新取清单）。顺序仍是「**先发资产、再发版**」——反过来用户第一次连远程工作区会因取不到清单而失败。
+先验证资产可下载，再发布客户端。缺少清单时远程工作区首次连接会失败。上传失败需要单独处理，不改变桌面发布状态。
 
-> 无 TTY 的 CI 里 wrangler 需要 `CLOUDFLARE_ACCOUNT_ID` 非交互解析账户；job 已设该环境变量，
-> 并在上传前自检四个输入是否齐备（只打印缺失项**名称**，不打印值）。
+## 13. 配置归属
 
----
-
-## 13. 本项目的具体值在哪里
-
-账户 ID、zone ID、bucket 名、客户端基址、本机凭据路径、列举对象的命令 —— **全部只写在本地私密笔记里**
-（`.local/reports/security/remote-assets-cdn/PRIVATE-ACCOUNT.md`，该目录被 `.git/info/exclude` 忽略，不入库、不推送）。
-本文刻意只用占位符，是为了让这份文档可以公开、也为了让别人照着它自建发布点。
-
----
+发布根是公开变量。账户、桶名和凭据由部署者通过 CI secrets 或本机凭据管理，日志只记录缺少的配置项名称。
 
 ## 14. 无头服务器载荷（`latest.json` + `releases/<版本>/**`）
 

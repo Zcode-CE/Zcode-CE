@@ -1,3 +1,5 @@
+import type { WebServiceConnectionInfoPayload } from "@zcode/shared";
+
 /**
  * 远程控制面板的纯模型（ce.3 · 切片 3）。
  *
@@ -63,10 +65,7 @@ export interface RemoteControlPanelStatus {
  * 契约 §5 `webService:connectionInfo` 的返回。
  * 带令牌的链接只从 props 来 —— 面板不拼令牌、不读服务、不碰令牌文件。
  */
-export interface RemoteControlConnectionInfo {
-  url: string;
-  linkWithToken: string;
-}
+export type RemoteControlConnectionInfo = WebServiceConnectionInfoPayload;
 
 /* ────────────────────────────────────────────────────────────────────────────
  * ce.4 连接面（spec §3.4 / §6.4）：谁连着、断开、轮换令牌。
@@ -141,7 +140,12 @@ export function parseRemoteControlConnections(
     if (typeof row.id !== "string" || row.id.trim() === "") return null;
     if (typeof row.address !== "string") return null;
     if (typeof row.userAgent !== "string") return null;
-    if (typeof row.connectedAt !== "number" || !Number.isFinite(row.connectedAt)) return null;
+    // 超出 ECMAScript Date 范围的有限数也会使 Intl.DateTimeFormat 抛错。
+    if (
+      typeof row.connectedAt !== "number" ||
+      !(Math.abs(row.connectedAt) <= 8_640_000_000_000_000)
+    )
+      return null;
     if (typeof row.role !== "string" || !CONNECTION_ROLES.includes(row.role as never)) return null;
     connections.push({
       id: row.id,
@@ -384,27 +388,7 @@ export function canRenderRemoteControlPanel(capability: RemoteControlPanelCapabi
   return capability.servicePlane === true;
 }
 
-/**
- * 「IM 机器人」标签页的能力门（fix.2）：没有真实通道实现时「整块不渲染」
- * （标签触发器与内容一起消失），而不是渲染一个点了没反应的「启用」按钮。
- *
- * 为什么改（用户已认可的处置）：此前这一页在通道缺席时照样渲染「启用」，
- * 点击走 `channel?.onEnable()` —— 而通道恒为 undefined（全仓 `imBot=` 0 命中），
- * 于是确认弹窗点「继续启用」是空操作；又因为 `requested`/`inFlight`/`confirmOpen`
- * 都是组件局部 state，而 Radix `TabsContent` 无 `forceMount`、宿主 `DialogContent` 关闭即卸载，
- * 任何切页/关面板都会让组件重挂载、三个标记归零 ⇒ 用户又看到「启用」按钮，
- * 再点又是同一个确认弹窗，形成闭环（见 .local/reports/bots/approval-loop.md §4.1）。
- * 这是本仓自己禁止的形态：能力缺失时不渲染，而不是给一个假按钮
- * （同 {@link canRenderRemoteControlPanel} 的纪律，见 remoteControlWiring.ts:93-94）。
- *
- * 判据刻意选成「通道对象是否存在」这一条可测事实：类型上 `onEnable` 是必填，
- * 因此非空 ⇒ 一定有一个真的动作可调；空 ⇒ 一定没有。不引入第二个判据
- * （例如再看 status），否则会出现「有通道但按 status 不渲染」这类无法验证的组合。
- *
- * 恢复条件（明确）：宿主真正注入 `imBot`（`WorkspaceSidebar` 的
- * `RemoteControlPanelHost` 传入带 `onEnable` 的通道）后，这一页自动重新出现 ——
- * 门控只读注入值，不需要改本函数。
- */
+/** 没有管理通道时，标签和内容同时隐藏。 */
 export function canRenderRemoteControlImBotTab(
   channel: RemoteControlImBotChannel | null | undefined,
 ): channel is RemoteControlImBotChannel {
@@ -425,26 +409,45 @@ export function shouldConfirmBeforeStart(
 }
 
 /**
- * 「当前有没有可派发的链接」的唯一所有者。
- *
- * 为什么必须集中成一个判定：链接行、复制按钮、二维码都依赖它。此前链接行用 `link ?`、
- * 二维码另用一个判定 ⇒ 两个所有者。后果实测过：只改二维码那一处时一条断言都不变红，
- * 因为链接行那道守卫仍然兜住，二维码根本走不到那个判断 —— 反向验证成了空转。
- * 空白链接（`"   "`）必须与「没有链接」同等对待：它不可用，且 `qrcode` 能把纯空白编码成
- * 一张看起来正常的二维码，那等于给用户一个假入口。
+ * 跨 IPC 的地址必须与完整凭据链接一致。拒绝把通配地址、回环或公网地址当成局域网入口，
+ * 也不能在显示地址、下拉选项中泄露查询串。只有主进程生成链接，组件不改写凭据。
  */
 export function hasUsableRemoteControlLink(
   connection: RemoteControlConnectionInfo | null | undefined,
-): boolean {
-  return Boolean(connection?.linkWithToken?.trim());
+  scope?: RemoteControlStartScope,
+): connection is RemoteControlConnectionInfo {
+  if (typeof connection?.url !== "string" || typeof connection.linkWithToken !== "string") {
+    return false;
+  }
+  const { url, linkWithToken } = connection;
+  if (!linkWithToken.startsWith(`${url}/?token=`) || /[?#@]/.test(url)) return false;
+  const link = URL.parse(linkWithToken);
+  if (
+    !link ||
+    link.protocol !== "http:" ||
+    link.pathname !== "/" ||
+    !link.searchParams.get("token")?.trim()
+  ) {
+    return false;
+  }
+  const host = link.hostname;
+  const local = host === "[::1]" || host === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  if (local) return scope !== "lan";
+  return (
+    scope !== "loopback" && /^(10\.\d+|172\.(1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+$/.test(host)
+  );
 }
 
-/** 有带令牌链接时才有二维码；**没有链接就绝不渲染二维码**（避免给出一个空/假入口）。 */
+/** 仅本机地址指向扫码设备自身，不能用作跨设备二维码。 */
 export function shouldRenderQrCode(
   view: RemoteControlPanelView,
   connection: RemoteControlConnectionInfo | null | undefined,
 ): boolean {
-  return view.showConnection === true && hasUsableRemoteControlLink(connection);
+  return (
+    view.showConnection &&
+    view.emphasizeLanExposure &&
+    hasUsableRemoteControlLink(connection, "lan")
+  );
 }
 
 /* ────────────────────────────────────────────────────────────────────────────
@@ -483,144 +486,17 @@ export const REMOTE_CONTROL_IM_BOT_ENABLE_TEST_ID = "remote-control-im-bot-enabl
 export const REMOTE_CONTROL_IM_BOT_CONFIRM_TEST_ID = "remote-control-im-bot-enable-confirm";
 export const REMOTE_CONTROL_IM_BOT_RESTART_NOTICE_TEST_ID = "remote-control-im-bot-restart-notice";
 
-/**
- * IM 机器人标签页的可达状态。
- *
- * 每个取值都有产出路径（ce.3 硬规矩）：
- * - `disabled`：默认档，产出路径只有一条 —— 宿主注入了通道且 `status === "disabled"`。
- *   （"宿主没注入通道"不再是产出路径：那种情况整页不渲染，见
- *   {@link canRenderRemoteControlImBotTab}。）这一档渲染「启用」。
- * - `enabling`：用户已确认提醒、请求在途（渲染进程本地标记，与 Web 面在途同一机制）。
- * - `requested`：请求已结算但宿主仍未回传 `enabled` ⇒ 如实说「已请求，等待服务端就绪」。
- *   不写「已启用」 —— 服务端还没接入，写成已启用就是谎报。
- * - `enabled`：宿主回传 `status: "enabled"`。
- *
- * 没有 `unavailable` 档（Lead 拍板，2026-09-24）：早先的写法是"没注入通道 ⇒
- * 不渲染启用按钮、只给一句说明"，被否掉了 —— 那等于没同步上游入口，
- * 只多了一页说明文字。用户的原则是「不能少东西」，且本仓已有先例（切片 1：
- * 入口先渲染、动作待接线，如实标为已知限制）。因此：
- * 「默认关闭由状态承载，不是靠没有按钮」；
- * 代价是必须给点击可见反馈（确认弹窗 → `enabling` → `requested`），不许静默。
- *
- * fix.2 修订（用户已认可，见 {@link canRenderRemoteControlImBotTab}）：
- * 上面那条"没注入通道也照样渲染按钮 + 一句说明"的写法在没有宿主时就是死路 ——
- * 说明文字用户不读，点击是空操作，重挂载后又回到确认界面。改为
- * 「通道缺席 ⇒ 整页不渲染」。"不能少东西"的边界随之明确为：有动作可做时不许少，
- * 而不是永远渲染一个按钮。`disabled` 档因此只剩"宿主明确回传未启用"这一种产出路径。
- */
-export type RemoteControlImBotState = "disabled" | "enabling" | "requested" | "enabled";
-
-/**
- * 调用方注入的 IM 机器人通道（纯注入，与 Web 面同一纪律：面板不读服务、不订阅 IPC）。
- *
- * `status` 的真相源在宿主：面板不自己宣布"已启用"。面板只持有两个本地标记
- * （`inFlight` 与 `requested`），因此宿主把 `status` 一直留在 `"disabled"` 时，
- * 面板显示的是「已请求启用，等待服务端就绪」，而不是谎报已启用。
- */
 export interface RemoteControlImBotChannel {
-  /** 宿主持有的启用状态。**默认关闭** —— 由调用方给 `"disabled"` 承载。 */
   status: "disabled" | "enabled";
-  /** 用户确认提醒后的启用请求；宿主负责真正落地并在状态变化时回传 `status`。 */
-  onEnable: () => void | Promise<void>;
+  managementOpen: boolean;
+  onOpenManagement: () => void;
 }
 
-/**
- * 「启用前提醒」的三条事实（唯一所有者）。
- *
- * 组件按这个顺序渲染，测试按同一常量断言 ⇒ 文案与断言不会分家。
- * 三条都对应 CLOSED-SOURCE-MECHANISMS.md §2.2 的实测事实（四条渠道全部出网到 IM 厂商、
- * 凭据由平台签发），不是泛泛的风险提示。
- */
 export const REMOTE_CONTROL_IM_BOT_REMINDER_MESSAGE_IDS = [
   "remotePanel.imBot.reminder.account",
   "remotePanel.imBot.reminder.thirdParty",
   "remotePanel.imBot.reminder.platformRecords",
 ] as const;
 
-/**
- * 「生效时机」的唯一所有者：新增或启用渠道后，入站回调要重启服务才生效。
- *
- * 为什么单列一条而不是并进上面那三条：那三条讲的是把消息交给第三方平台的代价（风险告知），
- * 这一条讲的是配置什么时候起作用（可操作信息）—— 两类信息不该混在一个列表里。
- *
- * 为什么必须写出来（spec §2.3 的代价 + §10 P4 裁决）：路由只在服务启动时挂载，运行期不增删路由
- * ⇒ 新增方向要重启才生效，而删除方向（逐请求读配置）立即生效。这个不对称是有意的
- * （删除方向 fail-closed、新增方向 fail-safe），但用户看到的是「配了却不生效」——
- * 那正是最容易被误判成 bug 的形态，因此不得静默（P4 原文：可接受，但必须如实说明）。
- *
- * 依据：packages/server/src/entry-http.ts 的 resolveBotIngressEnabled（启动期快照）
- * 与 packages/server/src/botIngress.ts 的运行期判定（逐请求读配置）。
- */
+/** Web 服务在启动时决定是否开放 Webhook 入口，之后逐请求校验机器人和密钥。 */
 export const REMOTE_CONTROL_IM_BOT_RESTART_NOTICE_MESSAGE_ID = "remotePanel.imBot.restartNotice";
-
-export interface RemoteControlImBotView {
-  state: RemoteControlImBotState;
-  /** 状态徽标文案（短语式）。 */
-  badgeMessageId: string;
-  /**
-   * 是否渲染「启用」主操作。
-   *
-   * 默认关闭不隐藏按钮（Lead 拍板）：用户要能在这里把它打开，
-   * 否则"同步上游入口"等于只多了一页说明。只有已经在途 / 已请求 / 已启用时才不渲染 ——
-   * 那时按钮会承诺一个重复或不存在的动作（与 Web 面 `primaryAction === "none"` 时不渲染按钮同一规则）。
-   */
-  showEnableAction: boolean;
-  /**
-   * 当前状态的说明；`null` = 无需额外说明（提醒块已经说清楚了）。
-   *
-   * fix.2 起"未注入通道"不再是本字段的产出路径（那一档整页不渲染），
-   * 因此本字段不再承载"服务端还没接入"这类说明 —— 它只解释用户看得见的这一档。
-   */
-  stateMessageId: string | null;
-}
-
-/**
- * 解析 IM 机器人标签页该显示哪一档。唯一所有者（组件不再自己 switch）。
- *
- * 优先级刻意这样排：在途 > 宿主已启用 > 已请求 > 默认关闭。
- * 「在途」压过「宿主已启用」是为了让点击立刻有可见反馈（与 Web 面 `inFlight` 同一语义）。
- */
-export function resolveRemoteControlImBotView(input: {
-  /**
-   * 已注入的通道。非空是入参契约（fix.2）：没有通道时调用方整块不渲染这一页
-   * （{@link canRenderRemoteControlImBotTab}），根本走不到本函数 ——
-   * 因此这里不再有「通道缺席」分支，也就不再需要那条 pendingServer 说明。
-   */
-  channel: RemoteControlImBotChannel;
-  /** 渲染进程本地在途标记（确认后到 promise 结算之间）。 */
-  inFlight: boolean;
-  /** 本次会话内用户已确认并请求过启用（本地标记）。 */
-  requested: boolean;
-}): RemoteControlImBotView {
-  if (input.inFlight) {
-    return {
-      state: "enabling",
-      badgeMessageId: "remotePanel.imBot.badge.enabling",
-      showEnableAction: false,
-      stateMessageId: "remotePanel.imBot.state.enabling",
-    };
-  }
-  if (input.channel?.status === "enabled") {
-    return {
-      state: "enabled",
-      badgeMessageId: "remotePanel.imBot.badge.enabled",
-      showEnableAction: false,
-      stateMessageId: "remotePanel.imBot.state.enabled",
-    };
-  }
-  if (input.requested) {
-    return {
-      state: "requested",
-      badgeMessageId: "remotePanel.imBot.badge.disabled",
-      showEnableAction: false,
-      stateMessageId: "remotePanel.imBot.state.requested",
-    };
-  }
-  return {
-    state: "disabled",
-    badgeMessageId: "remotePanel.imBot.badge.disabled",
-    showEnableAction: true,
-    // 通道已注入且宿主报 disabled ⇒ 默认关闭，提醒块已经说清代价，无需再补一句。
-    stateMessageId: null,
-  };
-}

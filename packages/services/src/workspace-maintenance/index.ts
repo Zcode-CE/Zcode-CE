@@ -14,4 +14,3 @@ export { resolveWorkspaceMaintenanceKey } from "./key.js";
 export { createSqliteWorkspaceMaintenancePort } from "./sqliteDatabase.js";
 export { createFilesMaintenancePort } from "./files.js";
 export { createSettingsMaintenancePort } from "./settings.js";
-export { createHookTrustMaintenancePort } from "./hookTrust.js";

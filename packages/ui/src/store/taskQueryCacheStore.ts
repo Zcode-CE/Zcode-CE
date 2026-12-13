@@ -1,3 +1,4 @@
+// Modified by ZCode: 只对点击时观察到的未读版本应用已读回执。
 /* eslint-disable max-lines -- task query cache 的 descriptor、membership 与 mutation 必须在同一 Zustand 事务里维护，拆散会增加缓存一致性风险。 */
 import { create } from "zustand";
 import type { ZCodeTaskListItem } from "@zcode/services";
@@ -25,8 +26,11 @@ export interface TaskListMembershipState {
 interface TaskQueryCacheState {
   resultsByQueryKey: Record<TaskListCacheKey, CachedTaskListResult>;
   taskMetaByEntityKey: Record<TaskEntityKey, CachedTaskListItem>;
-  /** 覆盖正在提交或等待 membership 确认的 unreadAt 字段；null 表示清除。 */
-  taskUnreadOverlayByEntityKey: Record<TaskEntityKey, number | null>;
+  /** 只遮住用户实际看到的那个版本；对象身份区分相同任务的不同读事务。 */
+  taskUnreadOverlayByEntityKey: Record<
+    TaskEntityKey,
+    { expectedUnreadAt: number; workspaceKey: string }
+  >;
   setQueryResult: (params: {
     queryKey: TaskListCacheKey;
     descriptor: TaskListCacheDescriptor;
@@ -61,18 +65,6 @@ interface TaskQueryCacheState {
     previousState: TaskListMembershipState;
     nextState: TaskListMembershipState;
   }) => void;
-  setTaskUnreadOverlay: (
-    task: Pick<ZCodeTaskMeta, "taskId" | "workspacePath" | "workspaceIdentity">,
-    unreadAt: number | undefined,
-  ) => void;
-  reconcileTaskUnread: (
-    task: Pick<ZCodeTaskMeta, "taskId" | "workspacePath" | "workspaceIdentity">,
-    unreadAt: number | undefined,
-  ) => void;
-  rollbackTaskUnread: (
-    task: Pick<ZCodeTaskMeta, "taskId" | "workspacePath" | "workspaceIdentity">,
-    unreadAt: number | undefined,
-  ) => void;
   removeTask: (
     task: Pick<ZCodeTaskMeta, "taskId" | "workspacePath" | "workspaceIdentity">,
   ) => boolean;
@@ -207,8 +199,7 @@ function mergeIncomingTaskListItem(params: {
   item: CachedTaskListItem;
   existingItem: CachedTaskListItem | undefined;
   descriptor: TaskListCacheDescriptor;
-  hasUnreadOverlay: boolean;
-  unreadAtOverlay: number | null | undefined;
+  reading: boolean;
 }): CachedTaskListItem {
   const incomingActivity = getTaskListRowActivity(params.item);
   const existingActivity = params.existingItem ? getTaskListRowActivity(params.existingItem) : null;
@@ -237,11 +228,8 @@ function mergeIncomingTaskListItem(params: {
         model: incomingWithActivity.model ?? params.existingItem?.model,
         provider: incomingWithActivity.provider ?? params.existingItem?.provider,
       } as CachedTaskListItem);
-  const itemWithUnreadOverlay = params.hasUnreadOverlay
-    ? ({
-        ...mergedItem,
-        unreadAt: params.unreadAtOverlay ?? undefined,
-      } as CachedTaskListItem)
+  const itemWithUnreadOverlay = params.reading
+    ? { ...mergedItem, unreadAt: undefined }
     : mergedItem;
   const nextItem =
     params.descriptor.search || !params.existingItem?.searchSnippet
@@ -346,130 +334,11 @@ function preserveFreshLocalTaskKeys(params: {
   };
 }
 
-export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set) => ({
+export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set, get) => ({
   resultsByQueryKey: {},
   taskMetaByEntityKey: {},
   taskUnreadOverlayByEntityKey: {},
-  setQueryResult: ({
-    queryKey,
-    descriptor,
-    items,
-    total,
-    hasMore,
-    unreadTaskKeys,
-    partial,
-    loadingShardKeys,
-    failedShardKeys,
-  }) =>
-    set((state) => {
-      const nextTaskMetaByEntityKey = { ...state.taskMetaByEntityKey };
-      let taskMetaChanged = false;
-      let taskUnreadOverlayChanged = false;
-      const nextTaskUnreadOverlayByEntityKey = {
-        ...state.taskUnreadOverlayByEntityKey,
-      };
-      const searchSnippetsByTaskKey: Record<TaskEntityKey, string> = {};
-      const searchSnippetListsByTaskKey: Record<TaskEntityKey, string[]> = {};
-      const incomingTaskKeys = items.map((item) => {
-        const entityKey = buildTaskEntityKey(item);
-        if (item.searchSnippet) {
-          searchSnippetsByTaskKey[entityKey] = item.searchSnippet;
-        }
-        if (item.searchSnippets?.length) {
-          searchSnippetListsByTaskKey[entityKey] = item.searchSnippets;
-        }
-        const existingItem = nextTaskMetaByEntityKey[entityKey];
-        const hasUnreadOverlay = Object.prototype.hasOwnProperty.call(
-          state.taskUnreadOverlayByEntityKey,
-          entityKey,
-        );
-        const unreadAtOverlay = state.taskUnreadOverlayByEntityKey[entityKey];
-        const mergedItem = mergeIncomingTaskListItem({
-          item,
-          existingItem,
-          descriptor,
-          hasUnreadOverlay,
-          unreadAtOverlay,
-        });
-        if (
-          hasUnreadOverlay &&
-          (unreadAtOverlay === null
-            ? typeof item.unreadAt !== "number"
-            : item.unreadAt === unreadAtOverlay)
-        ) {
-          // RPC 成功不等于所有在途 membership 查询都已更新。
-          // overlay 只有在 query 真正发布出同一字段值后才可释放，旧回包前后都不能覆盖新状态。
-          delete nextTaskUnreadOverlayByEntityKey[entityKey];
-          taskUnreadOverlayChanged = true;
-        }
-        if (mergedItem !== existingItem) {
-          taskMetaChanged = true;
-          nextTaskMetaByEntityKey[entityKey] = mergedItem;
-        }
-        return entityKey;
-      });
-      const { taskKeys, preservedCount } = preserveFreshLocalTaskKeys({
-        incomingTaskKeys,
-        previousResult: state.resultsByQueryKey[queryKey],
-        taskMetaByEntityKey: nextTaskMetaByEntityKey,
-        descriptor,
-      });
-
-      const resultParams = {
-        descriptor,
-        taskKeys,
-        unreadTaskKeys,
-        searchSnippetsByTaskKey:
-          Object.keys(searchSnippetsByTaskKey).length > 0 ? searchSnippetsByTaskKey : undefined,
-        searchSnippetListsByTaskKey:
-          Object.keys(searchSnippetListsByTaskKey).length > 0
-            ? searchSnippetListsByTaskKey
-            : undefined,
-        total:
-          preservedCount > 0
-            ? Math.max(total, state.resultsByQueryKey[queryKey]?.total ?? 0, taskKeys.length)
-            : total,
-        hasMore:
-          hasMore ||
-          (preservedCount > 0 &&
-            Math.max(total, state.resultsByQueryKey[queryKey]?.total ?? 0, taskKeys.length) >
-              taskKeys.length),
-        partial,
-        loadingShardKeys,
-        failedShardKeys,
-        invalidationVersion: state.resultsByQueryKey[queryKey]?.invalidationVersion ?? 0,
-      };
-      // 内容与现缓存完全等价时跳过 setState，republish 不再引发全列表无效重渲染。
-      if (
-        !taskMetaChanged &&
-        !taskUnreadOverlayChanged &&
-        isQueryResultEquivalent({
-          previousResult: state.resultsByQueryKey[queryKey],
-          taskKeys,
-          unreadTaskKeys: resultParams.unreadTaskKeys,
-          searchSnippetsByTaskKey: resultParams.searchSnippetsByTaskKey,
-          searchSnippetListsByTaskKey: resultParams.searchSnippetListsByTaskKey,
-          total: resultParams.total,
-          hasMore: resultParams.hasMore,
-          partial: partial ?? false,
-          loadingShardKeys: loadingShardKeys ?? [],
-          failedShardKeys: failedShardKeys ?? [],
-        })
-      ) {
-        return state;
-      }
-
-      return {
-        resultsByQueryKey: {
-          ...state.resultsByQueryKey,
-          [queryKey]: buildCachedTaskListResult(resultParams),
-        },
-        taskMetaByEntityKey: taskMetaChanged ? nextTaskMetaByEntityKey : state.taskMetaByEntityKey,
-        taskUnreadOverlayByEntityKey: taskUnreadOverlayChanged
-          ? nextTaskUnreadOverlayByEntityKey
-          : state.taskUnreadOverlayByEntityKey,
-      };
-    }),
+  setQueryResult: (entry) => get().setQueryResults([entry]),
   setQueryResults: (entries) =>
     set((state) => {
       if (entries.length === 0) {
@@ -508,24 +377,16 @@ export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set) => ({
             searchSnippetListsByTaskKey[entityKey] = item.searchSnippets;
           }
           const existingItem = nextTaskMetaByEntityKey[entityKey];
-          const hasUnreadOverlay = Object.prototype.hasOwnProperty.call(
-            state.taskUnreadOverlayByEntityKey,
-            entityKey,
-          );
-          const unreadAtOverlay = state.taskUnreadOverlayByEntityKey[entityKey];
+          const pendingRead = nextTaskUnreadOverlayByEntityKey[entityKey];
+          const reading = pendingRead != null && pendingRead.expectedUnreadAt === item.unreadAt;
           const mergedItem = mergeIncomingTaskListItem({
             item,
             existingItem,
             descriptor: entry.descriptor,
-            hasUnreadOverlay,
-            unreadAtOverlay,
+            reading,
           });
-          if (
-            hasUnreadOverlay &&
-            (unreadAtOverlay === null
-              ? typeof item.unreadAt !== "number"
-              : item.unreadAt === unreadAtOverlay)
-          ) {
+          // 已读响应可能晚于下一轮未读；看到不同索引版本立即释放旧事务。
+          if (pendingRead && !reading) {
             delete nextTaskUnreadOverlayByEntityKey[entityKey];
             taskUnreadOverlayChanged = true;
           }
@@ -565,7 +426,7 @@ export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set) => ({
           failedShardKeys: entry.failedShardKeys,
           invalidationVersion: currentInvalidationVersion,
         };
-        // 与单条 setQueryResult 同一等价短路——内容没变的条目保留旧结果引用。
+        // 内容没变的条目保留旧结果引用。
         if (
           isQueryResultEquivalent({
             previousResult,
@@ -665,9 +526,22 @@ export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set) => ({
       const nextEntityKey = buildTaskEntityKey(nextTask);
       const existingTask =
         state.taskMetaByEntityKey[nextEntityKey] ?? state.taskMetaByEntityKey[previousEntityKey];
-      const mergedNextTask = existingTask
+      const pendingRead = state.taskUnreadOverlayByEntityKey[previousEntityKey];
+      const superseded =
+        pendingRead &&
+        (nextState.archived ||
+          nextEntityKey !== previousEntityKey ||
+          (nextTask.unreadAt != null && nextTask.unreadAt !== pendingRead.expectedUnreadAt));
+      let overlays = state.taskUnreadOverlayByEntityKey;
+      if (superseded) {
+        overlays = { ...overlays };
+        delete overlays[previousEntityKey];
+      }
+      const mergedTask = existingTask
         ? mergeTaskListMembershipFields(existingTask, nextTask)
         : nextTask;
+      const mergedNextTask =
+        pendingRead && !superseded ? { ...mergedTask, unreadAt: undefined } : mergedTask;
       const nextTaskMetaByEntityKey = {
         ...state.taskMetaByEntityKey,
         [nextEntityKey]: mergedNextTask,
@@ -746,76 +620,17 @@ export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set) => ({
       return {
         resultsByQueryKey: nextResultsByQueryKey,
         taskMetaByEntityKey: nextTaskMetaByEntityKey,
-      };
-    }),
-  setTaskUnreadOverlay: (task, unreadAt) =>
-    set((state) => {
-      const entityKey = buildTaskEntityKey(task);
-      const existingTask = state.taskMetaByEntityKey[entityKey];
-      return {
-        taskUnreadOverlayByEntityKey: {
-          ...state.taskUnreadOverlayByEntityKey,
-          [entityKey]: unreadAt ?? null,
-        },
-        taskMetaByEntityKey: existingTask
-          ? {
-              ...state.taskMetaByEntityKey,
-              [entityKey]: {
-                ...existingTask,
-                unreadAt,
-              },
-            }
-          : state.taskMetaByEntityKey,
-      };
-    }),
-  reconcileTaskUnread: (task, unreadAt) =>
-    set((state) => {
-      const entityKey = buildTaskEntityKey(task);
-      const existingTask = state.taskMetaByEntityKey[entityKey];
-      // 服务端回包只确认 mutation 已持久化；旧 membership 请求仍可能稍后返回。
-      // 把 overlay 更新成服务端值，直到 setQueryResult 观察到同值后再自动释放。
-      return {
-        taskUnreadOverlayByEntityKey: {
-          ...state.taskUnreadOverlayByEntityKey,
-          [entityKey]: unreadAt ?? null,
-        },
-        taskMetaByEntityKey: existingTask
-          ? {
-              ...state.taskMetaByEntityKey,
-              [entityKey]: {
-                ...existingTask,
-                unreadAt,
-              },
-            }
-          : state.taskMetaByEntityKey,
-      };
-    }),
-  rollbackTaskUnread: (task, unreadAt) =>
-    set((state) => {
-      const entityKey = buildTaskEntityKey(task);
-      const existingTask = state.taskMetaByEntityKey[entityKey];
-      const nextOverlays = { ...state.taskUnreadOverlayByEntityKey };
-      delete nextOverlays[entityKey];
-      return {
-        taskUnreadOverlayByEntityKey: nextOverlays,
-        taskMetaByEntityKey: existingTask
-          ? {
-              ...state.taskMetaByEntityKey,
-              [entityKey]: {
-                ...existingTask,
-                unreadAt,
-              },
-            }
-          : state.taskMetaByEntityKey,
+        taskUnreadOverlayByEntityKey: overlays,
       };
     }),
   removeTask: (task) => {
     let removedFromVisibleCache = false;
     set((state) => {
       const entityKey = buildTaskEntityKey(task);
-      if (!state.taskMetaByEntityKey[entityKey]) {
-        const hasCachedResult = Object.values(state.resultsByQueryKey).some((result) =>
-          result.taskKeys.includes(entityKey),
+      if (!state.taskMetaByEntityKey[entityKey] && !state.taskUnreadOverlayByEntityKey[entityKey]) {
+        const hasCachedResult = Object.values(state.resultsByQueryKey).some(
+          (result) =>
+            result.taskKeys.includes(entityKey) || result.unreadTaskKeys?.includes(entityKey),
         );
         if (!hasCachedResult) {
           return state;
@@ -831,21 +646,28 @@ export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set) => ({
 
       const nextResultsByQueryKey: Record<TaskListCacheKey, CachedTaskListResult> = {};
       for (const [queryKey, result] of Object.entries(state.resultsByQueryKey)) {
-        if (!result.taskKeys.includes(entityKey)) {
+        const visible = result.taskKeys.includes(entityKey);
+        const unread = result.unreadTaskKeys?.includes(entityKey);
+        if (!visible && !unread) {
           nextResultsByQueryKey[queryKey] = result;
           continue;
         }
-
-        const taskKeys = result.taskKeys.filter((taskKey) => taskKey !== entityKey);
-        removedFromVisibleCache = true;
-        // 删除 task 以前只能整表刷新；这里只对实际可见缓存命中的列表扣减 total。
-        // 对未出现在折叠可见区的隐藏项不猜 membership，避免误扣其它列表计数。
+        // 分页外的未读成员也有明确归属；只对命中的查询扣一次，不影响同名任务。
+        const taskKeys = visible
+          ? result.taskKeys.filter((key) => key !== entityKey)
+          : result.taskKeys;
+        removedFromVisibleCache ||= visible;
         const total = Math.max(0, result.total - 1);
         nextResultsByQueryKey[queryKey] = {
           ...result,
           taskKeys,
+          ...(unread
+            ? { unreadTaskKeys: result.unreadTaskKeys?.filter((key) => key !== entityKey) }
+            : {}),
           total,
           hasMore: total > taskKeys.length,
+          invalidationVersion: result.invalidationVersion + 1,
+          stale: true,
         };
       }
 
@@ -901,25 +723,27 @@ export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set) => ({
       }
 
       const invalidatedWorkspaceKeySet = new Set(workspaceKeys);
-      const nextResultsByQueryKey = Object.fromEntries(
-        Object.entries(state.resultsByQueryKey).filter(([queryKey]) => {
-          return ![...invalidatedWorkspaceKeySet].some(
-            (workspaceKey) =>
-              queryKey.includes(`workspaces=${workspaceKey}`) ||
-              queryKey.includes(`|${workspaceKey}`),
-          );
-        }),
-      );
-      const nextTaskMetaByEntityKey = Object.fromEntries(
-        Object.entries(state.taskMetaByEntityKey).filter(([entityKey]) => {
-          const workspaceKey = entityKey.split("::")[0] ?? "";
-          return !invalidatedWorkspaceKeySet.has(workspaceKey);
-        }),
-      );
-
+      // 工作区路径本身可包含分隔符，不能按 key 子串匹配或拆分实体键。
       return {
-        resultsByQueryKey: nextResultsByQueryKey,
-        taskMetaByEntityKey: nextTaskMetaByEntityKey,
+        resultsByQueryKey: Object.fromEntries(
+          Object.entries(state.resultsByQueryKey).filter(
+            ([, result]) =>
+              !result.descriptor.workspaceKeys.some((key) => invalidatedWorkspaceKeySet.has(key)),
+          ),
+        ),
+        taskMetaByEntityKey: Object.fromEntries(
+          Object.entries(state.taskMetaByEntityKey).filter(
+            ([, task]) =>
+              !invalidatedWorkspaceKeySet.has(
+                buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity),
+              ),
+          ),
+        ),
+        taskUnreadOverlayByEntityKey: Object.fromEntries(
+          Object.entries(state.taskUnreadOverlayByEntityKey).filter(
+            ([, read]) => !invalidatedWorkspaceKeySet.has(read.workspaceKey),
+          ),
+        ),
       };
     }),
   clearAll: () =>
@@ -983,25 +807,64 @@ export function applyTaskQueryCacheMutation(params: {
   }
 }
 
-export function setTaskQueryCacheUnreadOverlay(
+export function beginTaskRead(
   task: Pick<ZCodeTaskMeta, "taskId" | "workspacePath" | "workspaceIdentity">,
-  unreadAt: number | undefined,
-): void {
-  useTaskQueryCacheStore.getState().setTaskUnreadOverlay(task, unreadAt);
-}
+  expectedUnreadAt: number,
+): ((unreadAt: number | undefined) => void) | null {
+  const key = buildTaskEntityKey(task);
+  const state = useTaskQueryCacheStore.getState();
+  const cached = state.taskMetaByEntityKey[key];
+  const pending = state.taskUnreadOverlayByEntityKey[key];
+  if (
+    (cached?.unreadAt != null && cached.unreadAt > expectedUnreadAt) ||
+    (pending && pending.expectedUnreadAt >= expectedUnreadAt)
+  )
+    return null;
 
-export function reconcileTaskQueryCacheUnread(
-  task: Pick<ZCodeTaskMeta, "taskId" | "workspacePath" | "workspaceIdentity">,
-  unreadAt: number | undefined,
-): void {
-  useTaskQueryCacheStore.getState().reconcileTaskUnread(task, unreadAt);
-}
+  const read = {
+    expectedUnreadAt,
+    workspaceKey: buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity),
+  };
+  useTaskQueryCacheStore.setState({
+    taskUnreadOverlayByEntityKey: { ...state.taskUnreadOverlayByEntityKey, [key]: read },
+    ...(cached
+      ? {
+          taskMetaByEntityKey: {
+            ...state.taskMetaByEntityKey,
+            [key]: { ...cached, unreadAt: undefined },
+          },
+        }
+      : {}),
+  });
 
-export function rollbackTaskQueryCacheUnread(
-  task: Pick<ZCodeTaskMeta, "taskId" | "workspacePath" | "workspaceIdentity">,
-  unreadAt: number | undefined,
-): void {
-  useTaskQueryCacheStore.getState().rollbackTaskUnread(task, unreadAt);
+  return (unreadAt) => {
+    useTaskQueryCacheStore.setState((current) => {
+      // 新未读、删除或重连已撤销此读事务；迟到的成功和回滚都不能重建旧状态。
+      if (current.taskUnreadOverlayByEntityKey[key] !== read) return current;
+      const overlays = { ...current.taskUnreadOverlayByEntityKey };
+      delete overlays[key];
+      const row = current.taskMetaByEntityKey[key];
+      let results = current.resultsByQueryKey;
+      if (unreadAt == null) {
+        for (const [queryKey, result] of Object.entries(results)) {
+          if (!result.unreadTaskKeys?.includes(key)) continue;
+          if (results === current.resultsByQueryKey) results = { ...results };
+          results[queryKey] = {
+            ...result,
+            unreadTaskKeys: result.unreadTaskKeys.filter((item) => item !== key),
+          };
+        }
+      }
+      return {
+        resultsByQueryKey: results,
+        taskUnreadOverlayByEntityKey: overlays,
+        taskMetaByEntityKey:
+          row && row.unreadAt !== unreadAt
+            ? { ...current.taskMetaByEntityKey, [key]: { ...row, unreadAt } }
+            : current.taskMetaByEntityKey,
+      };
+    });
+  };
 }
 
 export function removeTaskFromTaskQueryCaches(

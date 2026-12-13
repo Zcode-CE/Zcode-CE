@@ -1,6 +1,7 @@
 import {
   createUnsupportedModelInputMediaText,
   getUnsupportedModelInputMediaKind,
+  type ModelFileContentBlock,
   type ModelInputFormat,
   type ModelMessageContentBlock,
 } from "@zcode/contracts";
@@ -14,20 +15,22 @@ export function unsupportedInputMediaText(
   return unsupportedKind ? createUnsupportedModelInputMediaText(block, unsupportedKind) : undefined;
 }
 
-export function dataUrlToDataContent(
-  dataUrl: string,
-): { mediaType: string; data: string } | undefined {
-  // Provider 格式重构与 PDF 支持发生冲突时，旧正则解析和新实现的
-  // 返回语句被错误拼接，导致 mediaType 未定义。保留统一的 ModelInputFormat，
-  // 同时完整采用支持参数化 Data URL 的解析路径，避免再次混用两套实现。
+export function dataUrlToDataContent({
+  dataUrl,
+  mediaType,
+}: Pick<ModelFileContentBlock, "dataUrl" | "mediaType">): { mediaType: string; data: string } | undefined {
+  if (!dataUrl) return undefined;
   const commaIndex = dataUrl.indexOf(",");
   if (dataUrl.slice(0, "data:".length).toLowerCase() !== "data:" || commaIndex < 0) {
     return undefined;
   }
   const headerParts = dataUrl.slice("data:".length, commaIndex).split(";");
-  const mediaType = headerParts.shift()?.trim();
-  if (headerParts.at(-1)?.trim().toLowerCase() !== "base64" || !mediaType) return undefined;
+  if (!headerParts.shift()?.trim() || headerParts.at(-1)?.trim().toLowerCase() !== "base64") {
+    return undefined;
+  }
   const data = dataUrl.slice(commaIndex + 1);
   if (data.length === 0) return undefined;
-  return { mediaType: mediaType.toLowerCase(), data };
+  // SDK 按精确的 MIME 字符串匹配 PDF，否则拒绝请求或跳过工具附件。
+  // 类型仍以经过能力校验的块声明为准，不能由 Data URL 改写。
+  return { mediaType: mediaType.split(";", 1)[0]!.trim().toLowerCase(), data };
 }

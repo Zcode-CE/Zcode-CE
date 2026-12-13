@@ -1,16 +1,5 @@
-// Modified by ZCode: F2 提取带入的 F5 域类型占位 -- plugin-ui UI 侧(F5)未搬, 此处内联结构等价类型;
-// F5 搬运 packages/ui/src/plugin-ui/ 后换回 import type { PluginUiRowPinResolver } from ./plugin-ui/index.js
-interface PluginUiRowDisposition {
-  key: string;
-  superseded: boolean;
-  autoExpand: boolean;
-  forcedInline: boolean;
-}
-interface PluginUiRowPinContext {
-  disposition?: PluginUiRowDisposition;
-  manualPinned?: boolean;
-}
-type PluginUiRowPinResolver = (toolCallId: string) => PluginUiRowPinContext | undefined;
+// Modified by ZCode: 通过 plugin-ui 公开契约复用工具行折叠裁决。
+import type { PluginUiRowPinResolver } from "@/plugin-ui/index.js";
 import type { BotTopicPreparation } from "@zcode/shared";
 import type {
   AssistantTextRow,

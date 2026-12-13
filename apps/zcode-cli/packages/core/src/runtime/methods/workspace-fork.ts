@@ -24,6 +24,7 @@ import {
 } from "./session-fork.js";
 import type { WorkspaceRewindRestoredFile, WorkspaceForkResult } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
+import { readRuntimeSession } from "../helpers/session-ownership.js";
 
 export async function restoreWorkspaceCheckpointFiles(
   runtime: AgentRuntimeInternal,
@@ -94,7 +95,7 @@ export async function forkWorkspaceAtMessage(
     });
   }
 
-  const parentSession = await this.sessionStore.getSession(this.sessionId);
+  const parentSession = await readRuntimeSession(this);
   if (!parentSession) {
     throw createCoreError(CoreErrorType.SessionNotFound, `Session not found: ${this.sessionId}`, {
       context: {

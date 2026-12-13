@@ -22,7 +22,7 @@ import {
   type ZCodeOffPeakTask,
 } from "@zcode/shared";
 import type { MainToSchedulerMessage, SchedulerToMainMessage } from "./schedulerProtocol.js";
-import { settleManualClaimForDispatchResult } from "./manualClaimRelease.js";
+import { settleCronDispatchResult } from "./cronDispatchSettlement.js";
 import { settleOffPeakDispatchResult } from "./offPeakDispatchSettlement.js";
 
 /** 轮询间隔：cron 最小粒度是分钟，20s 轮询足以按时命中且开销低。 */
@@ -37,7 +37,6 @@ const { parentPort } = process;
 
 type InFlight = {
   automationId: string;
-  workspaceKey: string;
   trigger: ZCodeAutomationTrigger;
 };
 
@@ -155,7 +154,7 @@ async function handleClaimed(automation: ZCodeAutomation, now: number): Promise<
   }
 
   // 正常派发：先落/更新 run 台账（claimed），再把请求发回 main。
-  await repo.upsertRunClaimed({
+  const run = await repo.upsertRunClaimed({
     runId,
     automationId: automation.automationId,
     workspaceKey,
@@ -163,13 +162,9 @@ async function handleClaimed(automation: ZCodeAutomation, now: number): Promise<
     trigger: "schedule",
     // 原意图在 dispatch request 中传递，首次有效选择由目标 Host 固定；此处不提前冻结。
   });
-  inFlight.set(runId, {
-    automationId: automation.automationId,
-    workspaceKey,
-    trigger: "schedule",
-  });
-  const run = await repo.getRun(runId);
-  postDispatchRequest(automation, runId, run?.modelSelection);
+  if (!run) return;
+  inFlight.set(runId, { automationId: automation.automationId, trigger: "schedule" });
+  postDispatchRequest(automation, runId, run.modelSelection);
 }
 
 function postDispatchRequest(
@@ -197,14 +192,7 @@ async function handleClaimedManual(
   automation: ZCodeAutomation,
   run: ZCodeAutomationRun,
 ): Promise<void> {
-  inFlight.set(run.runId, {
-    automationId: automation.automationId,
-    workspaceKey: resolveWorkspaceKey({
-      workspacePath: automation.workspacePath,
-      workspaceIdentity: automation.workspaceIdentity,
-    }),
-    trigger: "manual",
-  });
+  inFlight.set(run.runId, { automationId: automation.automationId, trigger: "manual" });
   postDispatchRequest(automation, run.runId, run.modelSelection);
 }
 
@@ -263,80 +251,16 @@ async function handleOffPeakClaimed(task: ZCodeOffPeakTask, now: number): Promis
   log("info", `off-peak dispatch requested task=${task.offPeakTaskId}`);
 }
 
-async function settleDispatchResult(
-  msg: Extract<MainToSchedulerMessage, { type: "cron-dispatch-result" }>,
-): Promise<void> {
-  const context = inFlight.get(msg.runId);
-  inFlight.delete(msg.runId);
-  const now = Date.now();
-  // 从 runId 还原 automationId（context 丢失时兜底，如 scheduler 重启后收到迟到回报）。
-  const automationId = context?.automationId ?? msg.runId.split(":")[0]!;
-  const workspaceKey = context?.workspaceKey;
-  const trigger: ZCodeAutomationTrigger =
-    context?.trigger ?? (msg.runId.includes(":manual:") ? "manual" : "schedule");
-  const settleManualClaim = async (ok: boolean): Promise<void> => {
-    await settleManualClaimForDispatchResult({
-      repo,
-      automationId,
-      runId: msg.runId,
-      workspaceKey,
-      ok,
-      logError: (message) => log("error", message),
-    });
-  };
-
-  if (msg.ok) {
-    if (trigger === "manual") {
-      await repo.markManualRunDispatched({
-        runId: msg.runId,
-        sessionId: msg.sessionId ?? null,
-        dispatchedAt: now,
-      });
-      await settleManualClaim(true);
-      return;
-    }
-    await repo.markRunDispatch({
-      runId: msg.runId,
-      dispatchStatus: "dispatched",
-      sessionId: msg.sessionId ?? null,
-    });
-    const automation = await repo.get(automationId);
-    const nextRunAt = automation ? computeAutomationNextRunAt(automation, now) : null;
-    await repo.markDispatched(automationId, { dispatchedAt: now, nextRunAt });
-    return;
-  }
-
-  await repo.markRunDispatch({
-    runId: msg.runId,
-    dispatchStatus: "failed_to_dispatch",
-    error: msg.error ?? "dispatch failed",
-  });
-  if (trigger === "manual") {
-    await settleManualClaim(false);
-    return;
-  }
-  const kind = msg.failureKind ?? "transient";
-  await repo.markDispatchFailed(automationId, {
-    failedAt: now,
-    error: msg.error ?? "dispatch failed",
-    kind,
-    // transient 达上限后循环任务跳下一个正常 next_run_at。
-    nextRunAt: await repo
-      .get(automationId)
-      .then((automation) => (automation ? computeAutomationNextRunAt(automation, now) : null)),
-  });
-}
-
 async function dispose(): Promise<void> {
   if (disposed) return;
   disposed = true;
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = null;
   // 释放本进程仍在途的认领，避免下次启动等到 CLAIM_STALE 才回收。
-  for (const [, context] of inFlight) {
+  for (const [runId, context] of inFlight) {
     try {
       if (context.trigger === "manual") {
-        await repo.releaseManualClaim(context.automationId, context.workspaceKey);
+        await repo.releaseManualClaim(runId);
       } else {
         await repo.releaseClaim(context.automationId);
       }
@@ -374,7 +298,8 @@ parentPort?.on("message", (event: Electron.MessageEvent) => {
     return;
   }
   if (msg.type === "cron-dispatch-result") {
-    void settleDispatchResult(msg)
+    inFlight.delete(msg.runId);
+    void settleCronDispatchResult(repo, msg, Date.now())
       .then(() => {
         // manual run 可能因同一 automation 已有派发在途而暂时无法认领。
         // 前一轮结算释放 single-flight 锁后主动 tick，避免再次等待 20 秒轮询。

@@ -25,8 +25,15 @@ import {
   commitStandaloneAccountCredentials,
   type LoginSessionChange,
 } from "../src/auth-login-credentials.js";
-import { loginZCodeCli, ZCodeCliLoginError, type LoginZCodeCliOptions } from "../src/auth-login.js";
 import {
+  loginZCodeCli,
+  logoutZCodeCli,
+  ZCodeCliLoginError,
+  type LoginZCodeCliOptions,
+} from "../src/auth-login.js";
+import {
+  hasStandaloneCodingPlanAccess,
+  readStandaloneAccountProviderConfigSnapshot,
   standaloneAccountIdentityCredentialKey,
   standaloneAccountProviderCredentialKey,
 } from "../src/app/standalone-account-provider-runtime.js";
@@ -42,7 +49,7 @@ import {
  * ② 登录中途版本键被改 ⇒ 丢弃并提示重新登录；
  * ③ 一次成功提交只发一次通知，且版本键轮换（失败提交不发通知）；
  * ④ 归因类旁路键不参与 CAS、也不被登录清掉；
- * ⑤ 账号组键解不开 ⇒ 锁内清理后重取快照继续，仍失败抛 credential_unreadable。
+ * ⑤ 账号组部分损坏 ⇒ 其他连接仍可用，成功登录或主动退出时才按原快照提交。
  *
  * 运行：cd apps/zcode-cli/packages/bootstrap && node --import tsx --import
  *   ../../../../packages/services/test/support/zcodeSourceResolver.mjs --test test/authLoginCas.test.ts
@@ -549,10 +556,14 @@ test("zai 登录同样走整组 CAS，落盘字段集合固定（不含 refresh 
   assert.equal(typeof stored[KEYS.sessionRevision], "string");
 });
 
-test("会话键解不开时按损坏恢复：只清会话命名空间，登录仍可继续", async () => {
+test("部分会话损坏：授权前不清会话，成功登录只替换本次凭据", async () => {
   const harness = await createHarness();
   const store = harness.createStore();
-  await store.saveMany({ [KEYS.zaiAccessToken]: "legacy-token", [NON_SESSION_KEY]: "keep-me" });
+  await store.saveMany({
+    [KEYS.zaiAccessToken]: "legacy-token",
+    [KEYS.bigmodelAccessToken]: "other",
+    [NON_SESSION_KEY]: "keep-me",
+  });
   await damageStoredValue(harness.filePath, KEYS.zaiAccessToken);
   await assert.rejects(
     () => store.loadMany([KEYS.zaiAccessToken]),
@@ -567,9 +578,15 @@ test("会话键解不开时按损坏恢复：只清会话命名空间，登录�
     },
   );
 
+  const before = await readFile(harness.filePath);
+  harness.notifications.length = 0;
   const result = await loginZCodeCli(
     loginOptions(harness, {
       credentialStore: store,
+      onPollStatus: async () => {
+        assert.deepEqual(await readFile(harness.filePath), before);
+        assert.equal(harness.notifications.length, 0);
+      },
       httpClient: createOAuthHttpClient({
         accessToken: "fresh-access",
         providerId: "zai",
@@ -583,10 +600,44 @@ test("会话键解不开时按损坏恢复：只清会话命名空间，登录�
   const stored = await store.loadMany([KEYS.zaiAccessToken, KEYS.sessionRevision, NON_SESSION_KEY]);
   assert.equal(stored[KEYS.zaiAccessToken], "fresh-access");
   assert.equal(typeof stored[KEYS.sessionRevision], "string");
-  assert.equal(stored[NON_SESSION_KEY], "keep-me", "损坏恢复只清会话键，其他凭据不受影响");
+  assert.equal(stored[NON_SESSION_KEY], "keep-me");
+  assert.equal(await store.load(KEYS.bigmodelAccessToken), "other");
+  assert.equal(harness.notifications.length, 2, "授权完成后仅一次会话提交与一次账号提交");
 });
 
-test("账号组键解不开时按损坏恢复：删掉坏键后用本次登录值继续", async () => {
+test("等待会话写锁期间取消重登：不能替换损坏值或轮换版本", async () => {
+  const harness = await createHarness();
+  const store = harness.createStore();
+  await store.saveMany({ [KEYS.zaiAccessToken]: "old", [KEYS.sessionRevision]: "old" });
+  await damageStoredValue(harness.filePath, KEYS.zaiAccessToken);
+  const before = await readFile(harness.filePath);
+  harness.notifications.length = 0;
+  const controller = new AbortController();
+  const options = loginOptions(harness, {
+    credentialStore: {
+      ...store,
+      async updateMany(changes, guards) {
+        controller.abort(new Error("cancelled during commit"));
+        return store.updateMany(changes, guards);
+      },
+    },
+    httpClient: createOAuthHttpClient({
+      accessToken: "new",
+      providerId: "zai",
+      token: "new",
+      user: ZAI_USER,
+    }),
+    providerId: "zai",
+  });
+  await assert.rejects(
+    () => loginZCodeCli({ ...options, abortSignal: controller.signal }),
+    /cancelled during commit/,
+  );
+  assert.deepEqual(await readFile(harness.filePath), before);
+  assert.equal(harness.notifications.length, 0);
+});
+
+test("账号组部分损坏：跳过预删除，成功后一次提交替换坏键", async () => {
   const harness = await createHarness();
   const store = harness.createStore();
   const providerId = "account:bigmodel-individual-coding-plan";
@@ -606,18 +657,10 @@ test("账号组键解不开时按损坏恢复：删掉坏键后用本次登录�
     },
   );
 
-  const healed: string[][] = [];
-  const recordingStore: SharedZCodeCredentialStore = {
-    ...store,
-    async deleteUnreadable(keysToHeal, options) {
-      healed.push([...keysToHeal]);
-      return await store.deleteUnreadable(keysToHeal, options);
-    },
-  };
-
+  harness.notifications.length = 0;
   const result = await loginZCodeCli(
     loginOptions(harness, {
-      credentialStore: recordingStore,
+      credentialStore: store,
       httpClient: createOAuthHttpClient({
         accessToken: "bigmodel-access",
         providerId: "bigmodel",
@@ -629,81 +672,170 @@ test("账号组键解不开时按损坏恢复：删掉坏键后用本次登录�
     }),
   );
   assert.equal(result.providerId, "bigmodel", "账号组自愈后登录照常完成，而不是报配置写入失败");
-  assert.deepEqual(healed, [[apiKeyKey]], "只清理仍解不开的键：可读的 identity 与版本键留给 CAS");
+  assert.equal(harness.notifications.length, 2);
   const stored = await store.loadMany([identityKey, apiKeyKey, KEYS.sessionRevision]);
   assert.equal(stored[identityKey], BIGMODEL_USER.user_id, "可读的 identity 按本次登录覆盖");
   assert.equal(stored[apiKeyKey], "resolved-api-key", "坏掉的 api-key 被本次登录值替换");
   assert.equal(typeof stored[KEYS.sessionRevision], "string", "会话版本键不受账号组恢复影响");
 });
 
-test("账号组自愈仍失败：抛可诊断错误，且不把存储不可用当成可删密文", async () => {
+test("账号组两个坏键之一并发修复：不能再删或覆盖，版本坏值不能被当成缺失", async () => {
+  const harness = await createHarness();
+  const store = harness.createStore();
   const keys = {
     apiKeyCredentialKey: "account-provider:test:api-key",
     identityCredentialKey: "account-provider:test:identity",
   };
-  const decryptFailure = () =>
-    Object.assign(new Error("Invalid encrypted credential"), {
-      code: CREDENTIAL_DECRYPT_ERROR_CODE,
-    });
-  const healedKeys: string[][] = [];
-  const stubborn: Pick<SharedZCodeCredentialStore, "deleteUnreadable" | "load" | "loadMany"> = {
-    async loadMany() {
-      throw decryptFailure();
-    },
-    async load() {
-      throw decryptFailure();
-    },
-    async deleteUnreadable(keysToHeal) {
-      healedKeys.push([...keysToHeal]);
-      return false;
-    },
-  };
-
+  await store.saveMany({
+    [keys.identityCredentialKey]: "old",
+    [keys.apiKeyCredentialKey]: "old",
+    [KEYS.sessionRevision]: "revision",
+  });
+  await damageStoredValue(harness.filePath, keys.identityCredentialKey);
+  await damageStoredValue(harness.filePath, keys.apiKeyCredentialKey);
+  const damaged = await readFile(harness.filePath);
+  const snapshot = await captureStandaloneAccountSnapshot(store, keys);
+  assert.deepEqual(await readFile(harness.filePath), damaged);
+  await store.save(keys.identityCredentialKey, "repaired");
+  const repaired = await readFile(harness.filePath);
+  harness.notifications.length = 0;
+  assert.equal(
+    await commitStandaloneAccountCredentials(store, snapshot, {
+      ...keys,
+      accountIdentity: "stale",
+      apiKey: "late",
+    }),
+    false,
+  );
+  assert.deepEqual(await readFile(harness.filePath), repaired);
+  await damageStoredValue(harness.filePath, KEYS.sessionRevision);
   await assert.rejects(
-    () => captureStandaloneAccountSnapshot(stubborn, keys),
-    (error: unknown) => {
-      assert.ok(
-        error instanceof ZCodeCliLoginError,
-        `期望可诊断的登录错误，实际：${String(error)}`,
-      );
-      assert.equal(error.code, "credential_unreadable");
-      assert.equal(
-        (error.cause as { code?: string }).code,
-        CREDENTIAL_DECRYPT_ERROR_CODE,
-        "保留底层解密失败作为 cause，避免丢失根因",
-      );
+    () => captureStandaloneAccountSnapshot(store, keys),
+    (error) => {
+      const failure = assertLoginError(error, "credential_unreadable");
+      assert.ok(failure.cause instanceof Error && "code" in failure.cause);
+      assert.equal(failure.cause.code, CREDENTIAL_DECRYPT_ERROR_CODE);
       return true;
     },
   );
-  assert.equal(healedKeys.length, 1, "放弃前必须先尝试一次锁内清理");
-  assert.deepEqual(
-    healedKeys[0],
-    [keys.identityCredentialKey, keys.apiKeyCredentialKey, KEYS.sessionRevision],
-    "逐个复检后把解不开的键交给 store 复确认",
-  );
+  assert.equal(harness.notifications.length, 0);
+});
 
-  // 存储不可用不是「密文坏了」：不得复检、不得删键，原错误码原样上抛。
-  let fallbackHeals = 0;
-  let fallbackProbes = 0;
-  const unusable: Pick<SharedZCodeCredentialStore, "deleteUnreadable" | "load" | "loadMany"> = {
-    async loadMany() {
-      throw Object.assign(new Error("System credential storage is unavailable"), {
-        code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
-      });
-    },
-    async load() {
-      fallbackProbes += 1;
-      throw new Error("storage unavailable 时不应逐键复检");
-    },
-    async deleteUnreadable() {
-      fallbackHeals += 1;
-      return false;
+test("账号连接按 provider 隔离坏 identity 和 API key；无可用连接时区分坏值和系统库故障", async () => {
+  const harness = await createHarness();
+  const store = harness.createStore();
+  const bigmodel = "account:bigmodel-individual-coding-plan";
+  const zai = "account:zai-individual-coding-plan";
+  const bigmodelKey = standaloneAccountProviderCredentialKey({
+    providerId: bigmodel,
+    accountIdentity: "one",
+  });
+  const zaiIdentity = standaloneAccountIdentityCredentialKey(zai);
+  await store.saveMany({
+    [standaloneAccountIdentityCredentialKey(bigmodel)]: "one",
+    [bigmodelKey]: "first",
+    [zaiIdentity]: "two",
+    [standaloneAccountProviderCredentialKey({ providerId: zai, accountIdentity: "two" })]: "second",
+  });
+  await damageStoredValue(harness.filePath, bigmodelKey);
+  harness.notifications.length = 0;
+  const snapshot = await readStandaloneAccountProviderConfigSnapshot(store, harness.env);
+  const entries = snapshot.providers.entries();
+  const accessFor = (id: string) => {
+    const access = entries.find(([key]) => key === id)?.[1].access;
+    assert.equal(access?.type, "zhipu-account");
+    return access.entitled;
+  };
+  assert.equal(accessFor(bigmodel), false);
+  assert.equal(accessFor(zai), true);
+  await damageStoredValue(harness.filePath, zaiIdentity);
+  const before = await readFile(harness.filePath);
+  await assert.rejects(() => hasStandaloneCodingPlanAccess(store, harness.env), {
+    code: CREDENTIAL_DECRYPT_ERROR_CODE,
+  });
+  const locked = createSharedZCodeCredentialStore({
+    filePath: harness.filePath,
+    cipher: createSystemCredentialCipher({
+      filePath: harness.filePath,
+      env: {},
+      keyStore: {
+        async get() {
+          return null;
+        },
+        async set() {
+          throw new Error("unexpected key creation");
+        },
+      },
+    }),
+  });
+  await assert.rejects(() => hasStandaloneCodingPlanAccess(locked, harness.env), {
+    code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
+  });
+  assert.deepEqual(await readFile(harness.filePath), before);
+  assert.equal(harness.notifications.length, 0);
+});
+
+test("会话提交后账号快照前换号：不写回旧账号连接", async () => {
+  const harness = await createHarness();
+  const store = harness.createStore();
+  const identity = standaloneAccountIdentityCredentialKey(
+    "account:bigmodel-individual-coding-plan",
+  );
+  const racingStore: SharedZCodeCredentialStore = {
+    ...store,
+    async updateMany(changes, options) {
+      const result = await store.updateMany(changes, options);
+      if (result && changes[KEYS.sessionRevision]) {
+        await store.saveMany({ [KEYS.sessionRevision]: "concurrent", [identity]: "new" });
+      }
+      return result;
     },
   };
   await assert.rejects(
-    () => captureStandaloneAccountSnapshot(unusable, keys),
-    (error: { code?: string }) => error.code === CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
+    () =>
+      loginZCodeCli(
+        loginOptions(harness, {
+          credentialStore: racingStore,
+          httpClient: createOAuthHttpClient({
+            accessToken: "access",
+            providerId: "bigmodel",
+            token: "jwt",
+            user: BIGMODEL_USER,
+          }),
+          providerId: "bigmodel",
+        }),
+      ),
+    { code: "credential_conflict" },
   );
-  assert.equal(fallbackHeals, 0, "存储不可用时不得尝试清理");
-  assert.equal(fallbackProbes, 0, "存储不可用时不得逐键复检（复检会再次撞上同一错误）");
+  assert.equal(await store.load(identity), "new");
+});
+
+test("主动退出在多键损坏时只处理确认的登录，期间换号则整组放弃", async () => {
+  const harness = await createHarness();
+  const store = harness.createStore();
+  await store.saveMany({
+    [KEYS.zaiAccessToken]: "old",
+    [KEYS.activeProvider]: "zai",
+    [KEYS.sessionRevision]: "old",
+    [KEYS.zcodeJwtToken]: "old",
+    [NON_SESSION_KEY]: "independent",
+  });
+  await damageStoredValue(harness.filePath, KEYS.zaiAccessToken);
+  await damageStoredValue(harness.filePath, KEYS.zcodeJwtToken);
+  const racingStore: SharedZCodeCredentialStore = {
+    ...store,
+    async updateMany(changes, options) {
+      await store.saveMany({ [KEYS.zaiAccessToken]: "new", [KEYS.sessionRevision]: "new" });
+      return store.updateMany(changes, options);
+    },
+  };
+  await assert.rejects(() => logoutZCodeCli({ credentialStore: racingStore, env: harness.env }), {
+    code: "credential_conflict",
+  });
+  assert.equal(await store.load(KEYS.zaiAccessToken), "new");
+  assert.equal(await store.load(KEYS.activeProvider), "zai");
+  await logoutZCodeCli({ credentialStore: store, env: harness.env });
+  assert.equal(await store.load(KEYS.zaiAccessToken), null);
+  assert.equal(await store.load(KEYS.zcodeJwtToken), null);
+  assert.equal(await store.load(NON_SESSION_KEY), "independent");
 });

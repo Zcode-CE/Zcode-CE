@@ -1,4 +1,8 @@
-import type { SubagentRow, ToolCallRow } from "@zcode/shared/zcode-protocol-v4";
+import {
+  isLocalToolCallRow,
+  type SubagentRow,
+  type ToolCallRow,
+} from "@zcode/shared/zcode-protocol-v4";
 import {
   isExecuteToolCall,
   isExploreToolCall,
@@ -68,13 +72,11 @@ interface ConversationAssistantWorkRenderOptions {
 
 const SUBAGENT_TOOL_NAMES = new Set(["Agent", "Task", "subagent"]);
 
-const isToolCallRow = (row: AssistantWorkRow): row is ToolCallRow => row.kind === "toolCall";
-
 const isAgentToolCallRow = (row: AssistantWorkRow): row is ToolCallRow =>
-  isToolCallRow(row) && SUBAGENT_TOOL_NAMES.has(row.toolName);
+  isLocalToolCallRow(row) && SUBAGENT_TOOL_NAMES.has(row.toolName);
 
 function isExploreToolCallRow(row: AssistantWorkRow): row is ToolCallRow {
-  if (!isToolCallRow(row)) {
+  if (!isLocalToolCallRow(row)) {
     return false;
   }
   const legacyNode = toolCallRowToLegacyNode(row);
@@ -85,7 +87,7 @@ function isExploreToolCallRow(row: AssistantWorkRow): row is ToolCallRow {
 }
 
 function isExecuteToolCallRow(row: AssistantWorkRow): row is ToolCallRow {
-  if (!isToolCallRow(row)) {
+  if (!isLocalToolCallRow(row)) {
     return false;
   }
   const legacyNode = toolCallRowToLegacyNode(row);
@@ -96,12 +98,12 @@ function isExecuteToolCallRow(row: AssistantWorkRow): row is ToolCallRow {
 }
 
 function isChangesToolCallRow(row: AssistantWorkRow): row is ToolCallRow {
-  if (!isToolCallRow(row)) return false;
+  if (!isLocalToolCallRow(row)) return false;
   return resolveToolCallIdentity(toolCallRowToLegacyNode(row).toolCall).family === "file-write";
 }
 
 function shouldDeferUnclassifiedShellToolCall(row: AssistantWorkRow): boolean {
-  if (!isToolCallRow(row) || (row.status !== "inputStreaming" && row.status !== "running")) {
+  if (!isLocalToolCallRow(row) || (row.status !== "inputStreaming" && row.status !== "running")) {
     return false;
   }
   const legacyNode = toolCallRowToLegacyNode(row);
@@ -318,7 +320,7 @@ export function buildAssistantWorkRenderItems(
       index += 1;
       continue;
     }
-    if (isToolCallRow(row)) {
+    if (isLocalToolCallRow(row)) {
       const pairedSubagent = subagentByAgentToolRowId.get(row.rowId);
       if (pairedSubagent) {
         items.push({

@@ -63,6 +63,14 @@ function emitSettingsSnapshot(store: SettingsStore) {
   }
 }
 
+/** 维护 RPC 不走 renderer 的 update，复用注册表失效通知刷新本宿主的设置读者。 */
+export function invalidateWorkspaceSettings(settingService: ISettingService) {
+  const store = stores.get(settingService);
+  if (!store?.listeners.size) return;
+  store.inflightRefresh = null;
+  void refreshSettingsStore(settingService);
+}
+
 async function refreshSettingsStore(settingService: ISettingService | undefined) {
   const store = getSettingsStore(settingService);
   if (!settingService) {
@@ -72,16 +80,14 @@ async function refreshSettingsStore(settingService: ISettingService | undefined)
     return store.inflightRefresh;
   }
 
-  store.snapshot = {
-    ...store.snapshot,
-    loading: true,
-    error: null,
-  };
+  const loading = { ...store.snapshot, loading: true, error: null };
+  store.snapshot = loading;
   emitSettingsSnapshot(store);
 
-  store.inflightRefresh = (async () => {
+  const pending = (async () => {
     try {
       const result = await settingService.get();
+      if (store.snapshot !== loading) return;
       store.snapshot = {
         settings: result,
         loading: false,
@@ -89,6 +95,7 @@ async function refreshSettingsStore(settingService: ISettingService | undefined)
       };
       emitSettingsSnapshot(store);
     } catch (error) {
+      if (store.snapshot !== loading) return;
       store.snapshot = {
         // 设置读取失败时保留旧快照，避免一次刷新错误把已可用的设置页降级为空状态。
         settings: store.snapshot.settings,
@@ -98,10 +105,10 @@ async function refreshSettingsStore(settingService: ISettingService | undefined)
       emitSettingsSnapshot(store);
     }
   })().finally(() => {
-    store.inflightRefresh = null;
+    if (store.inflightRefresh === pending) store.inflightRefresh = null;
   });
-
-  return store.inflightRefresh;
+  store.inflightRefresh = pending;
+  return pending;
 }
 
 /** 获取和更新应用设置 */

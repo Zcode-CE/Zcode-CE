@@ -1,5 +1,6 @@
 // Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入 prompt 快照（system 字节稳定）。
 import { randomUUID } from "node:crypto";
+import { readRuntimeSession, sessionProject } from "../helpers/session-ownership.js";
 import { resolveExecutionState, type ExecutionState } from "@zcode/shared";
 import { buildExecutionStateEntry, readRuntimeExecutionState } from "../execution-state.js";
 import {
@@ -160,6 +161,7 @@ function buildForkedSessionInput(
     id: forkedSessionId,
     projectID: parentSession.projectID,
     workspaceID: parentSession.workspaceID,
+    ownerProjectPath: parentSession.ownerProjectPath ?? sessionProject(runtime),
     parentID: runtime.sessionId,
     traceID: runtime.rootTraceContext.traceId,
     taskType: kind,
@@ -819,7 +821,7 @@ export async function createSelectionSideConversation(
   if (!this.sessionStore?.commitForkBundle) {
     throw stableForkError("Selection side chat requires commitForkBundle");
   }
-  const parentSession = await this.sessionStore.getSession(this.sessionId);
+  const parentSession = await readRuntimeSession(this);
   if (!parentSession) throw stableForkError(`Session not found: ${this.sessionId}`);
   const parentMessages = await this.sessionStore.messages({ sessionID: this.sessionId });
   const activeMessages = forkSourceMessagesForSession(parentMessages, parentSession);
@@ -927,7 +929,7 @@ export async function forkConversationFromMessage(
     });
   }
 
-  const parentSession = await this.sessionStore.getSession(this.sessionId);
+  const parentSession = await readRuntimeSession(this);
   if (!parentSession) {
     throw createCoreError(CoreErrorType.SessionNotFound, `Session not found: ${this.sessionId}`, {
       context: {
@@ -1075,7 +1077,7 @@ export async function forkStableConversationAtMessage(
   if (!this.sessionStore?.commitForkBundle) {
     throw stableForkError("Stable fork requires commitForkBundle");
   }
-  const parentSession = await this.sessionStore.getSession(this.sessionId);
+  const parentSession = await readRuntimeSession(this);
   if (!parentSession) throw stableForkError(`Session not found: ${this.sessionId}`);
   const parentMessages = await this.sessionStore.messages({ sessionID: this.sessionId });
   const activeMessages = forkSourceMessagesForSession(parentMessages, parentSession);
@@ -1102,7 +1104,7 @@ export async function forkConversationBeforeMessage(
   if (!this.sessionStore?.commitForkBundle) {
     throw stableForkError("Fork requires a session adapter");
   }
-  const parentSession = await this.sessionStore.getSession(this.sessionId);
+  const parentSession = await readRuntimeSession(this);
   if (!parentSession) throw stableForkError(`Session not found: ${this.sessionId}`);
   const parentMessages = await this.sessionStore.messages({
     sessionID: this.sessionId,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -33,7 +33,7 @@ import {
  * 2. **令牌只经 connectionInfo**：走完四条 handle 后，status/start/stop 的载荷里都不含令牌，
  *    只有 connectionInfo 带（契约 §5）；
  * 3. **映射层吃到真实载荷**：真实 running 状态下 `buildRemoteControlWiring` 给出
- *    `entry.status === "running"` + 带令牌链接 → 面板可渲染二维码；陈旧条目给出 `"off"`。
+ *    `entry.status === "running"` + 带令牌链接；陈旧条目给出 `"off"`。
  *
  * 运行：cd packages/desktop && node --import tsx --test test/webServiceWiring.test.ts
  */
@@ -99,6 +99,65 @@ test("通道名单一来源：main 侧常量与 shared 的 PlatformChannels 逐�
   assert.equal(WEB_SERVICE_CHANNELS.changed, PlatformChannels.WebServiceChanged);
 });
 
+test("局域网只派发非内部私网 IPv4：去重、按网卡切换，刷新时不用已消失的地址", async () => {
+  await withHarness(async ({ statePath, tokenPath }) => {
+    const { deps } = createRealDeps({ statePath, tokenPath });
+    const address = (ip: string, internal = false) => ({
+      address: ip,
+      family: "IPv4" as const,
+      internal,
+    });
+    let interfaces = {
+      docker0: [address("172.17.0.1")],
+      lan: [
+        address("0.0.0.0"),
+        address("127.0.0.1"),
+        address("169.254.1.1"),
+        address("192.168.3.10", true),
+        address("172.32.0.1"),
+        address("203.0.113.1"),
+        address("192.168.3.1"),
+        address("192.168.3.1"),
+        address("10.2.0.5"),
+      ],
+    };
+    const controller = createWebServiceController({
+      ...deps,
+      networkInterfaces: () => interfaces,
+      probe: async () => ({
+        state: "running",
+        host: "0.0.0.0",
+        port: 3030,
+        adopted: true,
+        url: "http://127.0.0.1:3030",
+        pid: 123,
+        startedAt: 12345,
+      }),
+    });
+    // 读面不能悄悄生成一个运行中的服务并不认识的令牌。
+    assert.equal(await controller.connectionInfo(), null);
+    await writeFile(tokenPath, "test+/=\n", { mode: 0o600 });
+    const status = await controller.status();
+    const result = buildRemoteControlWiring({
+      servicePlane: true,
+      status,
+      connectionInfo: await controller.connectionInfo(),
+    });
+    const link = (ip: string) => ({
+      url: `http://${ip}:3030`,
+      linkWithToken: `http://${ip}:3030/?token=test%2B%2F%3D`,
+    });
+    assert.deepEqual(result.panel?.connection, {
+      ...link("192.168.3.1"),
+      alternatives: [link("10.2.0.5"), link("172.17.0.1")],
+    });
+    interfaces = { docker0: [], lan: [address("172.15.0.1"), address("172.31.0.2")] };
+    assert.deepEqual(await controller.connectionInfo(), link("172.31.0.2"));
+    interfaces.lan = [];
+    assert.equal(await controller.connectionInfo(), null);
+  });
+});
+
 test("★真实子进程：start → status → connectionInfo 走完，令牌只出现在 connectionInfo", async () => {
   await withHarness(async (harness) => {
     const port = await pickFreePort();
@@ -148,7 +207,7 @@ test("★真实子进程：start → status → connectionInfo 走完，令牌�
   });
 });
 
-test("★真实载荷 → 映射层：running 给出 running 入口 + 可渲染二维码", async () => {
+test("★真实载荷 → 映射层：仅本机运行时可复制本机链接", async () => {
   await withHarness(async (harness) => {
     const port = await pickFreePort();
     await harness.call(WEB_SERVICE_CHANNELS.start, { scope: "loopback", port });
@@ -242,9 +301,9 @@ test("跨进程载荷必须校验：畸形/空白链接一律当作没有链接"
   assert.equal(parseRemoteControlConnectionInfo({ url: "http://x" }), null);
   assert.equal(parseRemoteControlConnectionInfo({ url: "http://x", linkWithToken: "   " }), null);
   assert.equal(parseRemoteControlConnectionInfo({ url: 1, linkWithToken: "http://x" }), null);
-  const ok = parseRemoteControlConnectionInfo({
-    url: "http://x",
-    linkWithToken: "http://x/?token=t",
-  });
-  assert.deepEqual(ok, { url: "http://x", linkWithToken: "http://x/?token=t" });
+  const url = "http://10.1.1.2";
+  const ok = parseRemoteControlConnectionInfo({ url, linkWithToken: `${url}/?token=t` });
+  assert.deepEqual(ok, { url, linkWithToken: `${url}/?token=t` });
+  assert.equal(parseRemoteControlConnectionInfo({ url, linkWithToken: "http://x/?token=t" }), null);
+  assert.equal(parseRemoteControlConnectionInfo({ url, linkWithToken: `${url}/` }), null);
 });

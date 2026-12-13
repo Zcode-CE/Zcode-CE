@@ -1,18 +1,6 @@
-// --- 来源与归属 ---
-// 归属:      ZCode-CE 自研（self）。无上游来源，不回写任何上游。
-// 由来:      原型阶段的实测结论固化：① Linux/macOS 主流中文正文字体是 **.ttc 集合**，
-//            而 pdfkit 的 registerFont(path) 在集合上会抛 "this.font.createSubset is not a function"
-//            —— 必须给出 **PostScript 面名**（familyName 不行：实测 fontkit 按 family 查集合返回 null）；
-//            ② 无差别遍历全系统字体（本机 1,569 个字体文件 / 1,016 个面）找 CJK 覆盖要 752 ms 且
-//            会选中 **JP/Black** 这种错面；先按文件名筛候选 + 偏好排序后 13 个候选、83 ms；
-//            ③ 可变字体注册必抛（Variation settings must be ...），直接排除。
-// 本模块:    字体发现与面解析。返回 { file, postscriptName } 供 pdfkit 注册；
-//            覆盖不全时返回 missing 列表，由调用方**失败关闭**（本模块不抛，因为"缺哪些字"是要报给
-//            用户的关键信息，见 .local/reports/office-pdf-cua/pdf/PDF-FEASIBILITY.md §4）。
-// 依赖:      随包载荷 fontkit（scripts/pdf-node/fontkit.cjs，由打包链 stage）。
-//            **载荷缺失时必须报错，不许静默降级成「用某个拉丁字体凑合」**——那会产出豆腐 PDF。
-// ---------------------------------------------------------------------------
+// CE 自研：按文件名和角色缩小系统字体候选集，再用随包 fontkit 检查字形和面名。
 import { existsSync, readdirSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
@@ -21,7 +9,8 @@ import process from "node:process";
 const require = createRequire(import.meta.url);
 
 /** 载荷路径：与本模块同级的 scripts/pdf-node/（打包链 stage，不入库）。 */
-const FONTKIT_PAYLOAD = new URL("./pdf-node/fontkit.cjs", import.meta.url);
+// URL.pathname 保留转义字符，含空格的安装目录和 Windows 盘符必须转回本机路径。
+const FONTKIT_PAYLOAD = fileURLToPath(new URL("./pdf-node/fontkit.cjs", import.meta.url));
 
 /** 系统字体目录（跨平台；只列常规位置，不做全盘扫描）。 */
 export function fontDirectories() {
@@ -52,7 +41,12 @@ const FAMILY_PREFERENCES = [
   },
   { role: "serif", patterns: [/NotoSerifCJK|NotoSerifSC|SourceHanSerif|Songti|SimSun|STSong/i] },
 ];
-const SCRIPT_PREFERENCES = [/sc\.|-SC-|SC-|Hans/i, /tc\.|-TC-|TC-|Hant/i, /kr\.|-KR-/i, /jp\.|-JP-/i];
+const SCRIPT_PREFERENCES = [
+  /sc\.|-SC-|SC-|Hans/i,
+  /tc\.|-TC-|TC-|Hant/i,
+  /kr\.|-KR-/i,
+  /jp\.|-JP-/i,
+];
 const WEIGHT_PREFERENCES = [
   /Regular/i,
   /Book|Normal/i,
@@ -86,23 +80,11 @@ function listFontFiles() {
 }
 
 function loadFontkit() {
-  if (!existsSync(FONTKIT_PAYLOAD)) {
-    throw new Error(
-      "font payload is missing: " +
-        FONTKIT_PAYLOAD.pathname +
-        " (the plugin was installed without its staged payload; this is a broken build, not a missing package - do not install anything)",
-    );
-  }
-  const loaded = require(FONTKIT_PAYLOAD.pathname);
-  // esbuild 的 CJS 互操作可能把 ESM 命名导出挂在 default 上，两种形状都认；
-  // 都认不出就**响亮失败** —— 否则解析循环里的 per-file try/catch 会把它吞成
-  // "本机没有可用字体"，用户拿到的是假诊断（task-9 实测踩过：bundle 打进了浏览器入口）。
+  if (!existsSync(FONTKIT_PAYLOAD)) throw new Error("Missing bundled fontkit: " + FONTKIT_PAYLOAD);
+  const loaded = require(FONTKIT_PAYLOAD);
   const api = typeof loaded?.openSync === "function" ? loaded : loaded?.default;
   if (typeof api?.openSync !== "function") {
-    throw new Error(
-      "font payload does not expose openSync(): " + FONTKIT_PAYLOAD.pathname +
-        "（构建产物选错了入口或损坏；这是构建缺陷，不要安装任何包）",
-    );
+    throw new Error("Bundled fontkit does not expose openSync(): " + FONTKIT_PAYLOAD);
   }
   return api;
 }
@@ -121,148 +103,101 @@ function scoreFace(postscriptName) {
 }
 
 function neededCodePoints(text) {
-  return [...new Set([...text].map((char) => char.codePointAt(0)))].filter((code) => code > 0x7f);
+  const codes = new Set();
+  for (const char of text) {
+    const code = char.codePointAt(0);
+    if (code > 0x7f) codes.add(code);
+  }
+  return [...codes];
 }
 
-/** 打开一个字体文件，返回可用的面（排除可变字体：pdfkit 注册会抛，实测）。 */
 function openFaces(fontkit, file) {
-  let opened;
-  try {
-    opened = fontkit.openSync(file);
-  } catch {
-    return [];
-  }
-  return (opened.fonts ?? [opened]).filter(
+  const opened = fontkit.openSync(file);
+  const collection = opened.fonts;
+  const faces = (collection ?? [opened]).filter(
     (face) => face.postscriptName && Object.keys(face.variationAxes ?? {}).length === 0,
   );
+  return { faces, collection: collection !== undefined };
 }
 
-/** 在给定文件列表里扫描"能覆盖全部 needed 码点"的面，按 score 降序返回。 */
-function scanCoveringFaces({ fontkit, files, needed, faceFilter }) {
-  const scanned = [];
-  for (const file of files) {
-    for (const face of openFaces(fontkit, file)) {
-      if (faceFilter && !faceFilter(face.postscriptName)) continue;
-      if (needed.length > 0 && !needed.every((code) => face.hasGlyphForCodePoint(code))) continue;
-      scanned.push({
-        familyName: face.familyName,
-        face: face.postscriptName,
-        file,
-        score: scoreFace(face.postscriptName),
-      });
-    }
-  }
-  return scanned.sort((a, b) => b.score - a.score);
-}
-
-function toResult(best, needed, extra = {}) {
+// fontkit 对单字体把第二参数解释为可变字体实例名，静态 TTF 传面名会抛错。
+// 只有集合需要按面名选取；postscriptName 始终用于结果展示和显式选面校验。
+function candidate(file, face, collection) {
   return {
-    boldFallback: false,
-    candidates: [],
-    file: best.file,
-    familyName: best.familyName,
-    missing: [],
-    postscriptName: best.face,
-    ...extra,
+    familyName: face.familyName,
+    face: face.postscriptName,
+    collectionFace: collection ? face.postscriptName : undefined,
+    file,
+    score: scoreFace(face.postscriptName),
   };
 }
 
-function toMissingResult(needed) {
+function selectFace(candidates, needed) {
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
   return {
     boldFallback: false,
-    candidates: [],
-    file: null,
-    familyName: null,
-    missing: needed.map((code) => String.fromCodePoint(code)),
-    postscriptName: null,
+    candidates: candidates.slice(0, 5),
+    file: best?.file ?? null,
+    familyName: best?.familyName ?? null,
+    postscriptName: best?.face ?? null,
+    collectionFace: best?.collectionFace,
+    missing: best ? [] : needed.map((code) => String.fromCodePoint(code)),
   };
 }
 
-function filesForRole(role, files) {
-  const wanted = FAMILY_PREFERENCES.find((entry) => entry.role === role) ?? FAMILY_PREFERENCES[0];
-  return files.filter((file) => wanted.patterns.some((pattern) => pattern.test(file)));
-}
-
-/**
- * 从指定字体文件里挑一个面（用户指定路径的逃生通道）。
- *
- * `preferName` 给定时精确匹配该面名；不给定时按覆盖度 + 打分挑，挑不到就返回 missing。
- */
 export function resolveFaceFromFile(file, text, options = {}) {
-  if (!existsSync(file)) throw new Error("font file not found: " + file);
-  const fontkit = loadFontkit();
   const needed = neededCodePoints(text);
-  const faces = openFaces(fontkit, file);
-  if (faces.length === 0) throw new Error("no usable face in font file: " + file);
+  const { faces, collection } = openFaces(loadFontkit(), file);
+  if (!faces.length) throw new Error("no usable face in font file: " + file);
   if (options.preferName) {
     const match = faces.find((face) => face.postscriptName === options.preferName);
     if (!match) {
       throw new Error(
-        "font face not found in " + file + ": " + options.preferName +
-          " (available: " + faces.map((face) => face.postscriptName).join(", ") + ")",
+        `font face not found in ${file}: ${options.preferName} (available: ${faces.map((face) => face.postscriptName).join(", ")})`,
       );
     }
-    const missing = needed.filter((code) => !match.hasGlyphForCodePoint(code));
-    return {
-      boldFallback: false,
-      candidates: [],
-      file,
-      familyName: match.familyName,
-      missing: missing.map((code) => String.fromCodePoint(code)),
-      postscriptName: match.postscriptName,
-    };
+    const result = selectFace([candidate(file, match, collection)], needed);
+    result.missing = needed
+      .filter((code) => !match.hasGlyphForCodePoint(code))
+      .map((code) => String.fromCodePoint(code));
+    return result;
   }
-  const scanned = [];
-  for (const face of faces) {
-    if (needed.length > 0 && !needed.every((code) => face.hasGlyphForCodePoint(code))) continue;
-    scanned.push({ face: face.postscriptName, familyName: face.familyName, file, score: scoreFace(face.postscriptName) });
-  }
-  scanned.sort((a, b) => b.score - a.score);
-  if (scanned.length === 0) return toMissingResult(needed);
-  return toResult(scanned[0], needed, { candidates: scanned.slice(0, 5) });
+  const candidates = faces
+    .filter((face) => needed.every((code) => face.hasGlyphForCodePoint(code)))
+    .map((face) => candidate(file, face, collection));
+  return selectFace(candidates, needed);
 }
 
-/**
- * 找到能覆盖 `text` 的字体面。
- *
- * role: "sans"（默认）| "serif" | "bold"。
- * `bold` 只在**确实存在覆盖全部码点的粗体面**时返回它；否则退回 sans 面并置
- * `boldFallback: true` —— 这是**如实声明**（合成粗体不在 PDFKit 的能力里），不是静默降级：
- * 调用方必须把该标志写进交付说明。
- */
 export function resolveFontFace(text, options = {}) {
   const role = options.role ?? "sans";
+  const bold = role === "bold";
+  const wanted =
+    FAMILY_PREFERENCES.find((entry) => entry.role === (bold ? "sans" : role)) ??
+    FAMILY_PREFERENCES[0];
   const fontkit = loadFontkit();
   const needed = neededCodePoints(text);
-  const files = listFontFiles();
-  if (role === "bold") {
-    const bold = scanCoveringFaces({
-      faceFilter: (name) => BOLD_FACE_PATTERN.test(name),
-      files: filesForRole("sans", files),
-      fontkit,
-      needed,
-    });
-    if (bold.length > 0) return toResult(bold[0], needed, { candidates: bold.slice(0, 5) });
-    const sans = resolveFontFace(text, { ...options, role: "sans" });
-    return { ...sans, boldFallback: true };
+  const candidates = [];
+  for (const file of listFontFiles()) {
+    if (!wanted.patterns.some((pattern) => pattern.test(file))) continue;
+    let opened;
+    try {
+      opened = openFaces(fontkit, file);
+    } catch {
+      // 自动发现允许略过不可读的系统字体；显式指定的文件必须将错误交给调用方。
+      continue;
+    }
+    for (const face of opened.faces) {
+      if (bold && !BOLD_FACE_PATTERN.test(face.postscriptName)) continue;
+      if (needed.every((code) => face.hasGlyphForCodePoint(code))) {
+        candidates.push(candidate(file, face, opened.collection));
+      }
+    }
   }
-  const scanned = scanCoveringFaces({ files: filesForRole(role, files), fontkit, needed });
-  if (scanned.length === 0) return toMissingResult(needed);
-  return toResult(scanned[0], needed, { candidates: scanned.slice(0, 5) });
-}
-
-/**
- * 只做覆盖检查（不选面）：给定字体文件与面名，返回缺失码点字符。
- *
- * 生成器在**渲染前**用它对最终选定的面复核一遍；渲染后再用 check_pdf --text 从产物复核。
- * 两道都要有：前者拦在写文件之前，后者打到最终消费点（用户拿到的那个 PDF）。
- */
-export function findMissingGlyphs({ file, postscriptName, text }) {
-  const fontkit = loadFontkit();
-  const faces = openFaces(fontkit, file);
-  const face = postscriptName ? faces.find((item) => item.postscriptName === postscriptName) : faces[0];
-  if (!face) throw new Error("font face not found: " + file + " (" + postscriptName + ")");
-  return neededCodePoints(text).filter((code) => !face.hasGlyphForCodePoint(code)).map((code) => String.fromCodePoint(code));
+  if (bold && !candidates.length) {
+    return { ...(options.fallback ?? resolveFontFace(text)), boldFallback: true };
+  }
+  return selectFace(candidates, needed);
 }
 
 /** 各平台安装 CJK 字体的建议命令（只给命令，不代跑：见 docs/development/pdf-plugins.md）。 */
@@ -280,7 +215,7 @@ export function fontInstallHints() {
   ];
 }
 
-if (import.meta.url === "file://" + process.argv[1]) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const text = process.argv.slice(2).join(" ") || "中文测试";
   console.log(JSON.stringify(resolveFontFace(text), null, 2));
 }

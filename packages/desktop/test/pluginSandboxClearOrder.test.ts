@@ -146,6 +146,7 @@ test("clearOrder:等文档停止与 guest 关闭,清理期间登记封闭", asyn
   // guest 卸载意愿被拦截(防止 about:blank 导航被 beforeunload 卡住)。
   let prevented = false;
   f.guest.emit("will-prevent-unload", { preventDefault: () => (prevented = true) });
+  assert.equal(prevented, true, "guest 不能阻止空白页导航");
   f.navigation.resolve();
   await f.requested.promise;
   assert.equal(state.order.includes("clear"), false, "guest 销毁前不能清存储");

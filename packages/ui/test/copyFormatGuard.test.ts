@@ -286,26 +286,16 @@ function countCommentPairs(filePath: string, source: string): number {
   return count;
 }
 
-/**
- * 取要检查的源码文件。
- *
- * 为什么用 git 而不是 readdir：扫全目录会把生成物算进来（`packages/desktop/mock-cdn|bundled-agents|out|dist-release`），
- * 实测让注释强调数从 2619 虚高到 82798（15 倍）。
- *
- * 为什么要连未跟踪文件一起（`--others --exclude-standard`）：只查 `ls-files` 会漏掉
- * 「刚写的新文件」—— 而那恰恰是最可能出现新注释的地方（变异验证实测：新文件里加 `` 时护栏不报**）。
- * 生成物目录都已在 `.gitignore` 里（实测 `git check-ignore` 命中 out/、dist/、mock-cdn/），
- * 所以 `--exclude-standard` 不会把它们带进来。
- */
+// Git 索引包含尚未暂存的删除项。保留新增源码，但不读取已经删除的文件。
 function scannedSourceFiles(): string[] {
   const run = (args: string[]): string[] =>
     execFileSync("git", args, { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
       .split("\n")
       .filter((file: string) => /\.(ts|tsx|mjs|cjs|js|jsx)$/.test(file));
-  return [
-    ...run(["ls-files", "packages", "apps"]),
-    ...run(["ls-files", "--others", "--exclude-standard", "packages", "apps"]),
-  ];
+  const deleted = new Set(run(["ls-files", "--deleted", "packages", "apps"]));
+  return run(["ls-files", "--cached", "--others", "--exclude-standard", "packages", "apps"]).filter(
+    (file) => !deleted.has(file),
+  );
 }
 
 /**

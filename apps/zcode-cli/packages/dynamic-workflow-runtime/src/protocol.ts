@@ -3,13 +3,22 @@
  *
  * 沙箱子进程与父进程 harness 之间通过 stdio 上的换行分隔 JSON 通信。本模块是**唯一真源**，
  * 描述每种消息的种类与字段；子进程源码（child-source.ts 的内嵌字符串）里以纯手写方式镜像这些
- * 形状——它无法 import 本模块（经 `toString()` 内嵌进入口文件运行），故两处必须一起改。父进程侧则直接
- * import 这些类型，保证桥接代码有严格类型。
+ * 形状——它无法 import 本模块（经 `toString()` 内嵌进入口文件运行），故改动线形状时两处必须一起改。
+ * Modified by ZCode: 参考上游 82a618d4，在父进程按 CE 已有消息集校验不可信的入站帧。
  *
  * 方向约定：
  *   child → parent：create-actor（即发即忘）/ request（ask/world-read/publish-artifact，需应答）/
- *                   event（log、report、declare-artifact）/ complete
- *   parent → child：response（应答 request，并搭载最新预算快照）
+ *                   event（log、phase-entered、report、declare-artifact）/ complete
+ *   parent → child：response（按 id 应答 request，返回值或结构化错误）
+ *
+ * 接收契约（每个子进程独立，按行 FIFO，空行忽略）：
+ *   非空行 → JSON 解析 → 校验 kind、type、宿主读取的字段类型 → 分派给引擎
+ *                     └─ 任一步解码失败 → engine.stop("interrupted", Interrupted)
+ *                          → 取消在飞 ask、写 journal → engine.settled → harness 回收子进程
+ * 无效帧不派发、不应答，诊断只指明字段和期望形状，不回显原文。终态由引擎首次裁决，
+ * 迟到的消息不能改判；可按原 journal 恢复，不重放传输帧。正常的脚本抛错与外部取消不算协议损坏。
+ * 这里只看线形状：请求 args 缺席等同 []，在场必须为数组；操作语义、实参内容和权限仍由引擎和
+ * driver 判定，拒绝继续经 response 传回脚本。
  *
  * 为何 create-actor 不走 request/response：Boundary A 要求 `createActor` **同步**返回句柄。子进程无法为同步返回等待一次 round-trip，故它同步造一个
  * child-local 句柄（`local#N`）并即发即忘一条 create-actor，父进程据 stdio 的 FIFO 顺序在处理
@@ -156,6 +165,82 @@ export interface CompleteMessage {
 
 /** child → parent 的全部消息。 */
 export type ChildMessage = CreateActorMessage | RequestMessage | EventMessage | CompleteMessage;
+
+const REQUEST_TYPES: Record<RequestMessage["type"], true> = {
+  ask: true,
+  "world-read": true,
+  "publish-artifact": true,
+};
+const REQUEST_TEXT_FIELDS = ["actor", "instructions", "op", "artifactOp"] as const;
+
+/** 包内的线协议对象守卫。只区分 JSON 对象，字段由各消息分支校验。 */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+/**
+ * JSON.parse 只保证语法正确。比如 world-read 传来 args: {}，引擎展开实参时会在 readline
+ * 回调里同步抛错，子进程却一直等应答。分派前统一检查线形状，失败只返回固定字段名与预期类型：
+ * 对不可信值做字符串插值本身也可能抛错。
+ */
+export function malformedChildMessage(message: unknown): string | undefined {
+  if (!isRecord(message)) return "the message must be an object";
+  switch (message.kind) {
+    case "create-actor":
+      if (typeof message.localId !== "string" || typeof message.siteId !== "string") {
+        return "create-actor localId and siteId must be strings";
+      }
+      return isOptionalString(message.name) ? undefined : "create-actor name must be a string";
+    case "request":
+      if (typeof message.id !== "string" || typeof message.siteId !== "string") {
+        return "request id and siteId must be strings";
+      }
+      if (typeof message.type !== "string" || !Object.hasOwn(REQUEST_TYPES, message.type)) {
+        return "request type must be a supported value";
+      }
+      if (message.args !== undefined && !Array.isArray(message.args)) {
+        return "request args must be an array";
+      }
+      for (const field of REQUEST_TEXT_FIELDS) {
+        if (!isOptionalString(message[field])) return `${field} must be a string`;
+      }
+      return undefined;
+    case "event":
+      switch (message.type) {
+        case "log":
+          return typeof message.message === "string" ? undefined : "log message must be a string";
+        case "phase-entered":
+          return typeof message.name === "string" ? undefined : "phase-entered name must be a string";
+        case "report":
+          if (typeof message.siteId !== "string") return "report siteId must be a string";
+          return isOptionalString(message.artifactId)
+            ? undefined
+            : "report artifactId must be a string";
+        case "declare-artifact":
+          if (typeof message.siteId !== "string" || typeof message.op !== "string") {
+            return "declare-artifact siteId and op must be strings";
+          }
+          return Array.isArray(message.args) ? undefined : "declare-artifact args must be an array";
+        default:
+          return "event type must be a supported value";
+      }
+    case "complete": {
+      if (typeof message.ok !== "boolean") return "complete ok must be a boolean";
+      const error = message.error;
+      if (message.ok || error === undefined) return undefined;
+      if (!isRecord(error)) return "complete error must be an object";
+      if (typeof error.name !== "string") return "complete error.name must be a string";
+      if (typeof error.message !== "string") return "complete error.message must be a string";
+      return isOptionalString(error.stack) ? undefined : "complete error.stack must be a string";
+    }
+    default:
+      return "message kind must be a supported value";
+  }
+}
 
 // ————————————————————————————————————————————————————————————————
 // parent → child

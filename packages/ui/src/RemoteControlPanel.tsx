@@ -65,6 +65,9 @@ export interface RemoteControlPanelProps {
   status: RemoteControlPanelStatus;
   /** 带令牌的链接；`null` = 当前没有可派发的链接（此时不渲染二维码）。 */
   connection?: RemoteControlConnectionInfo | null;
+  refreshing?: boolean;
+  statusReadFailed?: boolean;
+  onRefresh?: () => void | Promise<void>;
   /** 契约 §5 `webService:start`。首次确认弹窗由本组件负责（决策①）。 */
   onStart: (options: {
     scope: RemoteControlStartScope;
@@ -92,19 +95,7 @@ export interface RemoteControlPanelProps {
   onLanExposureConfirmed?: () => void;
   /** 关闭面板；不传则不渲染关闭入口。 */
   onClose?: () => void;
-  /**
-   * IM 机器人通道（task-93）。可选，不传 ⇒ 「IM 机器人」标签页整块不渲染
-   * （标签触发器与内容一起消失，不是渲染成一个点了没反应的按钮）。
-   *
-   * 为什么可选而不是必填：现有契约是纯注入式的，桌面宿主今天还没有这条通道；
-   * 做成必填会逼调用方编一个假的 `onEnable`（切片 1 的教训：空动作必须如实标注，
-   * 不能靠一个永远成功的回调掩盖）。
-   *
-   * fix.2 修订：上面这条"可选"的呈现方式变了。原先是"未注入也渲染启用按钮 +
-   * 一句说明"，实测用户点「继续启用」后没有任何下一步（`channel?.onEnable()` 是空操作），
-   * 关掉面板重开又回到同一个确认弹窗。改为按本仓既有纪律整块不渲染 ——
-   * 判据见 {@link canRenderRemoteControlImBotTab}。
-   */
+  /** 由宿主提供；缺少通道时不显示 IM 机器人标签。 */
   imBot?: RemoteControlImBotChannel | null;
   /**
    * 是否渲染面板内部的标题区（默认 true）。
@@ -119,6 +110,9 @@ export interface RemoteControlPanelProps {
 export function RemoteControlPanel({
   status,
   connection,
+  refreshing = false,
+  statusReadFailed = false,
+  onRefresh,
   onStart,
   onStop,
   connections,
@@ -140,8 +134,6 @@ export function RemoteControlPanel({
   // 标签页是面板本地状态：它不是服务端事实，也不该被当成"用户在设置里选了哪条路径"。
   // 默认值来自 model 的唯一常量（"Web 控制默认开启" = 默认选中这一页）。
   const [activeTab, setActiveTab] = useState<RemoteControlPanelTab>(REMOTE_CONTROL_DEFAULT_TAB);
-  // fix.2：没有真实通道实现 ⇒ 「IM 机器人」这一页整块不渲染（标签与内容一起消失）。
-  // 判据由 model 的唯一所有者给出，组件不自己判一次 —— 两处判定会分家。
   const showImBotTab = canRenderRemoteControlImBotTab(imBot);
   const view = useMemo(
     () => withRemoteControlInFlight(resolveRemoteControlPanelView(status), inFlight),
@@ -264,55 +256,71 @@ export function RemoteControlPanel({
           ) : null}
         </TabsList>
 
-        {/*
-          Web 控制页：现有面板内容原样搬进来，一个元素都没改。
-          这是"不能少东西"的可执行证据 —— 切片 3 的全部 data-testid 与根属性保持原值，
-          旧探针不重写一行也应仍全绿（实测见回传）。
-        */}
         <TabsContent value="web" className="flex min-h-0 flex-col gap-4">
           {/* 服务面：启停 + 状态徽标。 */}
           <section
             data-testid={REMOTE_CONTROL_PANEL_SERVICE_PLANE_TEST_ID}
             className="flex flex-wrap items-center gap-2"
           >
-            <Badge
-              data-testid={REMOTE_CONTROL_PANEL_BADGE_TEST_ID}
-              data-remote-control-badge={view.branch}
-              variant={badgeVariant(view.branch)}
-            >
-              {t(view.badgeMessageId)}
-            </Badge>
-            <p className="min-w-0 flex-1 text-ui-base text-foreground-subtle">
-              {t(view.adviceMessageId)}
-            </p>
-            <PrimaryActionButton
-              view={view}
-              label={t(view.primaryActionMessageId)}
-              onClick={() => void runPrimaryAction()}
-            />
+            {statusReadFailed ? (
+              <p role="alert" className="min-w-0 flex-1 text-ui-base text-destructive">
+                {t("remotePanel.statusUnavailable")}
+              </p>
+            ) : (
+              <>
+                <Badge
+                  data-testid={REMOTE_CONTROL_PANEL_BADGE_TEST_ID}
+                  data-remote-control-badge={view.branch}
+                  variant={badgeVariant(view.branch)}
+                >
+                  {t(view.badgeMessageId)}
+                </Badge>
+                <p className="min-w-32 flex-1 text-ui-base text-foreground-subtle">
+                  {t(view.adviceMessageId)}
+                </p>
+              </>
+            )}
+            {onRefresh ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="remote-control-refresh"
+                disabled={refreshing || inFlight !== null}
+                className="[@media(pointer:coarse)]:min-h-11"
+                onClick={() => void onRefresh()}
+              >
+                <RefreshCwIcon aria-hidden="true" className="size-3.5" />
+                {t(refreshing ? "remotePanel.action.refreshing" : "remotePanel.action.refresh")}
+              </Button>
+            ) : null}
+            {!statusReadFailed ? (
+              <PrimaryActionButton
+                view={view}
+                label={t(view.primaryActionMessageId)}
+                onClick={() => void runPrimaryAction()}
+              />
+            ) : null}
           </section>
 
-          {/*
-            服务面控件（监听范围 / 端口 / 令牌轮换，ce.4）。running 时监听范围与端口被锁定
-            （改了不生效，允许改就是承诺一个不存在的动作），只留"一键切回环"。
-            令牌轮换不在此限：它是运行中才有意义的动作。
-          */}
-          <RemoteControlServiceSection
-            scope={scope}
-            onScopeChange={setScope}
-            port={port}
-            onPortChange={setPort}
-            running={view.branch === "running"}
-            loopback={status.loopback}
-            onRotateToken={onRotateToken}
-            onSwitchToLoopback={switchToLoopback}
-          />
+          {!statusReadFailed ? (
+            <RemoteControlServiceSection
+              key={status.startedAt ?? status.state}
+              scope={view.showConnection ? (status.loopback ? "loopback" : "lan") : scope}
+              onScopeChange={setScope}
+              port={view.showConnection && status.port ? String(status.port) : port}
+              onPortChange={setPort}
+              running={view.branch === "running"}
+              loopback={status.loopback}
+              onRotateToken={inFlight ? undefined : onRotateToken}
+              onSwitchToLoopback={inFlight ? undefined : switchToLoopback}
+            />
+          ) : null}
 
           {/*
             端口非法时如实说清并停在这里（fail-closed）：静默退回"自动选端口"会让用户
             以为指定生效了，而实际起的端口与他预期不符 —— 复制出去的链接也就是错的。
           */}
-          {portInvalid ? (
+          {!statusReadFailed && portInvalid ? (
             <p
               data-testid={REMOTE_CONTROL_PORT_INVALID_TEST_ID}
               className="text-ui-base text-destructive"
@@ -321,17 +329,18 @@ export function RemoteControlPanel({
             </p>
           ) : null}
 
-          {/* 失败块与连接面（地址/链接/二维码/复制）原样搬进 RemoteControlConnectionSection。 */}
-          <RemoteControlConnectionSection view={view} connection={connection} />
+          {!statusReadFailed ? (
+            <RemoteControlConnectionSection
+              view={view}
+              connection={connection}
+              refreshing={refreshing}
+            />
+          ) : null}
 
-          {/*
-            已连设备（ce.4）。放在连接面之后、安全提示之前：它回答的是
-            "现在谁连着"，紧接着"怎么让别人连进来"读下来最顺。
-            读不到（null）与空数组由该组件自己区分，面板不替它判一次（两个所有者会分家）。
-          */}
-          {view.showConnection ? (
+          {!statusReadFailed && view.showConnection ? (
             <RemoteControlDevicesSection
               connections={connections ?? null}
+              refreshing={refreshing}
               onRevoke={onRevokeConnection}
             />
           ) : null}
@@ -344,13 +353,12 @@ export function RemoteControlPanel({
             <span className="text-ui-base font-medium text-foreground">
               {t("remotePanel.safety.title")}
             </span>
-            {/* 非回环运行时把「同网段可尝试连接」提到最前并加重 —— 这是本面板最要紧的后果。 */}
-            {view.emphasizeLanExposure ? (
+            {!statusReadFailed && view.showConnection && view.emphasizeLanExposure ? (
               <p
                 data-remote-control-lan-warning="true"
                 className="text-ui-base text-foreground-subtle"
               >
-                {t("remotePanel.safety.lanExposure")}
+                {t("remotePanel.safety.lanExposure")} {t("remotePanel.safety.plainHttp")}
               </p>
             ) : null}
             <p className="text-ui-base text-foreground-subtle">

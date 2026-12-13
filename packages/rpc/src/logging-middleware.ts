@@ -53,7 +53,7 @@ class LoggingServerChannel<TContext> implements IServerChannel<TContext> {
   listen<T>(ctx: TContext, event: string, arg?: any): Event<T> {
     try {
       const result = this.inner.listen<T>(ctx, event, arg);
-      this.logger(`[rpc:listen] ${this.channelName}.${event} subscribed`);
+      this.logger(`[rpc:listen] ${this.channelName}.${event} resolved`);
       return result;
     } catch (err) {
       this.logger(`[rpc:listen] ${this.channelName}.${event} FAIL`, err);
@@ -121,7 +121,7 @@ class LoggingChannel implements IChannel {
   }
 
   listen<T>(event: string, arg?: any): Event<T> {
-    this.logger(`[rpc:listen] ${this.channelName}.${event} → subscribed`);
+    this.logger(`[rpc:listen] ${this.channelName}.${event} → requested`);
     return this.inner.listen<T>(event, arg);
   }
 }

@@ -36,6 +36,7 @@ import type {
   ToolCallScheduledPayload,
   ToolCallStartedPayload,
   ToolResultDisplayPayload,
+  ToolResultPayload,
   TurnCompletePayload,
   TurnErrorPayload,
   TurnInputIntentMetadata,
@@ -73,6 +74,7 @@ import {
   WORKFLOW_REFINE_PERMISSION_OPTION_ID,
   ZCODE_FILE_STREAMING_TOOL_INPUT_PREVIEW_MIN_INTERVAL_MS,
   zcodeBackgroundTaskNotificationToolUpdateStatus,
+  type ZCodePlanStep,
 } from "@zcode/shared";
 import type {
   AssistantTextRow,
@@ -2124,7 +2126,7 @@ export class ProductProjection {
     const parsed = parseZCodeBackgroundTaskNotificationText(fact.input);
     if (!parsed) return [];
     const row = this.findToolRow(parsed.toolUseId);
-    if (!row) return [];
+    if (!row || row.providerExecuted) return [];
 
     const notificationStatus = zcodeBackgroundTaskNotificationToolUpdateStatus(
       parsed.notification.status,
@@ -2541,7 +2543,7 @@ export class ProductProjection {
       case "tool_input_end":
         return this.flushStreamingToolInput(String(payload.toolCallId ?? ""));
       case "tool_call":
-        return this.finalizeStreamingToolInput(event, payload);
+        return this.finalizeToolInput(event, payload);
       default:
         return [];
     }
@@ -2782,7 +2784,7 @@ export class ProductProjection {
     if (
       toolCallId === "" ||
       shouldHideInvalidToolCallFromProduct(payload.toolName) ||
-      this.toolRowIdByCallId.has(toolCallId)
+      this.findToolRow(toolCallId, payload.assistantResponseId)
     ) {
       return [];
     }
@@ -2792,11 +2794,12 @@ export class ProductProjection {
       ...(payload.assistantResponseId ? { assistantResponseId: payload.assistantResponseId } : {}),
       toolCallId,
       toolName: payload.toolName ?? "",
+      ...(payload.providerExecuted ? { providerExecuted: true } : {}),
       status: "inputStreaming",
       inputText: "",
     };
     this.toolRowIdByCallId.set(toolCallId, row.rowId);
-    if (isZCodeFileStreamingToolInputPreviewTool(row.toolName)) {
+    if (!row.providerExecuted && isZCodeFileStreamingToolInputPreviewTool(row.toolName)) {
       this.fileToolInputPreviewByCallId.set(toolCallId, {
         lastPublishedAt: null,
         pendingAppend: "",
@@ -2846,111 +2849,64 @@ export class ProductProjection {
     return state?.pendingAppend ?? "";
   }
 
-  private finalizeStreamingToolInput(
-    event: SessionEvent,
-    payload: CanonicalModelStream,
-  ): ConversationDelta[] {
-    const toolCallId = String(payload.toolCallId ?? "");
-    if (toolCallId === "") return [];
-    this.fileToolInputPreviewByCallId.delete(toolCallId);
-    if (shouldHideInvalidToolCallFromProduct(payload.toolName)) return [];
-    const inputText = stringifyToolInput(payload.input);
-    const existing = this.findToolRow(toolCallId);
-    if (existing) {
-      return [
-        {
-          op: "row.upserted",
-          row: {
-            ...existing,
-            ...(payload.assistantResponseId
-              ? { assistantResponseId: payload.assistantResponseId }
-              : {}),
-            toolName: existing.toolName || payload.toolName || "",
-            inputText,
-            input: payload.input,
-          },
-        },
-      ];
-    }
-
-    const row: ToolCallRow = {
-      ...this.rowBase(event, this.turnIdOf(event), toolCallId),
-      kind: "toolCall",
-      ...(payload.assistantResponseId ? { assistantResponseId: payload.assistantResponseId } : {}),
-      toolCallId,
-      toolName: payload.toolName ?? "",
-      status: "inputStreaming",
-      inputText,
-      input: payload.input,
-    };
-    this.toolRowIdByCallId.set(toolCallId, row.rowId);
-    return [{ op: "row.appended", row }];
-  }
-
   private onToolCallScheduled(event: SessionEvent): ConversationDelta[] {
     if (this.isMirroredSubagentToolEvent(event) || !this.isRunning()) return [];
-    const payload = event.payload as ToolCallScheduledPayload;
-    const toolCallId = String(payload.toolCallId);
+    return this.finalizeToolInput(event, event.payload as ToolCallScheduledPayload);
+  }
+
+  // Modified by ZCode: 流式定稿和直接调度按调用 ID 占同一个位置。服务端调用没有
+  // 本地 started 事件，scheduled 即进入运行态；重放不能退回预览或派生本地计划。
+  private finalizeToolInput(
+    event: SessionEvent,
+    payload: CanonicalModelStream | ToolCallScheduledPayload,
+  ): ConversationDelta[] {
+    const toolCallId = String(payload.toolCallId ?? "");
+    if (!toolCallId) return [];
     this.fileToolInputPreviewByCallId.delete(toolCallId);
     if (shouldHideInvalidToolCallFromProduct(payload.toolName)) return [];
-    const inputText = stringifyToolInput(payload.input);
-    const cuaAction = readOfficialCuaAction(payload.toolName);
-    const cuaApp =
-      cuaAction && cuaAction !== "list_apps"
-        ? resolveCuaAppIdentity(payload.input, this.latestListAppsSnapshot)
-        : undefined;
-    const existing = this.findToolRow(toolCallId);
-    const planDeltas = this.todoPlanDeltas(
-      event,
-      extractPlanStepsFromToolInput({
-        title: payload.toolName,
-        kind: payload.toolName,
-        input: payload.input,
-      }),
-    );
-    if (existing) {
-      // replayable 会过滤 row.delta(inputText)，定稿 upsert 必须携带完整 inputText。
-      // 否则断线恢复只能看到结构化 input，丢失 v4 row 的输入文本终态。
-      return [
-        {
-          op: "row.upserted",
-          row: {
-            ...existing,
-            ...(payload.assistantMessageId
-              ? { assistantResponseId: String(payload.assistantMessageId) }
-              : {}),
-            inputText,
-            input: payload.input,
-            ...(cuaApp ? { cuaApp } : {}),
-            ...(payload.display?.kind === "mcp_tool" ? { display: payload.display } : {}),
-          },
-        },
-        ...planDeltas,
-      ];
-    }
+    const streaming = "done" in payload;
+    const assistantResponseId = streaming
+      ? payload.assistantResponseId
+      : payload.assistantMessageId;
+    const existing = this.findToolRow(toolCallId, assistantResponseId);
+    if (existing?.providerExecuted && !this.isOpenForegroundToolRow(existing)) return [];
+    const providerExecuted = payload.providerExecuted || existing?.providerExecuted;
+    // replayable 过滤 row.delta(inputText)，完整输入必须随整行一起下发。
     const row: ToolCallRow = {
-      ...this.rowBase(event, this.turnIdOf(event), toolCallId),
+      ...(existing ?? this.rowBase(event, this.turnIdOf(event), toolCallId)),
       kind: "toolCall",
-      ...(payload.assistantMessageId
-        ? { assistantResponseId: String(payload.assistantMessageId) }
-        : {}),
+      ...(assistantResponseId ? { assistantResponseId } : {}),
       toolCallId,
-      toolName: payload.toolName,
-      status: "inputStreaming",
-      inputText,
+      toolName: existing?.toolName || payload.toolName || "",
+      ...(providerExecuted ? { providerExecuted: true } : {}),
+      status: providerExecuted && !streaming ? "running" : (existing?.status ?? "inputStreaming"),
+      inputText: stringifyToolInput(payload.input),
       input: payload.input,
-      ...(cuaApp ? { cuaApp } : {}),
-      ...(payload.display?.kind === "mcp_tool" ? { display: payload.display } : {}),
     };
-    this.toolRowIdByCallId.set(toolCallId, row.rowId);
-    return [{ op: "row.appended", row }, ...planDeltas];
+    if (!existing) this.toolRowIdByCallId.set(toolCallId, row.rowId);
+    const deltas: ConversationDelta[] = [{ op: existing ? "row.upserted" : "row.appended", row }];
+    if (streaming || providerExecuted) return deltas;
+
+    const cuaAction = readOfficialCuaAction(payload.toolName);
+    if (cuaAction && cuaAction !== "list_apps") {
+      const cuaApp = resolveCuaAppIdentity(payload.input, this.latestListAppsSnapshot);
+      if (cuaApp) row.cuaApp = cuaApp;
+    }
+    if (payload.display?.kind === "mcp_tool") row.display = payload.display;
+    const steps = extractPlanStepsFromToolInput({
+      title: payload.toolName,
+      kind: payload.toolName,
+      input: payload.input,
+    });
+    if (steps) deltas.push(...this.todoPlanDeltas(event, steps));
+    return deltas;
   }
 
   private onToolCallActivity(event: SessionEvent): ConversationDelta[] {
     if (this.isMirroredSubagentToolEvent(event) || !this.isRunning()) return [];
     const payload = event.payload as ToolCallStartedPayload;
     const row = this.findToolRow(String(payload.toolCallId));
-    if (!row) return [];
+    if (!row || row.providerExecuted) return [];
     return projectToolActivity(event, row);
   }
 
@@ -2960,17 +2916,28 @@ export class ProductProjection {
     const toolCallId = String(payload.toolCallId);
     const row = this.findToolRow(toolCallId);
     if (!row) return [];
+    // 结果没有 assistantMessageId；只允许当前轮为服务端调用提交第一次终态。
+    if (
+      row.providerExecuted &&
+      (!this.acceptsActiveModelEvent(event) || row.status !== "running")
+    ) {
+      return [];
+    }
     const success = payload.result.success;
-    if (success && readOfficialCuaAction(row.toolName) === "list_apps") {
+    if (!row.providerExecuted && success && readOfficialCuaAction(row.toolName) === "list_apps") {
       // 摘要身份必须来自 Agent 已观察到的成功事实；失败结果不能清空旧快照。
       const snapshot = parseListAppsSnapshot(payload.result.content, payload.result.display);
       if (snapshot) this.latestListAppsSnapshot = snapshot;
     }
-    const display = toProtocolToolCallDisplay(payload.result.display);
+    const result: ToolResultPayload =
+      row.providerExecuted && payload.result.display
+        ? { success, content: payload.result.content }
+        : payload.result;
+    const display = toProtocolToolCallDisplay(result.display);
     const next: ToolCallRow = {
       ...row,
       status: success ? "success" : "error",
-      output: buildToolOutput(payload.result, toolCallId),
+      output: buildToolOutput(result, toolCallId),
       ...(display ? { display } : {}),
       endedAt: this.ms(event),
     };
@@ -2980,17 +2947,16 @@ export class ProductProjection {
         message: payload.result.error?.message ?? "Tool execution failed.",
       };
     }
-    const planDeltas = success
-      ? this.todoPlanDeltas(
-          event,
-          extractPlanStepsFromToolOutput({
-            title: row.toolName,
-            kind: row.toolName,
-            output: payload.result.content,
-          }),
-        )
-      : [];
-    return [{ op: "row.upserted", row: next }, ...planDeltas];
+    const deltas: ConversationDelta[] = [{ op: "row.upserted", row: next }];
+    if (!row.providerExecuted && success) {
+      const steps = extractPlanStepsFromToolOutput({
+        title: row.toolName,
+        kind: row.toolName,
+        output: result.content,
+      });
+      if (steps) deltas.push(...this.todoPlanDeltas(event, steps));
+    }
+    return deltas;
   }
 
   /**
@@ -3000,9 +2966,8 @@ export class ProductProjection {
    */
   private todoPlanDeltas(
     event: SessionEvent,
-    steps: ReturnType<typeof extractPlanStepsFromToolInput>,
+    steps: readonly ZCodePlanStep[],
   ): ConversationDelta[] {
-    if (!steps) return [];
     const items = steps.map((step, index) => ({
       id: step.id || `todo-${index + 1}`,
       content: step.title,
@@ -3042,7 +3007,7 @@ export class ProductProjection {
     if (this.isMirroredSubagentToolEvent(event) || !this.isRunning()) return [];
     const payload = event.payload as ToolCallErrorPayload;
     const row = this.findToolRow(String(payload.toolCallId));
-    if (!row) return [];
+    if (!row || row.providerExecuted) return [];
     const cancelled =
       payload.error.type === CoreErrorType.ToolCancelled || payload.error.code === "TOOL_CANCELLED";
     return [
@@ -3067,6 +3032,8 @@ export class ProductProjection {
   private onPermissionRequested(event: SessionEvent): ConversationDelta[] {
     const payload = event.payload as PermissionRequestedPayload;
     const toolCallId = String(payload.toolCallId);
+    const row = this.findToolRow(toolCallId);
+    if (row?.providerExecuted) return [];
     const interactionId = payload.requestId ?? `perm-${toolCallId}`;
     const interaction = this.createPendingInteractionFromPermissionEvent(
       event,
@@ -3075,7 +3042,6 @@ export class ProductProjection {
       interactionId,
     );
     const deltas: ConversationDelta[] = [];
-    const row = this.findToolRow(toolCallId);
     if (row) {
       deltas.push({
         op: "row.upserted",
@@ -3333,7 +3299,7 @@ export class ProductProjection {
   private settlePermission(toolCallId: string, status: ToolCallRow["status"]): ConversationDelta[] {
     const deltas: ConversationDelta[] = [];
     const row = this.findToolRow(toolCallId);
-    if (row) {
+    if (row && !row.providerExecuted) {
       const next: ToolCallRow = { ...row, status };
       delete next.approvalInteractionId;
       deltas.push({ op: "row.upserted", row: next });
@@ -3394,6 +3360,7 @@ export class ProductProjection {
         payload.pendingInputId,
       clientId: payload.intent?.clientId ?? existing?.clientId ?? "cli",
       attachments: payload.intent?.attachmentRefs ?? existing?.attachments ?? [],
+      automationId: payload.intent?.automationId ?? existing?.automationId,
       // QueueItem 同时是提升执行的输入，不只是 UI 展示；漏字段会让新 Turn 沿用旧权限／模型。
       // 旧的正文编辑事件可能没有 intent，只能保留同项原事实，不能读取当前 Session 补值。
       modelSelection: payload.intent?.modelSelection ?? existing?.modelSelection,
@@ -5317,11 +5284,20 @@ export class ProductProjection {
     }
   }
 
-  private findToolRow(toolCallId: string): ToolCallRow | undefined {
+  private findToolRow(toolCallId: string, assistantResponseId?: string): ToolCallRow | undefined {
     const rowId = this.toolRowIdByCallId.get(toolCallId);
     if (rowId === undefined) return undefined;
     const row = this.findRow(rowId);
-    return row?.kind === "toolCall" ? row : undefined;
+    if (row?.kind !== "toolCall") return undefined;
+    // 调用 ID 只在本次模型响应内去重。下一次响应复用 ID 时另开一行，旧行按 rowId 保留。
+    if (
+      assistantResponseId &&
+      row.assistantResponseId &&
+      row.assistantResponseId !== assistantResponseId
+    ) {
+      return undefined;
+    }
+    return row;
   }
 
   private findSubagentRow(agentId: string): SubagentRow | undefined {

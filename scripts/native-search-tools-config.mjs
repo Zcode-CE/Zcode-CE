@@ -11,7 +11,20 @@ export const NATIVE_SEARCH_DEPENDENCIES_DIR = join(
 export const MACOS_NATIVE_SEARCH_DEPLOYMENT_TARGET = "12.0";
 export const LINUX_NATIVE_SEARCH_GLIBC_BASELINE = "2.28";
 
-export const NATIVE_SEARCH_RIPGREP_REVISION = "4649aa9700";
+const UNIX_RIPGREP = Object.freeze({
+  version: "14.1.1",
+  revision: "4649aa9700",
+  pcre2Version: "10.43",
+  archiveExt: "tar.gz",
+});
+
+// Microsoft Windows 工具链缺少可核验的标准库通知。上游 16 起两种 MSVC 架构都静态链接 CRT。
+const WINDOWS_RIPGREP = Object.freeze({
+  version: "16.0.0",
+  revision: "669cb4c755",
+  pcre2Version: "10.46",
+  archiveExt: "zip",
+});
 
 export const NATIVE_SEARCH_BFS_CONFIGURE_ARGS = Object.freeze([
   "--enable-release",
@@ -24,19 +37,21 @@ export const NATIVE_SEARCH_BFS_CONFIGURE_ARGS = Object.freeze([
 
 export const NATIVE_SEARCH_TOOL_VERSIONS = Object.freeze({
   bfs: "4.1.1",
-  ripgrep: "14.1.1",
   ugrep: "7.8.4",
 });
 
 export const NATIVE_SEARCH_PREBUILT_RELEASES = Object.freeze({
   bfs: `v${NATIVE_SEARCH_TOOL_VERSIONS.bfs}-1`,
-  ripgrep: `v${NATIVE_SEARCH_TOOL_VERSIONS.ripgrep}-1`,
+  ripgrep: `v${UNIX_RIPGREP.version}-1`,
   ugrep: `v${NATIVE_SEARCH_TOOL_VERSIONS.ugrep}-1`,
 });
 
 const NATIVE_SEARCH_PREBUILT_RELEASE_OVERRIDES = Object.freeze({
   linux: Object.freeze({
     bfs: `v${NATIVE_SEARCH_TOOL_VERSIONS.bfs}-2`,
+  }),
+  win32: Object.freeze({
+    ripgrep: WINDOWS_RIPGREP.version,
   }),
 });
 
@@ -110,40 +125,35 @@ const NATIVE_SEARCH_PRODUCER_OUTPUT_IDS_BY_TARGET = Object.freeze({
 
 export const NATIVE_SEARCH_OFFICIAL_RIPGREP_ASSETS = Object.freeze({
   "darwin-arm64": Object.freeze({
-    archiveExt: "tar.gz",
-    releaseFileName: "ripgrep-v14.1.1-1-aarch64-apple-darwin.tar.gz",
-    revision: NATIVE_SEARCH_RIPGREP_REVISION,
+    ...UNIX_RIPGREP,
+    releaseFileName: `ripgrep-${NATIVE_SEARCH_PREBUILT_RELEASES.ripgrep}-aarch64-apple-darwin.tar.gz`,
     sha256: "84ff9b227b9aad651be0ac4cf7802a190015bfba3dfa6b015cc7aa89dd8c5c2b",
   }),
   "darwin-x64": Object.freeze({
-    archiveExt: "tar.gz",
-    releaseFileName: "ripgrep-v14.1.1-1-x86_64-apple-darwin.tar.gz",
-    revision: NATIVE_SEARCH_RIPGREP_REVISION,
+    ...UNIX_RIPGREP,
+    releaseFileName: `ripgrep-${NATIVE_SEARCH_PREBUILT_RELEASES.ripgrep}-x86_64-apple-darwin.tar.gz`,
     sha256: "cfedd7993342bc5f90310ce73a00cbf5d3b5237654c9bfc18b383f0e829f3b11",
   }),
   "linux-arm64": Object.freeze({
-    archiveExt: "tar.gz",
-    releaseFileName: "ripgrep-v14.1.1-1-aarch64-unknown-linux-musl.tar.gz",
+    ...UNIX_RIPGREP,
+    releaseFileName: `ripgrep-${NATIVE_SEARCH_PREBUILT_RELEASES.ripgrep}-aarch64-unknown-linux-musl.tar.gz`,
     revision: null,
     sha256: "98c0371366a9db920ed6c196083e8030511055e5f128b3bde2ca56bbddf85b9a",
   }),
   "linux-x64": Object.freeze({
-    archiveExt: "tar.gz",
-    releaseFileName: "ripgrep-v14.1.1-1-x86_64-unknown-linux-musl.tar.gz",
-    revision: NATIVE_SEARCH_RIPGREP_REVISION,
+    ...UNIX_RIPGREP,
+    releaseFileName: `ripgrep-${NATIVE_SEARCH_PREBUILT_RELEASES.ripgrep}-x86_64-unknown-linux-musl.tar.gz`,
     sha256: "1154dd91f7b144cee490b91f1ab27ce04f8f01d8876cde2d9c0eff845c8ab012",
   }),
   "win32-x64": Object.freeze({
-    archiveExt: "zip",
-    releaseFileName: "ripgrep-v14.1.1-1-x86_64-pc-windows-msvc.zip",
-    revision: NATIVE_SEARCH_RIPGREP_REVISION,
-    sha256: "ede1d7f533f30d7e2870f77139d0fb9d7591daad5260b80d6a525e0bb5bd440e",
+    ...WINDOWS_RIPGREP,
+    releaseFileName: `ripgrep-${WINDOWS_RIPGREP.version}-x86_64-pc-windows-msvc.zip`,
+    sha256: "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931",
   }),
   "win32-arm64": Object.freeze({
-    archiveExt: "zip",
-    releaseFileName: "ripgrep-v14.1.1-1-aarch64-pc-windows-msvc.zip",
-    revision: NATIVE_SEARCH_RIPGREP_REVISION,
-    sha256: "88660d96f822d2e0329e254031068e82028f9c13efcec9b2d78c5a19d3f9ac47",
+    ...WINDOWS_RIPGREP,
+    releaseFileName: `ripgrep-${WINDOWS_RIPGREP.version}-aarch64-pc-windows-msvc.zip`,
+    sha256: "3302ede09745d33ca2b287bf3c6434c54cb35c3b408a7d3a265939961add5a1a",
   }),
 });
 
@@ -365,14 +375,15 @@ export function resolveNativeSearchPrebuiltPlan({
   return {
     ...buildPlan,
     artifacts: buildPlan.runtimeToolIds.map((toolId) => {
+      const release = resolveNativeSearchPrebuiltRelease(toolId, buildPlan.platform);
       if (toolId === "ripgrep") {
         if (!officialRipgrepAsset) {
-          throw new Error(`missing Microsoft ripgrep asset for ${buildPlan.platformKey}`);
+          throw new Error(`missing ripgrep asset for ${buildPlan.platformKey}`);
         }
         return {
           toolId,
-          version: NATIVE_SEARCH_TOOL_VERSIONS[toolId],
-          release: NATIVE_SEARCH_PREBUILT_RELEASES[toolId],
+          version: officialRipgrepAsset.version,
+          release,
           releaseFileName: officialRipgrepAsset.releaseFileName,
           archiveExt: officialRipgrepAsset.archiveExt,
           archiveSha256: officialRipgrepAsset.sha256,
@@ -380,14 +391,13 @@ export function resolveNativeSearchPrebuiltPlan({
           binaryPath: buildPlan.binaries[toolId],
           archivePath: resolve(
             dependenciesDir,
-            `ripgrep-${NATIVE_SEARCH_PREBUILT_RELEASES.ripgrep}`,
+            `ripgrep-${release}`,
             officialRipgrepAsset.releaseFileName,
           ),
           source: "official",
         };
       }
 
-      const release = resolveNativeSearchPrebuiltRelease(toolId, buildPlan.platform);
       const releaseFileName = `${toolId}-${release}-${archiveTarget}`;
       const archiveSha256 =
         NATIVE_SEARCH_PRODUCER_ARCHIVE_SHA256_BY_TARGET[buildPlan.platformKey]?.[toolId];

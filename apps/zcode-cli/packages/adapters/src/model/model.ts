@@ -1,4 +1,5 @@
 import {
+  getUnsupportedModelInputMediaKind,
   ModelErrorCode,
   ModelFailureReason,
   ModelProtocolError,
@@ -170,23 +171,9 @@ function validateRequestProperties(properties: ModelProperties, request: ModelRe
   for (const message of request.messages) {
     if (!Array.isArray(message.content)) continue;
     for (const block of message.content) {
-      if (block.type === "image" && !properties.inputFormat.supportsImage) {
-        throw invalidRequest("Model does not support image input");
-      }
-      if (
-        block.type === "file" &&
-        block.mediaType.toLowerCase() === "application/pdf" &&
-        !properties.inputFormat.supportsPdf
-      ) {
-        throw invalidRequest("Model does not support PDF input");
-      }
-      if (
-        block.type === "file" &&
-        block.mediaType.toLowerCase().startsWith("video/") &&
-        !properties.inputFormat.supportsVideo
-      ) {
-        throw invalidRequest("Model does not support video input");
-      }
+      // 与历史投影共用判据：已提取的 PDF 文本不是文件数据，视频则有 video / file 两种表示。
+      const unsupported = getUnsupportedModelInputMediaKind(block, properties.inputFormat);
+      if (unsupported) throw invalidRequest(`Model does not support ${unsupported}`);
     }
   }
 }

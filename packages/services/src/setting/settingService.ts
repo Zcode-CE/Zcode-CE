@@ -11,12 +11,10 @@ import {
   appSettingsSchema,
   formatLogPrefix,
   formatZodError,
-  mergeWorkspaceAdditionalDirectories,
-  mergeWorkspaceDisplayNames,
 } from "@zcode/shared";
+import { withFileLock } from "@zcode/shared/node";
 import type { ISettingService } from "./setting.js";
-import { normalizeSettingsPatch } from "#src/setting/normalizeSettingsPatch.js";
-import { copyDataDirectory, getDataBaseDir, validateDataBaseDirTarget } from "../paths.js";
+import { mergeSettingsPatch, normalizeSettingsPatch } from "#src/setting/normalizeSettingsPatch.js";
 import { isEffectiveDevelopmentNodeEnv } from "../runtime-tools/nodeEnv.js";
 import { maybeThrowInjectedFsFault } from "../fs/fsFaultInjection.js";
 import { atomicWriteText } from "../fs/atomicFileUtils.js";
@@ -58,7 +56,7 @@ function getSettingsDir() {
   return join(resolveUserHomeDir(), ".zcode", "v2");
 }
 
-function getSettingsFile() {
+export function getSettingsFile() {
   return join(getSettingsDir(), "setting.json");
 }
 
@@ -207,7 +205,7 @@ async function writeSettings(
   const settingsFile = getSettingsFile();
   // Windows 下测试只改了 HOME，模块顶层常量如果在导入时就把 homedir() 固化，
   // 后续读写仍会串到真实用户目录。这里改成每次按当前环境解析配置路径，保证本地和测试都稳定。
-  log("writing settings to:", settingsFile, JSON.stringify(settings));
+  log("writing settings to:", settingsFile);
   maybeThrowInjectedFsFault({ operation: "mkdir", path: settingsDir });
   await mkdir(settingsDir, { recursive: true });
   if (!shouldCommit()) return;
@@ -221,6 +219,7 @@ async function writeSettings(
     delete persisted.providerFamilyConnectionSelections;
   }
   await atomicWriteText(settingsFile, JSON.stringify(persisted, null, 2), {
+    useFileLock: false, // enqueueSettingsWrite 已在读合并基线之前持锁。
     beforeRename: () => {
       if (!shouldCommit()) {
         // 提交前超时的旧写只能清理临时文件，不能晚到 rename 覆盖新语言偏好。
@@ -241,9 +240,10 @@ export function createSettingService(): ISettingService {
   return createSettingServiceWithMigrations().service;
 }
 
-/** Host 私有迁移入口，不加入 Setting RPC；普通 get/update 从不等待 OAuth 查询。 */
+/** 迁移与停写只由进程所有者控制，不加入 Setting RPC。 */
 export function createSettingServiceWithMigrations(): {
   service: ISettingService;
+  stopWritesForShutdown: () => Promise<void>;
   prepareLegacyAccountConnections: (
     resolveOrganization: (connection: LegacyTeamConnection) => Promise<string | null>,
   ) => Promise<readonly ProviderFamilyDomain[]>;
@@ -251,6 +251,8 @@ export function createSettingServiceWithMigrations(): {
   let updateQueue = Promise.resolve();
   let commitQueue = Promise.resolve();
   let writeQueueGeneration = 0;
+  let stopping = false;
+  let shutdownWriteFailed = false;
 
   const runSettingsCommit = async (commit: () => Promise<void>) => {
     const queued = commitQueue.then(commit, commit);
@@ -261,11 +263,15 @@ export function createSettingServiceWithMigrations(): {
   const enqueueSettingsWrite = async (
     runUpdate: (shouldCommit: () => boolean, enterCommitPhase: () => void) => Promise<void>,
   ) => {
+    if (stopping) throw new Error("Settings are shutting down");
     const runCurrentUpdate = () => {
       const currentGeneration = ++writeQueueGeneration;
       const shouldCommit = () => currentGeneration === writeQueueGeneration;
       return withSettingsWriteQueueTimeout(
-        (enterCommitPhase) => runUpdate(shouldCommit, enterCommitPhase),
+        // 每个桌面窗口都有自己的 Host 和队列。仅锁 rename 时，两窗会拿同一旧表
+        // 分别合并再覆盖，普通标签保存也能抹掉另一窗口刚写的隐藏键。
+        (enterCommitPhase) =>
+          withFileLock(getSettingsFile(), () => runUpdate(shouldCommit, enterCommitPhase)),
         () => {
           if (writeQueueGeneration === currentGeneration) {
             writeQueueGeneration += 1;
@@ -277,7 +283,10 @@ export function createSettingServiceWithMigrations(): {
       () => runCurrentUpdate(),
       () => runCurrentUpdate(),
     );
-    updateQueue = queued.catch(() => {});
+    updateQueue = queued.catch(() => {
+      // 队列仍要继续排空，但不能把本次停写期间的失败吞成“可以切换/清除”。
+      if (stopping) shutdownWriteFailed = true;
+    });
     await queued;
   };
 
@@ -306,6 +315,9 @@ export function createSettingServiceWithMigrations(): {
     },
 
     async update(patch: Partial<AppSettings>, expectedAccountSettings): Promise<void> {
+      // 数据根必须在快照和密钥验证完成后切换，不能经通用设置 RPC 跳过停写屏障。
+      if (Object.hasOwn(patch, "dataBaseDir"))
+        throw new Error("dataBaseDir requires desktop maintenance");
       const runUpdate = async (shouldCommit: () => boolean, enterCommitPhase: () => void) => {
         const validatedPatch = appSettingsPatchSchema.parse(normalizeSettingsPatch(patch));
         const current = await readSettings();
@@ -320,23 +332,7 @@ export function createSettingServiceWithMigrations(): {
             throw new Error("Account connection settings changed");
           }
         }
-        // X16：附加目录按单键补丁合并 —— 两个客户端同时编辑不同工作区时不会互相覆盖。
-        // 补丁里的空列表表示删除该键；合并结果为空时落成「字段缺席」。
-        const mergedSource: Record<string, unknown> = { ...current, ...validatedPatch };
-        if (validatedPatch.workspaceAdditionalDirectories) {
-          mergedSource.workspaceAdditionalDirectories = mergeWorkspaceAdditionalDirectories(
-            current.workspaceAdditionalDirectories,
-            validatedPatch.workspaceAdditionalDirectories,
-          );
-        }
-        // 展示名与附加目录同一套单键合并：空串删除该键，跨客户端编辑不同工作区不互相覆盖。
-        if (validatedPatch.workspaceDisplayNames) {
-          mergedSource.workspaceDisplayNames = mergeWorkspaceDisplayNames(
-            current.workspaceDisplayNames,
-            validatedPatch.workspaceDisplayNames,
-          );
-        }
-        const merged = appSettingsSchema.parse(mergedSource);
+        const merged = appSettingsSchema.parse(mergeSettingsPatch(current, validatedPatch));
 
         // 打开工作区后会几乎同时写 recentProjects 和 lastWorkspaceSession。
         // 之前两个 update 都是基于各自读到的旧 settings 直接覆盖写回，
@@ -356,27 +352,6 @@ export function createSettingServiceWithMigrations(): {
       };
 
       await enqueueSettingsWrite(runUpdate);
-    },
-
-    async updateDataBaseDir(newDir: string | undefined): Promise<void> {
-      const currentBaseDir = getDataBaseDir();
-      const targetBaseDir = newDir?.trim() || homedir();
-      const validation = validateDataBaseDirTarget(targetBaseDir);
-      if (!validation.ok) {
-        // Windows 安装目录由安装器/自动更新管理，把 .zcode/v2 放进去可能在升级时被覆盖。
-        // 迁移前在 service 层拦截，避免 UI 入口变化或 RPC 调用绕过前端判断。
-        const error = new Error(`${validation.code}: ${validation.forbiddenDir}`);
-        (error as Error & { code: string }).code = validation.code;
-        throw error;
-      }
-
-      if (currentBaseDir !== targetBaseDir) {
-        log("copying data directory from", currentBaseDir, "to", targetBaseDir);
-        await copyDataDirectory(currentBaseDir, targetBaseDir);
-        log("data directory copy done");
-      }
-
-      await this.update({ dataBaseDir: newDir });
     },
 
     async ensureDefaultProject(userHomeDir: string): Promise<{ path: string; created: boolean }> {
@@ -402,6 +377,12 @@ export function createSettingServiceWithMigrations(): {
   let migrationComplete = false;
   return {
     service,
+    async stopWritesForShutdown() {
+      stopping = true;
+      await updateQueue;
+      await commitQueue;
+      if (shutdownWriteFailed) throw new Error("Settings write failed during shutdown");
+    },
     prepareLegacyAccountConnections(resolveOrganization) {
       // 已完成导入后不让每次请求鉴权重复读迁移文件。恢复旧备份需要重启 Host。
       if (migrationComplete) return Promise.resolve([]);

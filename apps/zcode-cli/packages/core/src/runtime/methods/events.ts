@@ -1,4 +1,5 @@
-import type { WorkspaceId } from "@zcode/contracts";
+// Modified by ZCode: 对齐 82a618d4 的终态持久化顺序；只接受 CE 已定义的结果，不提升草稿。
+import { sessionTurnOutcome, type WorkspaceId } from "@zcode/contracts";
 import { buildExecutionStateEntry, readRuntimeExecutionState } from "../execution-state.js";
 import {
   SESSION_ENTRY_TARGET_COMPLETION_VERIFICATION,
@@ -20,6 +21,7 @@ import type {
   UserInputAutoResolutionUpdatedPayload,
 } from "../deps.js";
 import { titleFromInput, slugify, projectIdFromDirectory } from "../helpers/index.js";
+import { sessionProject } from "../helpers/session-ownership.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { buildPersistedConversationInputIntent } from "./input-intent-persistence.js";
 import { recordToolUsageFromEvent } from "./usage-observability.js";
@@ -266,6 +268,20 @@ async function persistDurableSessionEvent(
   traceContext: TraceContext,
 ): Promise<void> {
   if (!this.sessionStore) return;
+
+  if (event.type === SessionEventType.TurnComplete || event.type === SessionEventType.TurnError) {
+    // 先提交结果再通知 sink；否则刚收到终态的 Host 回读时仍只能看到上一轮。
+    if (!this.sessionPersisted) return;
+    const lastOutcome = sessionTurnOutcome(event);
+    if (lastOutcome) {
+      await this.sessionStore.updateSession({
+        id: event.sessionId,
+        lastOutcome,
+        timeUpdated: event.timestamp.getTime(),
+      });
+    }
+    return;
+  }
 
   if (event.type === SessionEventType.CheckpointCreated) {
     await persistWorkspaceCheckpointEntry(this, event, traceContext);
@@ -583,6 +599,7 @@ export async function ensureSessionPersisted(
     await this.sessionStore.createSession({
       id: this.sessionId,
       projectID: projectIdFromDirectory(directory),
+      ownerProjectPath: sessionProject(this),
       // Memory workspaceIdentity 是上游提供的不透明隔离键。这里只做类型品牌化，
       // 不能调用会改写字符串的 ID 生成器，否则恢复后的 Memory root 会发生漂移。
       workspaceID: this.config.workspaceIdentity ?? (workspaceIdentity as WorkspaceId | undefined),

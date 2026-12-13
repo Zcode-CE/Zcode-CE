@@ -12,6 +12,24 @@
     "source": "https://raw.githubusercontent.com/mattdesl/parse-bmfont-ascii/5f22b037ae7460f629dd681db23cd9b543a76b06/LICENSE.md"
   },
   {
+    "package": "proxy-agent-negotiate@1.1.0",
+    "repo": "TooTallNate/proxy-agents",
+    "refs": ["proxy-agent-negotiate@1.1.0"],
+    "file": "third-party/upstream/66222a31a08e47324252400241fac589ae708c2332386f5688623bc3d3b71dbe.txt",
+    "sha256": "66222a31a08e47324252400241fac589ae708c2332386f5688623bc3d3b71dbe",
+    "source": "https://registry.npmjs.org/proxy-agent-negotiate/1.1.0",
+    "evidenceKind": "publisher-declared-standard-terms",
+    "license": "MIT",
+    "reviewEvidence": {
+      "checkedOn": "2026-12-12",
+      "result": "The npm archive declares MIT and identifies its author. Its SLSA provenance and release tag resolve to the same commit. Neither the archive nor packages/negotiate or the repository root supplies a standalone notice. Standard MIT terms are included without inferring copyright from sibling packages.",
+      "npmArchiveSha256": "6eec23d5d381a8b0ffafe91c19876d3a052e463618695981a7529f3a8bca1997",
+      "sourceRevision": "b7e5f7ccce1a3ac5b339cc4c587974e8989cbc16",
+      "sourceTreeUrl": "https://api.github.com/repos/TooTallNate/proxy-agents/git/trees/b7e5f7ccce1a3ac5b339cc4c587974e8989cbc16?recursive=1",
+      "upstreamLicenseFiles": []
+    }
+  },
+  {
     "package": "unsafe-pointer@0.2.0",
     "repo": "justjake/node-unsafe-pointer",
     "refs": ["v0.2.0", "unsafe-pointer@0.2.0", "0.2.0"],
@@ -45,21 +63,6 @@
     }
   },
   {
-    "package": "quickjs-wasi@2.2.0",
-    "repo": "vercel-labs/quickjs-wasi",
-    "refs": ["v2.2.0", "quickjs-wasi@2.2.0", "2.2.0"],
-    "file": "third-party/upstream/f29b60ea39a2132e3baa98927c2d473b349a54143da44a0c6762b243e6459452.txt",
-    "sha256": "f29b60ea39a2132e3baa98927c2d473b349a54143da44a0c6762b243e6459452",
-    "source": "https://registry.npmjs.org/quickjs-wasi/2.2.0",
-    "evidenceKind": "publisher-declared-standard-terms",
-    "license": "MIT",
-    "reviewEvidence": {
-      "checkedOn": "2026-09-21",
-      "result": "The versioned npm archive contains no standalone complete LICENSE; existing publisher declaration and original README license sections remain preserved. Upstream authorization/copyright material is still required to close this review.",
-      "npmArchiveSha256": "f4dd386c2e705ffb8692a8afdc1e3b8ff09c6b8ef3aee48d0537ff71d8839cd1"
-    }
-  },
-  {
     "package": "yoga-layout@3.2.1",
     "file": "third-party/upstream/52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85.txt",
     "sha256": "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85",
@@ -76,12 +79,6 @@
     "file": "third-party/upstream/b4f9adb7c568904834d0dd6cc98d16c390d21ca32fc17ae7a267715269bd5529.txt",
     "sha256": "b4f9adb7c568904834d0dd6cc98d16c390d21ca32fc17ae7a267715269bd5529",
     "source": "https://raw.githubusercontent.com/vercel/ai/@ai-sdk/provider-utils@4.0.39/LICENSE"
-  },
-  {
-    "package": "data-uri-to-buffer@4.0.1",
-    "file": "third-party/upstream/9b7a157a0079ef346f3215b964071fa460d0dd251ca93cbf581bcc91595066ca.txt",
-    "sha256": "9b7a157a0079ef346f3215b964071fa460d0dd251ca93cbf581bcc91595066ca",
-    "source": "node_modules/node-fetch/node_modules/data-uri-to-buffer/README.md"
   },
   {
     "package": "@rive-app/react-webgl2@4.28.0",
@@ -114,42 +111,6 @@
     "source": "node_modules/omggif/README"
   },
   {
-    "package": "@hono/node-ws@1.3.0",
-    "repo": "honojs/middleware",
-    "refs": ["2c026b9d5bfff006dc9abdc1b33c53856d2d784f"],
-    "file": "third-party/upstream/c681d64256e752c1435814cf045f4467720a8473e425ea54103a0f5128bfc817.txt",
-    "sha256": "c681d64256e752c1435814cf045f4467720a8473e425ea54103a0f5128bfc817",
-    "source": "https://registry.npmjs.org/@hono%2fnode-ws/1.3.0",
-    "evidenceKind": "publisher-declared-standard-terms",
-    "license": "MIT",
-    "reviewEvidence": {
-      "checkedOn": "2026-09-21",
-      "result": "The versioned npm archive contains no standalone complete LICENSE; existing publisher declaration and original README license sections remain preserved. Upstream authorization/copyright material is still required to close this review.",
-      "npmArchiveSha256": "48b94f87b85ca84428491d7275f0fad16450254bd49d9b2b4f621539fda8a2af",
-      "sourceRevision": "2c026b9d5bfff006dc9abdc1b33c53856d2d784f",
-      "sourceTreeUrl": "https://api.github.com/repos/honojs/middleware/git/trees/2c026b9d5bfff006dc9abdc1b33c53856d2d784f?recursive=1",
-      "upstreamLicenseFiles": []
-    }
-  },
-  {
-    "package": "strict-event-emitter@0.5.1",
-    "repo": "open-draft/strict-event-emitter",
-    "refs": ["v0.5.1", "strict-event-emitter@0.5.1", "0.5.1"],
-    "file": "third-party/upstream/93f24a47f95aea2be1b0dad78de98dc6d3de01ce22c0b72dc73e453c7917b955.txt",
-    "sha256": "93f24a47f95aea2be1b0dad78de98dc6d3de01ce22c0b72dc73e453c7917b955",
-    "source": "https://registry.npmjs.org/strict-event-emitter/0.5.1",
-    "evidenceKind": "publisher-declared-standard-terms",
-    "license": "MIT",
-    "reviewEvidence": {
-      "checkedOn": "2026-09-21",
-      "result": "The versioned npm archive contains no standalone complete LICENSE; existing publisher declaration and original README license sections remain preserved. Upstream authorization/copyright material is still required to close this review.",
-      "npmArchiveSha256": "43c456f72612074a13e8399c29ffd59c8c277274924b633f6e4fa07342f63cab",
-      "sourceRevision": "56e004cf2793053ea9ece4330fd52cace96acbff",
-      "sourceTreeUrl": "https://api.github.com/repos/open-draft/strict-event-emitter/git/trees/56e004cf2793053ea9ece4330fd52cace96acbff?recursive=1",
-      "upstreamLicenseFiles": []
-    }
-  },
-  {
     "package": "lru_map@0.4.1",
     "file": "third-party/upstream/0a7cda7d15aca7baaa3035e1f90466dde9ecc980c103cd230382d6675714bf2a.txt",
     "sha256": "0a7cda7d15aca7baaa3035e1f90466dde9ecc980c103cd230382d6675714bf2a",
@@ -162,64 +123,10 @@
     "source": "https://raw.githubusercontent.com/remarkjs/remark-math/d5d0660b150810a535bbb07eac6cc96a4510aa24/license"
   },
   {
-    "package": "http-mitm-proxy@1.1.0",
-    "file": "third-party/upstream/6ae13df543a24b3fb18c25182cf4f084132f799ea9225410f7037888401b7469.txt",
-    "sha256": "6ae13df543a24b3fb18c25182cf4f084132f799ea9225410f7037888401b7469",
-    "source": "node_modules/http-mitm-proxy/README.md"
-  },
-  {
     "package": "@tokenizer/token@0.3.0",
     "file": "third-party/upstream/c5adaf9051f20a1bbeecfb39de415cac1fef591d4fcda2b55d66b31354fdba1e.txt",
     "sha256": "c5adaf9051f20a1bbeecfb39de415cac1fef591d4fcda2b55d66b31354fdba1e",
     "source": "node_modules/@tokenizer/token/README.md"
-  },
-  {
-    "package": "@napi-rs/canvas-darwin-arm64@0.1.100",
-    "file": "third-party/upstream/8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6.txt",
-    "sha256": "8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6",
-    "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/LICENSE"
-  },
-  {
-    "package": "@napi-rs/canvas-linux-x64-gnu@0.1.100",
-    "file": "third-party/upstream/8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6.txt",
-    "sha256": "8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6",
-    "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/LICENSE"
-  },
-  {
-    "package": "@napi-rs/canvas-linux-x64-musl@0.1.100",
-    "file": "third-party/upstream/8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6.txt",
-    "sha256": "8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6",
-    "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/LICENSE"
-  },
-  {
-    "package": "@napi-rs/canvas-win32-arm64-msvc@0.1.100",
-    "file": "third-party/upstream/8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6.txt",
-    "sha256": "8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6",
-    "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/LICENSE"
-  },
-  {
-    "package": "@napi-rs/canvas-win32-x64-msvc@0.1.100",
-    "file": "third-party/upstream/8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6.txt",
-    "sha256": "8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6",
-    "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/LICENSE"
-  },
-  {
-    "package": "@napi-rs/canvas-linux-arm64-musl@0.1.100",
-    "file": "third-party/upstream/8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6.txt",
-    "sha256": "8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6",
-    "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/LICENSE"
-  },
-  {
-    "package": "@napi-rs/canvas-darwin-x64@0.1.100",
-    "file": "third-party/upstream/8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6.txt",
-    "sha256": "8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6",
-    "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/LICENSE"
-  },
-  {
-    "package": "@napi-rs/canvas-linux-arm64-gnu@0.1.100",
-    "file": "third-party/upstream/8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6.txt",
-    "sha256": "8802fecf9da4367bc23bcf20b21cc143785fc6c92b152f3fa7fbe6ce08d344d6",
-    "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/LICENSE"
   },
   {
     "package": "lazy-val@1.0.5",
@@ -236,24 +143,6 @@
       "npmArchiveSha256": "7d8602ad98db3d19fbd5b46fbf3831dd996197a013ef1ff7badc205e41435372",
       "sourceRevision": "b69ad4119f1b19bdab13c61ee2fcc88d46b89071",
       "sourceTreeUrl": "https://api.github.com/repos/develar/lazy-val/git/trees/b69ad4119f1b19bdab13c61ee2fcc88d46b89071?recursive=1",
-      "upstreamLicenseFiles": []
-    }
-  },
-  {
-    "package": "semaphore@1.1.0",
-    "repo": "abrkn/semaphore.js",
-    "refs": ["88a33875b168cc7b5943d7fe987c36d08321d252"],
-    "file": "third-party/upstream/1b8910ad1a22011c632f7ff544708be6cf08818ef80e8d4b45b6808ee8b05c17.txt",
-    "sha256": "1b8910ad1a22011c632f7ff544708be6cf08818ef80e8d4b45b6808ee8b05c17",
-    "source": "https://registry.npmjs.org/semaphore/1.1.0",
-    "evidenceKind": "publisher-declared-standard-terms",
-    "license": "MIT",
-    "reviewEvidence": {
-      "checkedOn": "2026-09-21",
-      "result": "The versioned npm archive contains no standalone complete LICENSE; existing publisher declaration and original README license sections remain preserved. Upstream authorization/copyright material is still required to close this review.",
-      "npmArchiveSha256": "72002cc502d607af8e2dbcbdafa3495bf4efe34394e1a037b92038d157f077a2",
-      "sourceRevision": "88a33875b168cc7b5943d7fe987c36d08321d252",
-      "sourceTreeUrl": "https://api.github.com/repos/abrkn/semaphore.js/git/trees/88a33875b168cc7b5943d7fe987c36d08321d252?recursive=1",
       "upstreamLicenseFiles": []
     }
   },
@@ -276,24 +165,6 @@
       "checkedOn": "2026-09-21",
       "result": "The versioned npm archive contains no standalone complete LICENSE; existing publisher declaration and original README license sections remain preserved. Upstream authorization/copyright material is still required to close this review.",
       "npmArchiveSha256": "69628ff8092c5ff940ea4a0f29da98d520615bae138755c9e059033606c6caa8"
-    }
-  },
-  {
-    "package": "@open-draft/deferred-promise@2.2.0",
-    "repo": "open-draft/deferred-promise",
-    "refs": ["b30f1b683311030e92fcdd08d2bd6574d652b77f"],
-    "file": "third-party/upstream/b1688598c3e32605b3973902a546225e0159349c05a0f74db67f76e08e116e65.txt",
-    "sha256": "b1688598c3e32605b3973902a546225e0159349c05a0f74db67f76e08e116e65",
-    "source": "https://registry.npmjs.org/@open-draft%2fdeferred-promise/2.2.0",
-    "evidenceKind": "publisher-declared-standard-terms",
-    "license": "MIT",
-    "reviewEvidence": {
-      "checkedOn": "2026-09-21",
-      "result": "The versioned npm archive contains no standalone complete LICENSE; existing publisher declaration and original README license sections remain preserved. Upstream authorization/copyright material is still required to close this review.",
-      "npmArchiveSha256": "57f8d0cf303951c66dcdab2a10c2fe57194ad4cbb851880c604d4c3e521def2b",
-      "sourceRevision": "b30f1b683311030e92fcdd08d2bd6574d652b77f",
-      "sourceTreeUrl": "https://api.github.com/repos/open-draft/deferred-promise/git/trees/b30f1b683311030e92fcdd08d2bd6574d652b77f?recursive=1",
-      "upstreamLicenseFiles": []
     }
   },
   {
@@ -385,24 +256,6 @@
     "file": "third-party/upstream/66aa9feab8bb39aceebd69f2a357015d57ceab486d3c7a19ff8d3d4110a6d101.txt",
     "sha256": "66aa9feab8bb39aceebd69f2a357015d57ceab486d3c7a19ff8d3d4110a6d101",
     "source": "node_modules/isarray/README.md"
-  },
-  {
-    "package": "is-node-process@1.2.0",
-    "repo": "mswjs/is-node-process",
-    "refs": ["v1.2.0", "is-node-process@1.2.0", "1.2.0"],
-    "file": "third-party/upstream/000ffa2d773c511f4459fb31d89f841806f93bf5caf2050468ab2097c081b443.txt",
-    "sha256": "000ffa2d773c511f4459fb31d89f841806f93bf5caf2050468ab2097c081b443",
-    "source": "https://registry.npmjs.org/is-node-process/1.2.0",
-    "evidenceKind": "publisher-declared-standard-terms",
-    "license": "MIT",
-    "reviewEvidence": {
-      "checkedOn": "2026-09-21",
-      "result": "The versioned npm archive contains no standalone complete LICENSE; existing publisher declaration and original README license sections remain preserved. Upstream authorization/copyright material is still required to close this review.",
-      "npmArchiveSha256": "810d5c86ac247ffbfab3dcdee3cef95fb830e1f5eea9674858e8dcd6de4accba",
-      "sourceRevision": "8a6152c795d8705be97166bd5167e70ac6efc67c",
-      "sourceTreeUrl": "https://api.github.com/repos/mswjs/is-node-process/git/trees/8a6152c795d8705be97166bd5167e70ac6efc67c?recursive=1",
-      "upstreamLicenseFiles": []
-    }
   },
   {
     "package": "@dukelib/sheets-wasm@0.1.21",
@@ -687,8 +540,16 @@
   },
   {
     "package": "https@1.0.0",
+    "file": "third-party/upstream/1c8c0860afa23359fef8f63744a8aa1c29f567da121bd2984400e2a8e6562896.txt",
+    "sha256": "1c8c0860afa23359fef8f63744a8aa1c29f567da121bd2984400e2a8e6562896",
+    "source": "https://registry.npmjs.org/https/1.0.0",
+    "evidenceKind": "publisher-declared-standard-terms",
     "license": "ISC",
-    "acceptedMissingNotice": "占位包：tarball 仅含 package.json（main 指向不存在的 index.js），无代码、无 README、无 LICENSE。pptxgenjs 声明依赖它但运行时不 require（实测 grep 无命中）。包内许可字段为 ISC，无可登记的完整许可文本，故按「接受缺失上游文本」登记。"
+    "reviewEvidence": {
+      "checkedOn": "2026-12-12",
+      "result": "The sole published version contains only package/package.json (sha256 30cc493ed51f008e9e1d0d0730759183294f9d1b39798032ee341dc6a17399f7). No source repository, README, LICENSE or separate copyright statement is supplied. The snapshot quotes its author and license fields, then gives the standard ISC terms from https://opensource.org/license/isc without inferring a copyright owner or year.",
+      "npmArchiveSha256": "7d6cc44a6471377a9299371e4d207cd2607bbaf7bcca1b220c8bd6831fbbe645"
+    }
   },
   {
     "package": "fontkit@2.0.4",

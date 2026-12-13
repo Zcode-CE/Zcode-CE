@@ -1,4 +1,5 @@
 import { ZCODE_OFFICIAL_PLUGIN_MARKETPLACE } from "@zcode/contracts";
+import { documentPluginAssets } from "./document-plugin-assets.js";
 
 // 内置插件的商店信息 seed（原样写入官方 marketplace.json 的条目 raw，键名与 CDN 目录
 // schema 一致：displayName_i18n / examplePrompts_i18n 等），解析复用 adapter 的
@@ -99,32 +100,6 @@ const OFFICIAL_ZCODE_GUIDE_REQUIRED_SEED_PATHS = [
 // bundled-plugins.ts:316-324），只钉 manifest 则会把「有壳没内容」的残缺插件静默发出去。
 const OFFICIAL_SKILL_CREATOR_REQUIRED_SEED_PATHS = ["skills/skill-creator/SKILL.md"] as const;
 
-/**
- * "文档类"四插件里只有 pdf 自带 Node 运行时载荷，所以它额外钉住载荷与三个入口。
- *
- * 这是**运行期闸门**：载荷缺失时 seed 拒绝写缓存并告警（bundled-plugins.ts 的
- * ZCODE_PLUGIN_SEED_INCOMPLETE），而不是让用户看到一个"已启用、但第一次调用就
- * MODULE_NOT_FOUND"的插件 —— 该失效形态已在 task-6 实测（.local/reports/office-pdf-cua/pdf/COMMIT-SHAPE.md：
- * 只有目录与 manifest 时，plugins list 就会输出 pdf@zcode-plugins-official [enabled]）。
- *
- * 载荷由打包链 stage 到 <plugin>/scripts/pdf-node/（packages/desktop/scripts/pdf-node-payload-assets.mjs），
- * pdf-build.mjs 是生成器、check_pdf.mjs 与 pdf-fonts.mjs 是技能正文直接调用的另外两个入口。
- * **不钉 lib/*.mjs 等内部实现文件**：入口缺文件会以可读错误暴露，而多钉一层会让"重命名内部文件"
- * 变成"插件静默不出现"的新失效形态。
- */
-const OFFICIAL_PDF_EXTRA_REQUIRED_SEED_PATHS = [
-  "scripts/pdf-node/fontkit.cjs",
-  "scripts/pdf-node/pdfkit.cjs",
-  "scripts/pdf-build.mjs",
-  "scripts/check_pdf.mjs",
-  "scripts/pdf-fonts.mjs",
-] as const;
-
-/** name → 该插件在通用 requiredSeedPaths 之外还必须存在的资产。 */
-const DOCUMENT_PLUGIN_EXTRA_REQUIRED_SEED_PATHS: Record<string, readonly string[]> = {
-  pdf: OFFICIAL_PDF_EXTRA_REQUIRED_SEED_PATHS,
-};
-
 const OFFICIAL_RESTORE_LEGACY_SESSIONS_REQUIRED_SEED_PATHS = [
   "commands/restore-legacy-sessions.md",
   "skills/restore-legacy-sessions/SKILL.md",
@@ -212,15 +187,15 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     // package、manifest、definition 三处版本应保持一致，避免发布内容和安装版本再次分叉。
     version: "0.5.1",
   },
-  ...(
-    [
-      ["documents", "docx", "Documents", "Word文档"],
-      ["pdf", "pdf", "PDF", "PDF"],
-      ["presentations", "pptx", "Presentations", "演示文档"],
-      ["spreadsheets", "xlsx", "Spreadsheets", "电子表格"],
-    ] as const
-  ).map(
-    ([name, skill, displayName, chineseName]): OfficialPluginDefinition => ({
+  ...documentPluginAssets.map(
+    ({
+      name,
+      skill,
+      displayName,
+      chineseName,
+      requiredSeedPaths,
+      version,
+    }): OfficialPluginDefinition => ({
       defaultEnabled: true,
       listing: {
         author: ZAI_AUTHOR,
@@ -232,18 +207,14 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
         description_i18n: { "zh-CN": `创建、编辑与审阅${chineseName}（${skill.toUpperCase()}）。` },
       },
       name,
-      requiredSeedPaths: [
-        "agents/visual-judge.md",
-        `skills/${skill}/SKILL.md`,
-        ...(DOCUMENT_PLUGIN_EXTRA_REQUIRED_SEED_PATHS[name] ?? []),
-      ],
+      requiredSeedPaths,
       rootCandidates: [
         `packages/${name}-plugin`,
         `../${name}-plugin`,
         `../../${name}-plugin`,
         `../../../${name}-plugin`,
       ],
-      version: "0.1.7",
+      version,
     }),
   ),
   {

@@ -3,11 +3,8 @@
 // 桌面打包态的 agent 运行时资产：把 agent 的 JS bundle（zcode.cjs）放进 bundled-agents/<platform>/glm，
 // 由 app 内置的 Electron Node runtime（ELECTRON_RUN_AS_NODE）执行，替代以前随包内置的独立 Node 二进制。
 //
-// 为什么这么做：
-// - agent 没有任何原生 NAPI 插件（ripgrep 是 WASM，其余纯 JS），可直接跑在 Electron 的 Node 上；
-// - Electron 41 内置 Node 24.x，与 zcode-cli 的目标运行时一致；
-// - 单平台体积从 ~180MB 降到 ~16MB，且同一份 JS 跨平台通用；
-// - app-server 命令路径不会加载 @zcode/tui，所以这里天然不打包 TUI。
+// 共用 JS 不代表原生依赖跨平台：keyring 必须随目标平台装配，搜索工具单独准备。
+// app-server 路径不加载 @zcode/tui。
 //
 // 远端（SSH/WSL/Docker）没有 Electron，仍走 prepare:remote-assets 的原生二进制，互不影响。
 
@@ -21,12 +18,12 @@ import { stageOfficeNodePayloads as stageOfficeNodePayloadsIntoGlm } from "./off
 import { stagePdfNodePayloads as stagePdfNodePayloadsIntoGlm } from "./pdf-node-payload-assets.mjs";
 import { stageKoffiIntoBundledAgents } from "./koffi-package-assets.mjs";
 import { stageAgentBundle } from "./stage-agent-bundle.mjs";
+import { documentPluginAssets } from "../../../apps/zcode-cli/packages/bootstrap/src/app/document-plugin-assets.ts";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const desktopRoot = resolve(scriptDir, "..");
 const repoRoot = resolve(desktopRoot, "..", "..");
 const cliBundlePath = resolve(repoRoot, "apps/zcode-cli/packages/cli/dist/zcode.cjs");
-const adaptersRoot = resolve(repoRoot, "apps/zcode-cli/packages/adapters");
 const pnpmRunEnv = {
   ...process.env,
   // pnpm 11 会在 apps/zcode-cli 子 workspace 执行 run 前触发 install；
@@ -92,22 +89,6 @@ const browserUseRequiredRuntimePaths = [
   "skills/control-browser/SKILL.md",
   "skills/web-gui-tester/SKILL.md",
 ];
-// Office 三个插件：纯资源包（skills/*/SKILL.md + scripts/check_office.py + agents/visual-judge.md），
-// 没有任何构建产物，所以 requiresRuntime 为 false，且**不设** runtimeBuildScript
-// —— 设了会让 buildOfficialPluginRuntimes() 去跑一个不存在的构建脚本。
-//
-// 为什么必须在这里出现：这三个插件此前完全没进任何 staging 清单，打包后
-// resources/glm/packages 下不存在对应目录，filesystem seed 的三处 candidate 全部落空，
-// 发行版用户拿不到 Office 能力（症状是「官方市场里有 Documents 插件、点进去却是空的」）。
-// 权威归属见 bootstrap/official-plugin-definitions.ts（那里早已标了 defaultEnabled: true
-// 和 requiredSeedPaths，只是没人把它反查到 staging 清单上）。
-// 单列成表而不是复制三份字面量：三份平行清单各自手写正是本次漏加的同型根因
-// （见上方常量注释里踩过的先例）；配套回归测试见 documents-plugin/test/。
-const officePluginPackages = [
-  { name: "documents", skill: "docx" },
-  { name: "presentations", skill: "pptx" },
-  { name: "spreadsheets", skill: "xlsx" },
-];
 // 纯内容型官方插件：只有 commands/skills，无 MCP server、无编译产物。
 //
 // 为什么必须有这四条：仓库早就按「它们存在」写好了装配，包却从未被搬进来 ——
@@ -152,16 +133,6 @@ const contentPluginPackages = [
       "skills/restore-legacy-sessions/scripts/restore-conversation.mjs",
       "skills/restore-legacy-sessions/scripts/scan-legacy-sessions.mjs",
     ],
-  },
-];
-// pdf 插件：内容（技能/生成器/校验器/字体助手）+ 单独的 Node 载荷（pdfkit/fontkit bundle）。
-// 载荷由 stagePdfNodePayloads() 在 stageOfficialPlugins() **之后**落盘，所以这里只钉源码树里
-// 已存在的资产；载荷路径钉在 bootstrap/official-plugin-definitions.ts 的 requiredSeedPaths 上
-// —— 那一条是运行期闸门（缺载荷就不注册，见 .local/reports/office-pdf-cua/pdf/COMMIT-SHAPE.md）。
-const pdfPluginPackages = [
-  {
-    name: "pdf",
-    requiredSeedPaths: ["agents/visual-judge.md", "scripts/pdf-build.mjs", "skills/pdf/SKILL.md"],
   },
 ];
 const officialPluginPackages = [
@@ -209,25 +180,13 @@ const officialPluginPackages = [
     stagedPath: "packages/zcode-cua-plugin",
   },
 
-  ...officePluginPackages.map(({ name, skill }) => ({
-    packageName: `@zcode/${name}-plugin`,
-    relativePath: `apps/zcode-cli/packages/${name}-plugin`,
-    requiresRuntime: false,
-    // 与 official-plugin-definitions.ts 的 requiredSeedPaths 一致：缺失时 stageOfficialPlugins()
-    // 直接抛错，而不是静默产出一个没有 skill 正文的残缺插件。
-    requiredSeedPaths: ["agents/visual-judge.md", `skills/${skill}/SKILL.md`],
-    stagedPath: `packages/${name}-plugin`,
-  })),
-
-  ...contentPluginPackages.map(({ name, requiredSeedPaths }) => ({
-    packageName: `@zcode/${name}-plugin`,
-    relativePath: `apps/zcode-cli/packages/${name}-plugin`,
-    requiresRuntime: false,
-    requiredSeedPaths,
-    stagedPath: `packages/${name}-plugin`,
-  })),
-
-  ...pdfPluginPackages.map(({ name, requiredSeedPaths }) => ({
+  ...[
+    ...contentPluginPackages,
+    ...documentPluginAssets.map(({ name, sourcePaths }) => ({
+      name,
+      requiredSeedPaths: sourcePaths,
+    })),
+  ].map(({ name, requiredSeedPaths }) => ({
     packageName: `@zcode/${name}-plugin`,
     relativePath: `apps/zcode-cli/packages/${name}-plugin`,
     requiresRuntime: false,

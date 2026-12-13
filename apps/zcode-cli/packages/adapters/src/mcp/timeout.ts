@@ -1,3 +1,30 @@
+import type { McpConnectOptions, McpServerStatus } from "@zcode/contracts";
+
+// 授权预算和取消只约束当前等待者。尤其不能让连接池缓存首个会话超时时的 connecting 快照。
+export async function waitForMcpConnection(
+  connecting: Promise<McpServerStatus>,
+  { signal, oauthAuthorizationTimeoutMs }: McpConnectOptions,
+  snapshot: () => McpServerStatus | Promise<McpServerStatus>,
+): Promise<McpServerStatus> {
+  if (!signal && oauthAuthorizationTimeoutMs === undefined) return connecting;
+  const waiter = Promise.withResolvers<McpServerStatus>();
+  const cancel = () => waiter.reject(signal?.reason);
+  const timer =
+    oauthAuthorizationTimeoutMs === undefined
+      ? undefined
+      : setTimeout(() => waiter.resolve(snapshot()), oauthAuthorizationTimeoutMs);
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    const status = await Promise.race([connecting, waiter.promise]);
+    signal?.throwIfAborted();
+    return status;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
 export class McpTimeoutError extends Error {
   constructor(message: string) {
     super(message);

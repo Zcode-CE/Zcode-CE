@@ -17,7 +17,6 @@ import type { AccountProviderConfigSnapshot } from "@zcode/provider";
 import {
   zcodeProtocolErrorCodes,
   type DangerousCommandPolicy,
-  type ZCodeAutomationBotDeliveryTarget,
   type ZCodeDeliveryKind,
   type ModelSelection,
   type ZCodeModelContextBudgetStrategy,
@@ -112,6 +111,8 @@ export interface ZCodeProtocolSessionRecord {
   unsubscribe?: () => void;
   updatedAt: number;
   workspace: ZCodeWorkspaceRef;
+  /** 项目引用用于路由；执行根可能是该项目下已验证的工作树。 */
+  executionDirectory?: string;
   activeAbortController?: AbortController;
   /** background runner 释放 ready lock 后，持久化/snapshot/broadcast 尚未完成的引用计数。 */
   residencyFinalizationCount?: number;
@@ -119,8 +120,6 @@ export interface ZCodeProtocolSessionRecord {
   activeAutomationId?: string;
   /** 当前正在执行的闲时派发 turn；只在 turn 运行期间存在，禁止递归 OffPeakCreate。 */
   activeOffPeakTaskId?: string;
-  /** 当前 Bot 入站 turn 的稳定回推地址；只允许 CronCreate 在本轮读取。 */
-  activeBotDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
   restoreWarning?: { message: string; type: string };
   /** 冷恢复候选只供初始投影；新的选模事件立即清除，不能替代 Runtime 执行绑定。 */
   restoredModelSelection?: ModelSelection;
@@ -159,6 +158,8 @@ export interface ZCodeProtocolAgentServerContext {
   // 单 CLI resident session 池。冷恢复入口经 waitForDeactivation 等待旧 app.close 收尾，
   // 协议请求则持有 operation lease，禁止异步 handler 与容量回收交错。
   sessionResidentPool?: SessionResidentPool;
+  /** 冷恢复和显式关闭共享同一生命周期闸门；等待者必须自行重新核对工作区。 */
+  sessionTransitions?: Map<string, Promise<void>>;
   sessions: Map<string, ZCodeProtocolSessionRecord>;
   notify(notification: ZCodeProtocolNotification): void;
   requestClient<T>(

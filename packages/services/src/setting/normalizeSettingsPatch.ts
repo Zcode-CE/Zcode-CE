@@ -1,4 +1,55 @@
-import type { AppSettings } from "@zcode/shared";
+import {
+  mergeWorkspaceAdditionalDirectories,
+  mergeWorkspaceDisplayNames,
+  type AppSettings,
+  type appSettingsPatchSchema,
+} from "@zcode/shared";
+
+/** 只合并提交的工作区；false 和空任务 ID 分别表示撤销隐藏和清空活动任务。 */
+function mergeWorkspacePreferences<T extends boolean | string>(
+  current: Record<string, T> | undefined,
+  patch: Record<string, T>,
+) {
+  const merged = { ...current };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value) merged[key] = value;
+    else delete merged[key];
+  }
+  return Object.keys(merged).length ? merged : undefined;
+}
+
+/** 设置文件持锁读取后合并同一基线，防止别的客户端更新不同工作区时互相覆盖。 */
+export function mergeSettingsPatch(
+  current: AppSettings,
+  patch: ReturnType<typeof appSettingsPatchSchema.parse>,
+) {
+  const merged = { ...current, ...patch };
+  if (patch.workspaceAdditionalDirectories) {
+    merged.workspaceAdditionalDirectories = mergeWorkspaceAdditionalDirectories(
+      current.workspaceAdditionalDirectories,
+      patch.workspaceAdditionalDirectories,
+    );
+  }
+  if (patch.workspaceDisplayNames) {
+    merged.workspaceDisplayNames = mergeWorkspaceDisplayNames(
+      current.workspaceDisplayNames,
+      patch.workspaceDisplayNames,
+    );
+  }
+  if (patch.hiddenWorkspaceKeys) {
+    merged.hiddenWorkspaceKeys = mergeWorkspacePreferences(
+      current.hiddenWorkspaceKeys,
+      patch.hiddenWorkspaceKeys,
+    );
+  }
+  if (patch.lastActiveTaskByWorkspace) {
+    merged.lastActiveTaskByWorkspace = mergeWorkspacePreferences(
+      current.lastActiveTaskByWorkspace,
+      patch.lastActiveTaskByWorkspace,
+    );
+  }
+  return merged;
+}
 
 export function normalizeSettingsPatch(patch: Partial<AppSettings>): Partial<AppSettings> {
   const normalizedPatch = { ...patch };

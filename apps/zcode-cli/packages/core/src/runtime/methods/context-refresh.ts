@@ -1,7 +1,10 @@
 // Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入 prompt 快照（system 字节稳定）。
 import { countContextPrefixMessages } from "../deps.js";
 import type { Model } from "../deps.js";
-import type { RuntimeMessageEntry } from "../../agent/message-history.js";
+import {
+  systemReminderAttachmentEntry,
+  type RuntimeMessageEntry,
+} from "../../agent/message-history.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { promptSnapshotFor } from "../helpers/prompt-snapshot.js";
 import { buildContextHistoryEntries } from "./context-history-entries.js";
@@ -44,6 +47,14 @@ export function rebuildContextPrefix(
   const contextEntries: RuntimeMessageEntry[] = snapshot
     ? snapshot.system.map((message) => ({ message: structuredClone(message) }))
     : buildContextHistoryEntries(effectiveContextResult);
+  // 快照仅保存 system。skills_listing 是可重建的请求前缀，不是已提交对话：
+  // 只复用 system 会令第二轮起列表消失，照搬旧列表又会继续公布已删除的技能。
+  if (snapshot) {
+    const skills = effectiveContextResult.metaUserAttachments.find(
+      ({ source }) => source === "skills_listing",
+    );
+    if (skills) contextEntries.push(systemReminderAttachmentEntry(skills.source, skills.content));
+  }
   const canonicalEntries = runtime.messageHistory.borrowReadOnlyRuntimeEntries();
   const canonicalConversationEntries = canonicalEntries.slice(
     countContextPrefixMessages(canonicalEntries),

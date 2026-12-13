@@ -174,16 +174,17 @@ function checkPdf(inputPath, options) {
     else add("contains", "fail", "text layer does not contain " + JSON.stringify(needle));
   }
 
-  if (options.textFile) {
-    const source = readFileSync(options.textFile, "utf8");
-    const needed = [...new Set([...source].filter((char) => char.codePointAt(0) > 0x7f))];
-    const present = new Set([...text]);
-    const missing = needed.filter((char) => !present.has(char));
+  if (options.sourceText !== undefined || options.textFile) {
+    const source = options.sourceText ?? readFileSync(options.textFile, "utf8");
+    const needed = new Set();
+    for (const char of source) if (char.codePointAt(0) > 0x7f) needed.add(char);
+    const present = new Set(text);
+    const missing = [...needed].filter((char) => !present.has(char));
     if (missing.length === 0)
       add(
         "glyphs",
         "pass",
-        needed.length + " distinct non-ASCII code point(s) present in the text layer",
+        needed.size + " distinct non-ASCII code point(s) present in the text layer",
       );
     else
       add(
@@ -191,7 +192,7 @@ function checkPdf(inputPath, options) {
         "fail",
         missing.length +
           "/" +
-          needed.length +
+          needed.size +
           " source code point(s) missing from the text layer, e.g. " +
           JSON.stringify(missing.slice(0, 12).join("")),
       );

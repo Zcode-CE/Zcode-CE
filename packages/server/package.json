@@ -10,14 +10,14 @@
   },
   "scripts": {
     "dev": "tsup --watch --onSuccess 'node dist/entry-http.js'",
-    "build": "tsup && pnpm run build:remote",
+    "build": "pnpm run build:http && pnpm run build:remote",
+    "build:http": "tsup",
     "build:remote": "tsx build-remote.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix"
   },
   "dependencies": {
-    "@hono/node-server": "^1.19.11",
-    "@hono/node-ws": "^1.3.0",
+    "@hono/node-server": "^2.1.11",
     "@lydell/node-pty-darwin-arm64": "1.2.0-beta.10",
     "@lydell/node-pty-darwin-x64": "1.2.0-beta.10",
     "@lydell/node-pty-linux-arm64": "1.2.0-beta.10",

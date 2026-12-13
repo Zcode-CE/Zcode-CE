@@ -21,7 +21,7 @@ export interface SystemCredentialCipher extends CredentialCipher {
    * 系统条目按凭据文件路径区分，切换数据存储路径只复制 credentials.json 与
    * credential-source；新根没有条目，来源又固定为 os，启动后既解不开原凭据也不能生成
    * 新密钥（ZCT-2120723935487688704）。由密钥 owner 把同一把密钥登记到目标路径即可。
-   * 目标条目已满足时不加载本目录密钥；目标已登记另一把密钥时拒绝覆盖。
+   * 常规恢复时目标条目已满足则不加载本目录密钥；停写迁移校验要求与实际源密钥一致。
    * `targetKeyStore` 只供测试替换目标条目。
    */
   shareKeyWithCopiedCredentials(
@@ -51,6 +51,8 @@ export interface SystemCredentialCipherOptions {
    * ——容器重建会静默丢密钥，用户表现为「身份无故消失」，拒绝就绪至少可诊断。
    */
   allowKeyCreation?: boolean;
+  /** 停写后的数据迁移及离线维护：隔离缓存，不创建密钥或补写标记。 */
+  verifyCopy?: boolean;
   /** 回退到私有 credential-secret 时回调一次；不接收密钥、路径或凭据值。 */
   onFallback?(): void;
 }

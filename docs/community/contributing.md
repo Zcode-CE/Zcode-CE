@@ -4,15 +4,7 @@
 
 ## 提交前
 
-```bash
-pnpm typecheck
-pnpm lint
-pnpm test
-pnpm fmt:check
-pnpm architecture:check --changed
-```
-
-涉及 desktop main/renderer 改动时，额外跑 `bash scripts/desktop-typecheck-baseline.sh diff`。`pnpm typecheck` 的工程列表**不含**这两个子工程（见[与上游的差异](../development/upstream-diff.md) 的技术债 #2）；它们有既有的类型错误，所以用基线脚本做**增量**判断：只关心「有没有新增」，不要求清零存量。
+开发时先跑改动和调用方的用例，推送前执行 `pnpm verify:pre-push`。工作区类型检查覆盖桌面 main、renderer、scheduler、preload 和 host；CLI 子树由 `pnpm typecheck:cli` 单独检查。环境与分包测试见[本地开发](../development/local-setup.md)。
 
 ## 代码规范
 

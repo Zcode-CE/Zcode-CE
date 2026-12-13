@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
-import type { IWorkspaceRegistryService } from "@zcode/services";
-import type { WorkspaceRegistryEntry, WorkspaceRegistryListResult } from "@zcode/shared";
+import type { IBroadcastService, IWorkspaceRegistryService } from "@zcode/services";
+import {
+  WORKSPACE_REGISTRY_CHANGED_BROADCAST_CHANNEL,
+  type WorkspaceRegistryEntry,
+  type WorkspaceRegistryListResult,
+} from "@zcode/shared";
 import { logger } from "@/logger.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { invalidateWorkspaceSettings } from "@/hooks/useSettingService.js";
 
 /**
  * 工作区注册表消费面（M1.4）——侧栏枚举的唯一来源。
@@ -23,6 +28,8 @@ export interface WorkspaceRegistryView {
   status: WorkspaceRegistryStatus;
   /** 注册表全集（「显示全部」用）。 */
   entries: readonly WorkspaceRegistryEntry[];
+  /** 已打开但不应以「未登记」为由补回侧栏的标签键。 */
+  hiddenKeys: readonly string[];
   /** 默认视图 = 最近活跃窗口 ∪ 置顶（服务端计算）。 */
   defaultView: readonly WorkspaceRegistryEntry[];
   /** 服务端本次使用的活跃窗口天数；未就绪时为 0。 */
@@ -37,6 +44,7 @@ export interface WorkspaceRegistryView {
 const IDLE_VIEW: Omit<WorkspaceRegistryView, "reload"> = {
   status: "idle",
   entries: [],
+  hiddenKeys: [],
   defaultView: [],
   windowDays: 0,
   generatedAt: 0,
@@ -62,8 +70,20 @@ function getSnapshot(): Omit<WorkspaceRegistryView, "reload"> {
   return snapshot;
 }
 
-/** 单飞：同一时刻只允许一条注册表 RPC 在途，避免重连抖动打出多份请求。 */
-let inFlight: { signature: string; promise: Promise<void> } | null = null;
+/** 相同连接和请求参数只读一次。换连接或收到失效通知后旧响应不能提交。 */
+let inFlight: {
+  service: IWorkspaceRegistryService;
+  signature: string;
+  promise: Promise<void>;
+} | null = null;
+
+interface RegistrySubscription {
+  service: IWorkspaceRegistryService;
+  broadcast: IBroadcastService;
+  subscribers: number;
+  dispose(): void;
+}
+let subscription: RegistrySubscription | null = null;
 
 /** 测试与登出清理用：把模块级缓存恢复到初始态。 */
 export function resetWorkspaceRegistryCache(): void {
@@ -84,31 +104,31 @@ export function loadWorkspaceRegistry(params: {
   pinnedKeys: readonly string[];
 }): Promise<void> {
   const signature = pinnedSignature(params.pinnedKeys);
-  if (inFlight?.signature === signature) {
+  if (inFlight?.signature === signature && inFlight.service === params.service) {
     return inFlight.promise;
   }
   const { service } = params;
   if (!service) {
+    inFlight = null;
     publish({
-      ...IDLE_VIEW,
+      ...snapshot,
       status: "unavailable",
       errorMessage: "workspace-registry service unavailable",
     });
     return Promise.resolve();
   }
-  publish(
-    snapshot.status === "ready"
-      ? { ...snapshot, status: "loading" }
-      : { ...IDLE_VIEW, status: "loading" },
-  );
+  publish({ ...snapshot, status: "loading", errorMessage: null });
   const promise = service
     .listWorkspaceRegistry(
       params.pinnedKeys.length > 0 ? { pinnedKeys: [...params.pinnedKeys] } : undefined,
     )
     .then((result: WorkspaceRegistryListResult) => {
+      // 移除之后可能先收到新快照，再收到旧连接中仍含该目录的枚举结果。
+      if (inFlight?.promise !== promise) return;
       publish({
         status: "ready",
         entries: result.entries,
+        hiddenKeys: result.hiddenKeys ?? [],
         defaultView: result.defaultView,
         windowDays: result.windowDays,
         generatedAt: result.generatedAt,
@@ -116,6 +136,7 @@ export function loadWorkspaceRegistry(params: {
       });
     })
     .catch((error: unknown) => {
+      if (inFlight?.promise !== promise) return;
       // 失败不得把已拿到的列表清空：那是「会话看起来丢了」的同一种观感。
       const message = error instanceof Error ? error.message : String(error);
       logger.warn("[useWorkspaceRegistry] 读取工作区注册表失败", message);
@@ -124,7 +145,7 @@ export function loadWorkspaceRegistry(params: {
     .finally(() => {
       if (inFlight?.promise === promise) inFlight = null;
     });
-  inFlight = { signature, promise };
+  inFlight = { service, signature, promise };
   return promise;
 }
 
@@ -133,22 +154,49 @@ export function useWorkspaceRegistry(params?: {
   pinnedKeys?: readonly string[];
 }): WorkspaceRegistryView {
   const baseServices = useBaseWorkspaceServices();
-  const service = baseServices.workspaceRegistryService;
+  const { workspaceRegistryService: service, broadcastService, settingService } = baseServices;
   const pinnedKeys = params?.pinnedKeys ?? EMPTY_PINNED_KEYS;
   const signature = pinnedSignature(pinnedKeys);
   const view = useSyncExternalStore(subscribe, getSnapshot);
 
-  useEffect(() => {
-    // service 换代（web 断线重连会换一份 RPC proxy）必须重新拉取，否则重连后列表会停在旧快照。
+  const reload = useCallback(() => {
+    if (subscription?.service !== service) return;
+    inFlight = null;
     void loadWorkspaceRegistry({ service, pinnedKeys });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- pinnedKeys 按值签名比较，数组身份每帧都在换。
   }, [service, signature]);
 
-  const reload = useCallback(() => {
-    // 强制重拉：清掉在途单飞记录后立即发起。
-    inFlight = null;
+  useEffect(() => {
+    // 侧栏和设置共用快照，也只保留一份广播订阅。先听再读，避免在首次读取期间漏掉一次移除。
+    if (
+      service &&
+      (subscription?.service !== service || subscription.broadcast !== broadcastService)
+    ) {
+      const listener = broadcastService.onMessage((message) => {
+        if (message.channel !== WORKSPACE_REGISTRY_CHANGED_BROADCAST_CHANNEL) return;
+        reload();
+        invalidateWorkspaceSettings(settingService);
+      });
+      subscription = {
+        service,
+        broadcast: broadcastService,
+        subscribers: 0,
+        dispose: () => listener.dispose(),
+      };
+    }
+    const current = subscription;
+    if (current) current.subscribers++;
     void loadWorkspaceRegistry({ service, pinnedKeys });
-  }, [service, pinnedKeys]);
+    return () => {
+      if (!current || --current.subscribers !== 0) return;
+      current.dispose();
+      if (subscription === current) {
+        subscription = null;
+        inFlight = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- pinnedKeys 按值签名比较。
+  }, [broadcastService, reload, service, settingService, signature]);
 
   return useMemo(() => ({ ...view, reload }), [reload, view]);
 }

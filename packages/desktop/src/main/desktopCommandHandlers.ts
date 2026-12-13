@@ -78,55 +78,9 @@ function showMessageBoxWithOptionalParent(
     ? dialog.showMessageBox(parentWindow, options)
     : dialog.showMessageBox(options);
 }
-async function clearAllDataAndRelaunch(options: {
-  credentialsDir: string;
-  logger: {
-    info: (...args: unknown[]) => void;
-    error: (...args: unknown[]) => void;
-  };
-}) {
-  const { response } = await dialog.showMessageBox({
-    type: "warning",
-    buttons: ["Cancel", "Clear All"],
-    defaultId: 0,
-    cancelId: 0,
-    title: "Clear All Data",
-    message: "确定要清除所有数据吗？",
-    detail:
-      "将删除 ~/.zcode/v2（配置、凭据、日志）和浏览器缓存（localStorage）。操作不可恢复，清除后应用将自动重启。",
-  });
-  if (response !== 1) {
-    return;
-  }
-
-  const { rm } = await import("node:fs/promises");
-  try {
-    await rm(options.credentialsDir, { recursive: true, force: true });
-    options.logger.info("[clear-all-data] deleted ~/.zcode/v2");
-  } catch (error) {
-    options.logger.error("[clear-all-data] failed to delete ~/.zcode/v2:", error);
-  }
-
-  for (const win of BrowserWindow.getAllWindows()) {
-    try {
-      await win.webContents.executeJavaScript("localStorage.clear()");
-    } catch {
-      // 窗口可能已经销毁，忽略
-    }
-  }
-
-  try {
-    const session = BrowserWindow.getAllWindows()[0]?.webContents.session;
-    if (session) {
-      await session.clearStorageData();
-      options.logger.info("[clear-all-data] cleared session storage data");
-    }
-  } catch (error) {
-    options.logger.error("[clear-all-data] failed to clear session data:", error);
-  }
-
-  app.relaunch();
-  app.exit(0);
+export async function clearAppSessions() {
+  await session.defaultSession.clearStorageData();
+  await session.fromPartition(CODING_PLAN_WEBVIEW_PARTITION).clearStorageData();
 }
 
 export async function clearCodingPlanWebviewStorage(options: {
@@ -494,7 +448,7 @@ export async function executeDesktopCommand(options: {
     ): Promise<void>;
   };
   zcodeEndpointEnvBaseOrigin?: string | null;
-  credentialsDir: string;
+  onClearData: () => Promise<void>;
   currentApplicationLocale: Locale;
 }) {
   const targetWindow = resolveTargetWindow(options.senderWindow);
@@ -673,12 +627,7 @@ export async function executeDesktopCommand(options: {
       });
       return;
     case DesktopCommandIds.ClearAllData:
-      await clearCodingPlanWebviewStorage({ logger: options.logger });
-      await clearAllDataAndRelaunch({
-        credentialsDir: options.credentialsDir,
-        logger: options.logger,
-      });
-      return;
+      return options.onClearData();
     case DesktopCommandIds.ClearCodingPlanWebviewStorage:
       await clearCodingPlanWebviewStorage({ logger: options.logger });
       return;

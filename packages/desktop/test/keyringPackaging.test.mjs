@@ -10,7 +10,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
+import keyring from "@napi-rs/keyring/package.json" with { type: "json" };
 import test, { after } from "node:test";
 import {
   createDesktopNativePackagePrunePatterns,
@@ -25,17 +26,6 @@ import {
   verifyStagedKeyring,
 } from "../scripts/keyring-package-assets.mjs";
 import { stageAgentBundle } from "../scripts/stage-agent-bundle.mjs";
-
-/**
- * 系统凭据库原生模块（@napi-rs/keyring）的打包护栏。
- *
- * 为什么必须钉住：这个模块的回归形态不是报错，而是「装出来的包才失败」——
- * 主包或目标平台变体漏进产物时，运行时只会 import 失败并静默回退到私有文件密钥，
- * 构建全程绿灯；非目标平台变体进了产物则白占几 MiB，还可能被运行时解析到。
- * 所以策略、prune、agent 树暂存与出包校验各自都要有断言。
- *
- * 运行：cd packages/desktop && node --import tsx --test test/keyringPackaging.test.mjs
- */
 
 const desktopRoot = resolve(import.meta.dirname, "..");
 const repoRoot = resolve(desktopRoot, "..", "..");
@@ -142,24 +132,24 @@ test("策略：.node 仍作为 packed payload 留在 asar 时由通用 unpack �
   );
 });
 
-test("prune：只裁掉非目标平台变体，主包与目标变体保留", () => {
-  const patterns = createDesktopNativePackagePrunePatterns(TARGET);
-  const keyringPatterns = patterns.filter((pattern) => pattern.includes("@napi-rs/keyring-"));
-  const prunedSuffixes = keyringPatterns
-    .map((pattern) => /@napi-rs\/keyring-(.+)\/\*\*$/.exec(pattern)?.[1])
-    .sort();
-  const expectedSuffixes = OTHER_DESKTOP_PLATFORMS.map(resolveKeyringVariantSuffix).sort();
-  assert.deepEqual(prunedSuffixes, expectedSuffixes);
-  assert.ok(
-    !keyringPatterns.some((pattern) =>
-      pattern.includes(`keyring-${resolveKeyringVariantSuffix(TARGET)}/`),
-    ),
-    "目标平台变体不得被 prune",
-  );
-  assert.ok(
-    !keyringPatterns.some((pattern) => pattern.endsWith("@napi-rs/keyring/**")),
-    "主包不得被 prune（惰性 import 的入口就在它里面）",
-  );
+test("裁剪和依赖补齐都只保留主包及目标变体，包括宿主安装了 musl 的情况", () => {
+  const modules = [keyring.name, ...Object.keys(keyring.optionalDependencies)];
+  for (const target of [TARGET, ...OTHER_DESKTOP_PLATFORMS]) {
+    const expected = [keyring.name, keyringPlatformPackageName(target)];
+    const patterns = createDesktopNativePackagePrunePatterns(target);
+    const kept = modules.filter(
+      (name) =>
+        !patterns.some((pattern) =>
+          posix.matchesGlob(`node_modules/${name}/package.json`, pattern.slice(1)),
+        ),
+    );
+    assert.deepEqual(kept, expected, target);
+    assert.deepEqual(
+      modules.filter((name) => !isRuntimeModuleOutsideTargetPlatform(name, target)),
+      expected,
+      target,
+    );
+  }
 });
 
 test("变体后缀：6 个桌面平台与 npm 平台包名一一对应", () => {
@@ -179,36 +169,20 @@ test("变体后缀：6 个桌面平台与 npm 平台包名一一对应", () => {
   assert.throws(() => resolveKeyringVariantSuffix("linux-ia32"), /不支持/);
 });
 
-test("闭包过滤：必需依赖闭包里只留目标平台变体", () => {
-  const modules = [
-    "@napi-rs/keyring",
-    ...OTHER_DESKTOP_PLATFORMS.map((platformKey) => keyringPlatformPackageName(platformKey)),
-    TARGET_VARIANT,
-  ];
-  const kept = modules.filter(
-    (moduleName) => !isRuntimeModuleOutsideTargetPlatform(moduleName, TARGET),
-  );
-  assert.deepEqual(kept.sort(), ["@napi-rs/keyring", TARGET_VARIANT].sort());
-});
-
-test("跨目标暂存：三个非宿主平台的 keyring 都落进 agent 树", (t) => {
-  for (const platformKey of ["win32-x64", "darwin-arm64", "linux-arm64"]) {
-    const glmDir = join(createTempDir("keyring-stage-"), "glm");
-    let staged;
-    try {
-      staged = stageKeyringIntoBundledAgents({
-        lookupRoots: [repoRoot, desktopRoot],
-        glmDir,
-        targetPlatformKey: platformKey,
-      });
-    } catch (error) {
-      // 安装机若没有装该平台变体（supportedArchitectures 被改窄），这里跳过而不是误判失败；
-      // CI 的安装配置覆盖 darwin/linux/win32 三平台，所以正式流水线上会真的跑。
-      t.diagnostic(
-        `跳过 ${platformKey}：${error instanceof Error ? error.message : String(error)}`,
-      );
-      continue;
-    }
+test("各目标平台暂存后可从 resources/glm 加载匹配的 keyring 文件", () => {
+  for (const platformKey of [TARGET, ...OTHER_DESKTOP_PLATFORMS]) {
+    const resourcesDir = createTempDir("keyring-stage-");
+    const glmDir = join(resourcesDir, "glm");
+    const staged = stageKeyringIntoBundledAgents({
+      lookupRoots: [repoRoot, desktopRoot],
+      glmDir,
+      targetPlatformKey: platformKey,
+    });
+    assert.deepEqual(
+      verifyStagedKeyring({ resourcesDir, targetPlatformKey: platformKey }),
+      [],
+      platformKey,
+    );
     const scopeDir = join(glmDir, "node_modules", "@napi-rs");
     assert.ok(existsSync(join(scopeDir, "keyring", "index.js")), `${platformKey} 缺主包`);
     assert.ok(existsSync(staged.nativePath), `${platformKey} 缺原生二进制`);
@@ -286,27 +260,4 @@ test("出包校验：resources/glm 下缺 .node 或缺主包都要报告", () =>
   rmSync(join(glmDir, "node_modules/@napi-rs/keyring"), { recursive: true, force: true });
   const missingMain = verifyStagedKeyring({ resourcesDir, targetPlatformKey: TARGET });
   assert.ok(missingMain.some((line) => line.includes("@napi-rs/keyring/index.js")));
-});
-
-test("出包校验：三平台 resources 树都能通过（校验按目标变体取名）", (t) => {
-  for (const platformKey of ["win32-x64", "darwin-arm64", "linux-arm64"]) {
-    const resourcesDir = createTempDir("keyring-resources-matrix-");
-    try {
-      stageKeyringIntoBundledAgents({
-        lookupRoots: [repoRoot, desktopRoot],
-        glmDir: join(resourcesDir, "glm"),
-        targetPlatformKey: platformKey,
-      });
-    } catch (error) {
-      t.diagnostic(
-        `跳过 ${platformKey}：${error instanceof Error ? error.message : String(error)}`,
-      );
-      continue;
-    }
-    assert.deepEqual(
-      verifyStagedKeyring({ resourcesDir, targetPlatformKey: platformKey }),
-      [],
-      platformKey,
-    );
-  }
 });

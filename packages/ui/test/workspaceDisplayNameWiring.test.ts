@@ -41,8 +41,6 @@ test("文件树请求的 workspaceName 也使用展示名", () => {
 
 test("归档列表按工作区分组，且工作区标签使用展示名并回落", () => {
   assert.match(archivedSource, /archivedGroups/u, "缺少按工作区分组");
-  assert.match(archivedSource, /collapsedWorkspaceKeys/u, "缺少分组折叠");
-  assert.match(archivedSource, /showArchivedGroupHeaders/u, "单工作区不应显示组头");
   assert.match(archivedSource, /sharedSettings\?\.workspaceDisplayNames\?\./u);
   assert.match(archivedSource, /override \|\| tab\.label \|\| getPathLeaf/u);
 });

@@ -79,12 +79,7 @@ export interface IClientRouter<TContext = string> {
 // ============================================================================
 
 /**
- * IPCServer 是整个通信架构中的"大脑"。
- *
- * 它同时是：
- * - IChannelServer: 注册 channel 供客户端调用
- * - IRoutingChannelClient: 可以反向调用客户端的 channel（通过 Router 选择目标）
- * - IConnectionHub: 暴露所有活跃连接，支持连接增删事件
+ * IPCServer 注册服务端 channel，并按路由或过滤条件反向访问客户端 channel。
  *
  * 工作流程：
  * 1. 监听 onDidClientConnect 事件
@@ -152,36 +147,23 @@ export class IPCServer<TContext = string>
    *
    * 当有多个客户端时，需要 router 或 filter 来选择目标：
    * - router: 实现 IClientRouter 接口，自定义路由逻辑
-   * - filter: 简单的过滤函数，随机选一个匹配的客户端
+   * - filter: 调用选择首个匹配的客户端，事件聚合所有匹配的客户端
    */
   getChannel<T extends IChannel>(
     channelName: string,
     routerOrFilter: IClientRouter<TContext> | ((client: Client<TContext>) => boolean),
   ): T {
-    const that = this;
-    const isFilter = typeof routerOrFilter === "function";
-
     return {
-      call(command: string, arg?: any, cancellationToken?: CancellationToken): Promise<any> {
+      call: (command: string, arg?: unknown, cancellationToken?: CancellationToken) => {
         let connectionPromise: Promise<Client<TContext>>;
 
-        if (isFilter) {
-          const match = that.connections.find(routerOrFilter as (c: Client<TContext>) => boolean);
+        if (typeof routerOrFilter === "function") {
+          const match = this.connections.find(routerOrFilter);
           connectionPromise = match
             ? Promise.resolve(match)
-            : Event.toPromise(
-                Event.filter(
-                  that.onDidAddConnection,
-                  routerOrFilter as (c: Client<TContext>) => boolean,
-                ),
-              );
+            : Event.toPromise(Event.filter(this.onDidAddConnection, routerOrFilter));
         } else {
-          connectionPromise = (routerOrFilter as IClientRouter<TContext>).routeCall(
-            that,
-            command,
-            arg,
-            cancellationToken,
-          );
+          connectionPromise = routerOrFilter.routeCall(this, command, arg, cancellationToken);
         }
 
         const channelPromise = connectionPromise.then((c) =>
@@ -190,18 +172,13 @@ export class IPCServer<TContext = string>
 
         return getDelayedChannel(channelPromise).call(command, arg, cancellationToken);
       },
-      listen(event: string, arg?: any): Event<any> {
-        if (isFilter) {
-          return that.getMulticastEvent(
-            channelName,
-            routerOrFilter as (c: Client<TContext>) => boolean,
-            event,
-            arg,
-          );
+      listen: (event: string, arg?: unknown) => {
+        if (typeof routerOrFilter === "function") {
+          return this.getMulticastEvent(channelName, routerOrFilter, event, arg);
         }
 
-        const channelPromise = (routerOrFilter as IClientRouter<TContext>)
-          .routeEvent(that, event, arg)
+        const channelPromise = routerOrFilter
+          .routeEvent(this, event, arg)
           .then((c) => (c as Connection<TContext>).channelClient.getChannel(channelName));
 
         return getDelayedChannel(channelPromise).listen(event, arg);
@@ -216,7 +193,6 @@ export class IPCServer<TContext = string>
     eventName: string,
     arg: any,
   ): Event<T> {
-    const that = this;
     let disposables: DisposableStore | undefined;
 
     const emitter = new Emitter<T>({
@@ -230,10 +206,12 @@ export class IPCServer<TContext = string>
           multiplexer.add(event);
         };
 
-        that.connections.filter(filter).forEach(onAdd);
-        disposables.add(Event.filter(that.onDidAddConnection, filter)(onAdd));
         disposables.add(multiplexer.event((e) => emitter.fire(e)));
         disposables.add(multiplexer);
+        for (const connection of this._connections) {
+          if (filter(connection)) onAdd(connection);
+        }
+        disposables.add(Event.filter(this.onDidAddConnection, filter)(onAdd));
       },
       onDidRemoveLastListener: () => {
         disposables?.dispose();

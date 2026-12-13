@@ -1,3 +1,4 @@
+// Modified by ZCode: 参考上游 zai-org/ZCode 82a618d4（Apache-2.0）的非插件子项错误隔离规则。
 // ============================================================
 // 技能根扫描规则（共享实现）
 // ============================================================
@@ -26,6 +27,7 @@ import { lstatSync, readdirSync, statSync } from "node:fs";
 import { lstat, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { SKILL_FILE_NAME, shouldWalkSkillDirectoryEntry } from "@zcode/shared";
+import { resolveSkillPath } from "@zcode/shared/skill-path-policy";
 
 interface ScanSkillFilesOptions {
   /**
@@ -34,6 +36,8 @@ interface ScanSkillFilesOptions {
    * 链接即拒绝逃逸，无需 realpath 判定指向。
    */
   followSymbolicLinks?: boolean;
+  /** 仅异步扫描使用；未提供时保持整根失败，供插件入口区分无技能与扫描失败。 */
+  onEntryError?: (path: string, error: unknown) => void;
 }
 
 /**
@@ -42,13 +46,14 @@ interface ScanSkillFilesOptions {
  */
 export async function scanSkillFilesUnderRoot(
   rootPath: string,
-  options: ScanSkillFilesOptions = {},
+  options: ScanSkillFilesOptions & { boundary?: string } = {},
 ): Promise<string[]> {
   const followSymlinks = options.followSymbolicLinks ?? true;
   // 根自身是链接（含 junction）时，插件扫描直接判空。
   if (!followSymlinks && (await isSymbolicLink(rootPath))) return [];
 
-  const rootInfo = await stat(rootPath).catch((error) => {
+  const scanPath = options.boundary ? await resolveSkillPath(rootPath, options.boundary) : rootPath;
+  const rootInfo = await stat(scanPath).catch((error) => {
     throwIfUnexpectedScanError(error);
     return null;
   });
@@ -57,9 +62,15 @@ export async function scanSkillFilesUnderRoot(
   const files: string[] = [];
   const own = join(rootPath, SKILL_FILE_NAME);
   // 根自身无 SKILL.md 是常态，继续扫一层子目录。
-  if (await isLoadableSkillFile(own, followSymlinks)) files.push(own);
+  try {
+    if (await isLoadableSkillFile(own, followSymlinks, options.boundary)) files.push(own);
+  } catch (error) {
+    // 集合根自身的 SKILL.md 越界不能连带屏蔽同根的合法子项。
+    if (!options.onEntryError) throw error;
+    options.onEntryError(own, error);
+  }
 
-  const entries = await readdir(rootPath, { withFileTypes: true });
+  const entries = await readdir(scanPath, { withFileTypes: true });
   for (const entry of entries) {
     const walkable = entry.isDirectory() || (followSymlinks && entry.isSymbolicLink());
     if (!walkable) continue;
@@ -67,8 +78,23 @@ export async function scanSkillFilesUnderRoot(
     // 子目录命中的路径必须校验文件真实存在：分类目录（如 skills/engineering/）
     // 不是技能目录，拼出来的路径不存在；parseSkill 本会静默跳过，但计数与
     // 组件枚举都消费该结果，不校验会把「不存在的技能」算进来。
-    const candidate = join(rootPath, entry.name, SKILL_FILE_NAME);
-    if (await isLoadableSkillFile(candidate, followSymlinks)) files.push(candidate);
+    const directory = join(rootPath, entry.name);
+    const candidate = join(directory, SKILL_FILE_NAME);
+    try {
+      if (options.boundary) {
+        if (entry.isSymbolicLink() && !(await stat(directory)).isDirectory()) continue;
+        await resolveSkillPath(directory, options.boundary);
+      }
+      if (await isLoadableSkillFile(candidate, followSymlinks, options.boundary)) {
+        files.push(candidate);
+      }
+    } catch (error) {
+      // 一个不可读的用户目录不应让同根的其他技能全部消失。普通文件链接不是目录，
+      // 探测其下的 SKILL.md 时 Unix 报 ENOTDIR，Windows 报 ENOENT，都属于常态缺失。
+      if (!options.onEntryError) throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOTDIR")
+        options.onEntryError(directory, error);
+    }
   }
   return files;
 }
@@ -102,13 +128,19 @@ export function scanSkillFilesUnderRootSync(
  * SKILL.md 候选的可加载判定：真实文件才收录。不跟随链接时符号链接文件
  * （含 junction）一律拒绝——这是文件级逃逸（SKILL.md -> 外部任意文件）的防线。
  */
-async function isLoadableSkillFile(path: string, followSymlinks: boolean): Promise<boolean> {
+async function isLoadableSkillFile(
+  path: string,
+  followSymlinks: boolean,
+  boundary?: string,
+): Promise<boolean> {
   if (!followSymlinks && (await isSymbolicLink(path))) return false;
-  const info = await stat(path).catch((error) => {
+  try {
+    const actual = boundary ? await resolveSkillPath(path, boundary) : path;
+    return (await stat(actual)).isFile();
+  } catch (error) {
     throwIfUnexpectedScanError(error);
-    return null;
-  });
-  return info?.isFile() ?? false;
+    return false;
+  }
 }
 
 function isLoadableSkillFileSync(path: string, followSymlinks: boolean): boolean {

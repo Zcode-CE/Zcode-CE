@@ -1,6 +1,21 @@
 /* eslint-disable max-lines -- ZCode Protocol 的 session/workspace 方法共享同一个 server context 与 snapshot helpers，迁移期先集中维护。 */
 import { observeSessionDebug } from "./session-debug.js";
 import {
+  listProjectSessions,
+  matchesSessionProject,
+  protocolWorkspace,
+  readProjectSession,
+  readSessionForActivation,
+  sameProject,
+  sameSessionBinding,
+} from "../app/session-ownership.js";
+import {
+  assertSessionAccess,
+  closeOwnedSession,
+  requestProject,
+  sessionUnavailable,
+} from "./session-access.js";
+import {
   TASK_LIST_SESSION_TYPES,
   isTaskListSessionType,
 } from "../zcode-protocol-v4/task-list-session-membership.js";
@@ -8,7 +23,7 @@ import { resolveEffectiveBashShellSelection } from "@zcode/adapters/exec";
 import { inputIntentMetadata } from "../zcode-protocol-v4/commands/input-intent.js";
 import { createModelExecutionContext } from "./model-execution.js";
 import type { SendInputOptions } from "../app/types.js";
-import { repairPersistedRemoteSessionPaths, type TurnAttachment } from "@zcode/core";
+import type { TurnAttachment } from "@zcode/core";
 import {
   CoreErrorType,
   SESSION_ENTRY_TARGET_COMPLETION_VERIFICATION,
@@ -71,7 +86,6 @@ import {
   getConversationMessageProjectionPolicy,
   parseRemoteWorkspaceIdentity,
   type DangerousCommandPolicy,
-  type ZCodeAutomationBotDeliveryTarget,
   type ZCodeSessionCreateParams,
   type ZCodeDeliveryKind,
   type IntegratedTerminalShellSelection,
@@ -141,7 +155,7 @@ type ZCodeSessionRecordParams = (
       // 共用 record 初始化函数；resume 兼容分支也必须声明该策略字段。
       titleGenerationEnabled?: ZCodeSessionCreateParams["titleGenerationEnabled"];
     })
-) & { taskType?: SessionTaskType };
+) & { taskType?: SessionTaskType; executionDirectory?: string };
 
 interface SessionStartupPreferences {
   /** X16：Host 在 runtime-materialization 时机解析的附加目录；缺席 = 无附加目录。 */
@@ -1017,6 +1031,7 @@ async function persistImportedSessionHistory(params: {
   }
 
   const workspace = params.record.workspace;
+  const directory = params.record.executionDirectory ?? workspace.workspacePath;
   const workspaceIdentity = workspace.workspaceIdentity?.trim();
   const now = Date.now();
   const createdAt =
@@ -1049,12 +1064,13 @@ async function persistImportedSessionHistory(params: {
     await sessionStore.commitSharedContextImportBundle({
       session: {
         id: params.sessionId,
-        projectID: projectIdFromDirectory(workspace.workspacePath),
+        projectID: projectIdFromDirectory(directory),
+        ownerProjectPath: workspace.workspacePath,
         workspaceID: workspaceIdentity as WorkspaceId | undefined,
         traceID: params.record.traceContext.traceId,
         slug: slugifyImportedSession(params.sessionId),
-        directory: workspace.workspacePath,
-        path: workspace.workspacePath,
+        directory,
+        path: directory,
         title: importedHistory.title,
         titleSource: "custom",
         version: params.context.deps.version ?? "0.0.0",
@@ -1124,13 +1140,14 @@ async function persistImportedSessionHistory(params: {
 
   await sessionStore.createSession({
     id: params.sessionId,
-    projectID: projectIdFromDirectory(workspace.workspacePath),
+    projectID: projectIdFromDirectory(directory),
+    ownerProjectPath: workspace.workspacePath,
     // 导入会话创建后会立即 resume；必须先落盘当前 identity，避免恢复时退化为路径隔离。
     workspaceID: workspaceIdentity as WorkspaceId | undefined,
     traceID: params.record.traceContext.traceId,
     slug: slugifyImportedSession(params.sessionId),
-    directory: workspace.workspacePath,
-    path: workspace.workspacePath,
+    directory,
+    path: directory,
     title: importedHistory.title?.trim() || "Imported session",
     titleSource: "custom",
     version: params.context.deps.version ?? "0.0.0",
@@ -1263,7 +1280,37 @@ async function createSessionWithProjection<T>(
     );
   }
   const sessionId = (params.sessionId ?? createSessionId()) as SessionId;
-  const workspace = params.workspace;
+  const workspace = await requestProject(context, params.workspace);
+  const executionDirectory = params.workspace.workspacePath;
+  if (params.sessionId) {
+    // 历史导入可带稳定 ID；不允许覆盖活实例或借重试把另一个项目的正文改写为导入内容。
+    const state = await context.deps.sessionStore?.getSessionDeletionState?.(sessionId);
+    if (
+      context.sessions.has(sessionId) ||
+      context.sessionTransitions?.has(sessionId) ||
+      (state &&
+        (state.status !== "present" ||
+          state.busy !== false ||
+          state.directory !== executionDirectory ||
+          !(await matchesSessionProject(state, workspace, context.deps.env))))
+    )
+      throw sessionUnavailable();
+  }
+  if (params.parentSessionId) {
+    const parent = context.sessions.get(params.parentSessionId);
+    if (parent) await assertSessionAccess(context, params.parentSessionId, workspace);
+    else if (
+      !context.deps.sessionStore ||
+      !(await readProjectSession(
+        context.deps.sessionStore,
+        params.parentSessionId,
+        workspace,
+        context.deps.env,
+      ))
+    ) {
+      throw sessionUnavailable();
+    }
+  }
   context.logger?.info("ZCode Protocol session/create started", {
     event: "zcode_protocol.session_create.started",
     hasInitialModel: params.model !== undefined,
@@ -1279,7 +1326,7 @@ async function createSessionWithProjection<T>(
   const recordStartedAt = Date.now();
   const record = await materializeSessionRecord(
     context,
-    { ...params, workspace },
+    { ...params, workspace, executionDirectory },
     sessionId,
     false,
     { kind: "host" },
@@ -1287,6 +1334,14 @@ async function createSessionWithProjection<T>(
   );
   const recordCreateDurationMs = Date.now() - recordStartedAt;
   context.assertServing?.();
+  if (context.sessions.has(sessionId) || context.sessionTransitions?.has(sessionId)) {
+    record.unsubscribe?.();
+    await record.app.close?.();
+    throw sessionUnavailable();
+  }
+  const creating = Promise.withResolvers<void>();
+  const transitions = (context.sessionTransitions ??= new Map());
+  transitions.set(sessionId, creating.promise);
   context.sessions.set(sessionId, record);
   let setInitialModelDurationMs: number | undefined;
   let setInitialThoughtLevelDurationMs: number | undefined;
@@ -1399,6 +1454,9 @@ async function createSessionWithProjection<T>(
     // 内存 event store 随 record 释放。
     await record.eventStore.deleteSession(sessionId as SessionId).catch(() => undefined);
     throw error;
+  } finally {
+    transitions.delete(sessionId);
+    creating.resolve();
   }
 }
 
@@ -1433,11 +1491,50 @@ export async function activateSessionForResume(
   // 再激活闸门：该 session 正在容量去激活（app.close 收尾未完成）时先等待，
   // 防止新旧 app 对同一 session 资源交错读写。无 in-flight 时立即返回。
   await context.sessionResidentPool?.waitForDeactivation(params.sessionId);
+  const transitions = (context.sessionTransitions ??= new Map());
+  const pending = transitions.get(params.sessionId);
+  if (pending) await pending;
   const existing = context.sessions.get(params.sessionId);
   if (existing) {
+    await assertSessionAccess(context, params.sessionId, params.workspace);
     return { record: existing };
   }
-  let session = await getPersistedSession(context, params.sessionId);
+  if (transitions.has(params.sessionId)) throw sessionUnavailable();
+  // 等待者只能观察到闸门释放，不能复用另一个工作区的结果或带上下文的失败。
+  const activation = Promise.withResolvers<void>();
+  transitions.set(params.sessionId, activation.promise);
+  try {
+    return await activateColdSession(context, params, options, resumeStartedAt, activeBeforeWait);
+  } finally {
+    transitions.delete(params.sessionId);
+    activation.resolve();
+  }
+}
+
+async function activateColdSession(
+  context: ZCodeProtocolAgentServerContext,
+  params: ZCodeSessionResumeParams,
+  options: { reusePersistedMessages?: boolean },
+  resumeStartedAt: number,
+  activeBeforeWait: boolean,
+): Promise<ActivatedSessionForResume> {
+  const workspace = await requestProject(context, params.workspace);
+  const store = context.deps.sessionStore;
+  const session =
+    store &&
+    (await readSessionForActivation(
+      store,
+      params.sessionId as SessionId,
+      workspace,
+      context.deps.env,
+      (error) =>
+        context.logger?.warn("Session path repair persistence failed", {
+          errorMessage: error instanceof Error ? error.message : String(error),
+          sessionId: params.sessionId,
+        }),
+      (stored) =>
+        repairLegacyRemoteSessionWorkspaceForResume(context, stored, workspace.workspaceKey),
+    ));
   if (!session) {
     // 诊断：冷恢复只有在持久化记录也不存在时才会走到这里；单凭错误文本无法和
     // readSession 的“runtime 尚未活跃”区分，因此把两层状态和等待耗时一起落盘。
@@ -1455,16 +1552,6 @@ export async function activateSessionForResume(
       `Session not found: ${params.sessionId}`,
     );
   }
-  session = await repairLegacyRemoteSessionWorkspaceForResume(context, session);
-  const workspace =
-    params.workspace ??
-    buildWorkspaceRef({
-      // V4 历史会话冷订阅只传 sessionId；远端会话若在这里仅用目录
-      // 重建 workspace，identity 会退化成 path key，无法命中按 workspaceID 隔离的
-      // provider registry，最终把可用模型误判为不可用并永久触发 restoreWarning。
-      workspaceIdentity: session.workspaceID,
-      workspacePath: session.path ?? session.directory,
-    });
   let persistedMessages = await readPersistedSessionMessages(context, params.sessionId);
   const mode = derivePersistedSessionMode(persistedMessages);
   // shell 设置变更只对新 session 生效；冷恢复必须使用创建时落库的
@@ -1484,6 +1571,7 @@ export async function activateSessionForResume(
       // desktop 任务列表长出「workflow actor actor#N@k」假任务，任务索引同步器还会
       // 反复对它们发 session/resume。fork 路径一直带着 taskType，这里必须同样带。
       taskType: session.taskType,
+      executionDirectory: session.directory,
       workspace,
     },
     params.sessionId as SessionId,
@@ -1496,18 +1584,33 @@ export async function activateSessionForResume(
   // 表现为原会话消失、冒出"新任务刚刚"）。恢复路径回填 store 的真实时间。
   if (session.time?.created) record.createdAt = session.time.created;
   if (session.time?.updated) record.updatedAt = session.time.updated;
-  context.assertServing?.();
-  context.sessions.set(params.sessionId, record);
-  const resumeResult = await runSessionModelConfigMutation(record.app, async () => {
-    const result = options.reusePersistedMessages
-      ? await record.app.resume({ persistedMessages })
-      : await record.app.resume();
-    // 仅用于首次投影种子，包含有效模型+空档位；它不是第二份可执行 Runtime 选择。
-    record.restoredModelSelection = result.modelSelection;
-    return result;
-  });
-  if (options.reusePersistedMessages && resumeResult.persistedMessagesReloadRequired) {
-    persistedMessages = await readPersistedSessionMessages(context, params.sessionId);
+  try {
+    context.assertServing?.();
+    if (context.sessions.has(params.sessionId)) throw sessionUnavailable();
+    const resumeResult = await runSessionModelConfigMutation(record.app, async () => {
+      const result = options.reusePersistedMessages
+        ? await record.app.resume({ persistedMessages })
+        : await record.app.resume();
+      record.restoredModelSelection = result.modelSelection;
+      return result;
+    });
+    if (options.reusePersistedMessages && resumeResult.persistedMessagesReloadRequired) {
+      persistedMessages = await readPersistedSessionMessages(context, params.sessionId);
+    }
+    if (store?.getSessionDeletionState) {
+      const fresh = await store.getSessionDeletionState(session.id, { skipActivity: true });
+      if (!fresh || !sameSessionBinding(fresh, session)) throw sessionUnavailable();
+    }
+    context.assertServing?.();
+    if (context.sessions.has(params.sessionId)) throw sessionUnavailable();
+    // 半初始化 record 不能被并发的暖恢复/命令当成 READY，也不能覆盖换代的实例。
+    context.sessions.set(params.sessionId, record);
+  } catch (error) {
+    record.unsubscribe?.();
+    if (!context.sessions.has(params.sessionId))
+      context.v4Gateway?.deactivateSession(params.sessionId);
+    await record.app.close?.();
+    throw error;
   }
   context.logger?.info("ZCode Protocol session resume completed", {
     activeSessionCount: context.sessions.size,
@@ -1534,6 +1637,7 @@ export async function resumeSession(context: ZCodeProtocolAgentServerContext, ra
 async function repairLegacyRemoteSessionWorkspaceForResume(
   context: ZCodeProtocolAgentServerContext,
   session: SessionInfo,
+  workspaceKey: string,
 ): Promise<SessionInfo> {
   if (session.workspaceID || !context.deps.sessionStore?.repairLegacyRemoteSessionWorkspace) {
     return session;
@@ -1541,7 +1645,7 @@ async function repairLegacyRemoteSessionWorkspaceForResume(
   const legacyWorkspaceDirectory = session.path ?? session.directory;
   if (session.directory !== legacyWorkspaceDirectory) return session;
   const legacyRemote = resolveLegacyRemoteWorkspace(context, legacyWorkspaceDirectory);
-  if (!legacyRemote) return session;
+  if (!legacyRemote || legacyRemote.workspaceIdentity !== workspaceKey) return session;
 
   const repaired = await context.deps.sessionStore.repairLegacyRemoteSessionWorkspace({
     sessionID: session.id,
@@ -1600,7 +1704,7 @@ function resolveLegacyRemoteWorkspace(
   context: ZCodeProtocolAgentServerContext,
   legacyWorkspaceDirectory: string,
 ): { workspaceIdentity: WorkspaceId; workspacePath: string } | null {
-  const currentWorkspacePath = context.deps.cwd ?? process.cwd();
+  const currentWorkspacePath = protocolWorkspace(context.deps.cwd, context.deps.env).workspacePath;
   const direct = parseRemoteWorkspaceIdentity(legacyWorkspaceDirectory);
   if (direct?.kind === "wsl" && direct.workspacePath === currentWorkspacePath) {
     return {
@@ -1631,41 +1735,35 @@ function resolveLegacyRemoteWorkspace(
 export async function listSessions(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {
   const params = parseParams(zcodeSessionListParamsSchema, rawParams ?? {});
   const store = context.deps.sessionStore;
-  // 显式 ID 查询只读持久化身份，供 Host 修复旧索引；不能为了识别 child 激活 runtime。
-  const stored = (
-    params.sessionIds
-      ? await Promise.all(params.sessionIds.map((id) => store?.getSession(id as SessionId) ?? null))
-      : store
-        ? await store.listSessions({
-            directory: params.workspace?.workspacePath,
-            includeArchived: params.includeArchived,
-            limit: params.limit ?? 50,
-            taskTypes: [...TASK_LIST_SESSION_TYPES],
-          })
-        : []
-  ).filter((session): session is SessionInfo => {
-    if (!session) return false;
-    return (
-      (params.includeArchived || session.time.archived === undefined) &&
-      (!params.workspace ||
-        (session.workspaceID?.trim() || session.path || session.directory) ===
-          (params.workspace.workspaceIdentity?.trim() || params.workspace.workspacePath))
-    );
-  });
-  const storedIds = new Set(stored.map((session) => String(session.id)));
-  const sessions = stored.map((session) =>
-    mapSessionInfo({
-      session,
-      workspace:
-        params.workspace ?? buildWorkspaceRef({ workspacePath: session.path ?? session.directory }),
-    }),
-  );
+  const workspace = await requestProject(context, params.workspace);
+  // 显式 ID 查询也受作用域约束，但包含 child，供 Host 不激活 runtime 即可核对任务类型。
+  const stored = !store
+    ? []
+    : params.sessionIds
+      ? (
+          await Promise.all(
+            params.sessionIds.map((id) =>
+              readProjectSession(store, id, workspace, context.deps.env),
+            ),
+          )
+        ).filter(
+          (row): row is SessionInfo =>
+            row !== null && (params.includeArchived || row.time.archived === undefined),
+        )
+      : await listProjectSessions(store, workspace, context.deps.env, {
+          includeArchived: params.includeArchived,
+          limit: params.limit ?? 50,
+          taskTypes: [...TASK_LIST_SESSION_TYPES],
+        });
+  const sessions = stored.map((session) => mapSessionInfo({ session, workspace }));
   if (params.sessionIds) return { sessions };
+  const storedIds = new Set(stored.map((session) => String(session.id)));
   for (const record of context.sessions.values()) {
     if (record.persistence === "deferred") continue;
     if (!isTaskListSessionType(record.taskType)) continue;
     if (storedIds.has(record.app.sessionId)) continue;
-    if (params.workspace && params.workspace.workspaceKey !== record.workspace.workspaceKey)
+    // 过滤掉的归档、删除或超出分页的持久行，不能再由 live 快路径补回。
+    if (!sameProject(workspace, record.workspace) || record.app.runtime.isSessionPersisted())
       continue;
     sessions.push(
       mapSessionInfo({
@@ -1696,7 +1794,13 @@ export async function listSessionSubagents(
     };
   }
 
-  const parentSession = await store.getSession(params.sessionId as SessionId);
+  const project = liveParent?.workspace ?? (await requestProject(context));
+  const parentSession = await readProjectSession(
+    store,
+    params.sessionId,
+    project,
+    context.deps.env,
+  );
   if (!parentSession) {
     // 诊断：hydrate 会复用子任务种子读取；若 task index/旧 ACP task 残留了无效 ID，
     // 这里会把“持久化记录不存在”包装成 v4.hydrate，必须记录调用阶段而不是只看错误文本。
@@ -1720,8 +1824,18 @@ export async function listSessionSubagents(
   const childSessionIds = collectSubagentChildSessionIds(parentSession, messages, parentEvents);
   const childEntries = await Promise.all(
     childSessionIds.map(async (childSessionId) => {
-      const childSession = await store.getSession(childSessionId as SessionId);
-      if (!childSession || childSession.taskType !== "subagent_child") return null;
+      const childSession = await readProjectSession(
+        store,
+        childSessionId,
+        project,
+        context.deps.env,
+      );
+      if (
+        !childSession ||
+        childSession.parentID !== parentSession.id ||
+        childSession.taskType !== "subagent_child"
+      )
+        return null;
       const childMessages = await store.messages({
         sessionID: childSession.id,
       });
@@ -1853,7 +1967,7 @@ export async function readSessionContextUsage(
   if (!record) return undefined;
   const [resolvedPersistedMessages, session, events] = await Promise.all([
     persistedMessages ?? readSessionMessages(context, record),
-    getPersistedSession(context, sessionId),
+    getPersistedSession(context, record),
     record.eventStore.getEvents(sessionId as SessionId),
   ]);
   // 保持 legacy buildSessionSnapshot 的取数顺序：先固定持久事实，再读取 runtime
@@ -2010,8 +2124,6 @@ export async function sendPrompt(context: ZCodeProtocolAgentServerContext, rawPa
             }
           : {}),
       toolDenylist: params.toolDenylist,
-      // Bot 回推地址经 legacy session/send 入口时同样写入本轮 turn record（与 v4 prompt-turn 同语义）。
-      botDeliveryTarget: params.botDeliveryTarget,
     }),
   ).catch(() => {
     // 后台 turn 的错误会通过状态/事件流降级上报；这里兜底防止协议进程出现 unhandled rejection。
@@ -2241,6 +2353,7 @@ export async function forkSession(context: ZCodeProtocolAgentServerContext, rawP
   const record = requireSession(context, params.sessionId);
   assertExpectedRevision(record, params.expectedRevision);
   ensureNoActiveTurn(record, "Cannot fork while a prompt is running");
+  await assertSessionAccess(context, params.sessionId, record.workspace);
   const forkTarget = await resolveForkTarget(context, record, params.target);
   const parentMode = record.app.getMode();
   const parentModel = record.app.getModel();
@@ -2281,10 +2394,17 @@ export async function registerForkedSession(
   const parentModel = options.runtimeConfig.model;
   const parentThoughtLevel = options.runtimeConfig.thoughtLevel;
   const parentFollowupMode = options.runtimeConfig.followupMode;
-  const forkedSession = await getPersistedSession(context, fork.forkedSessionId);
-  if (!forkedSession) {
-    throw new Error(`Persisted child session not found: ${fork.forkedSessionId}`);
-  }
+  const store = context.deps.sessionStore;
+  const forkedSession =
+    store &&
+    (await readProjectSession(store, fork.forkedSessionId, record.workspace, context.deps.env));
+  if (
+    !forkedSession ||
+    forkedSession.parentID !== record.app.sessionId ||
+    forkedSession.directory !== (record.executionDirectory ?? record.workspace.workspacePath) ||
+    !(await matchesSessionProject(forkedSession, record.workspace, context.deps.env))
+  )
+    throw sessionUnavailable();
   const forkRecord = await materializeSessionRecord(
     context,
     {
@@ -2294,38 +2414,67 @@ export async function registerForkedSession(
       model: optionalModelSelectionFromString(parentModel),
       ...(fork.parentSessionId ? { parentSessionId: fork.parentSessionId } : {}),
       taskType: forkedSession.taskType,
+      executionDirectory: forkedSession.directory,
       workspace: record.workspace,
     },
     fork.forkedSessionId as SessionId,
     true,
     { kind: "inherit", parent: record },
   );
-  context.assertServing?.();
-  context.sessions.set(fork.forkedSessionId, forkRecord);
-  await runSessionModelConfigMutation(forkRecord.app, async () => {
-    // fork 是父会话运行态的分支；只复制消息的话新 record 会从 workspace 默认值恢复，
-    // 于是 fork 后的当前模型/模式会被最新默认设置覆盖。这里在 resume 前显式继承父会话设置。
-    if (forkRecord.app.getMode() !== parentMode) {
-      await forkRecord.app.setMode(parentMode);
-      forkRecord.stateRevision++;
+  const transitions = (context.sessionTransitions ??= new Map());
+  const creating = Promise.withResolvers<void>();
+  try {
+    context.assertServing?.();
+    if (
+      context.sessions.get(record.app.sessionId) !== record ||
+      context.sessions.has(fork.forkedSessionId) ||
+      transitions.has(fork.forkedSessionId)
+    )
+      throw sessionUnavailable();
+    transitions.set(fork.forkedSessionId, creating.promise);
+    await runSessionModelConfigMutation(forkRecord.app, async () => {
+      // 运行态分叉必须在 resume 前继承父设置，不能被 workspace 当前默认值覆盖。
+      if (forkRecord.app.getMode() !== parentMode) {
+        await forkRecord.app.setMode(parentMode);
+        forkRecord.stateRevision++;
+      }
+      if (parentModel && forkRecord.app.getModel() !== parentModel) {
+        await forkRecord.app.setModel(parentModel);
+        forkRecord.stateRevision++;
+      }
+      if (parentThoughtLevel && forkRecord.app.getThoughtLevel() !== parentThoughtLevel) {
+        await forkRecord.app.setThoughtLevel(parentThoughtLevel);
+        forkRecord.stateRevision++;
+      }
+      if (parentFollowupMode && parentFollowupMode !== "queue") {
+        await forkRecord.app.setFollowupMode(parentFollowupMode);
+        forkRecord.stateRevision++;
+      }
+    });
+    if (options.inheritLatestTarget) {
+      await inheritForkedSessionTarget(context, record, forkRecord, fork.forkedSessionId);
     }
-    if (parentModel && forkRecord.app.getModel() !== parentModel) {
-      await forkRecord.app.setModel(parentModel);
-      forkRecord.stateRevision++;
+    await forkRecord.app.resume();
+    context.assertServing?.();
+    if (
+      context.sessions.get(record.app.sessionId) !== record ||
+      context.sessions.has(fork.forkedSessionId)
+    ) {
+      throw sessionUnavailable();
     }
-    if (parentThoughtLevel && forkRecord.app.getThoughtLevel() !== parentThoughtLevel) {
-      await forkRecord.app.setThoughtLevel(parentThoughtLevel);
-      forkRecord.stateRevision++;
+    context.sessions.set(fork.forkedSessionId, forkRecord);
+  } catch (error) {
+    forkRecord.unsubscribe?.();
+    if (transitions.get(fork.forkedSessionId) === creating.promise) {
+      context.v4Gateway?.deactivateSession(fork.forkedSessionId);
     }
-    if (parentFollowupMode && parentFollowupMode !== "queue") {
-      await forkRecord.app.setFollowupMode(parentFollowupMode);
-      forkRecord.stateRevision++;
-    }
-  });
-  if (options.inheritLatestTarget) {
-    await inheritForkedSessionTarget(context, record, forkRecord, fork.forkedSessionId);
+    await forkRecord.app.close?.();
+    throw error;
+  } finally {
+    if (transitions.get(fork.forkedSessionId) === creating.promise)
+      transitions.delete(fork.forkedSessionId);
+    creating.resolve();
   }
-  await forkRecord.app.resume();
   return {
     forkedSessionId: fork.forkedSessionId,
     parentSessionId: fork.parentSessionId,
@@ -2383,8 +2532,6 @@ async function runPromptTurnInBackground(
     queryId?: QueryId;
     content: string;
     toolDenylist?: readonly string[];
-    /** Bot 来源 turn 的回推地址；本轮 CronCreate 经 automation-port 读取。 */
-    botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
   } & TurnBackgroundAttribution,
 ): Promise<void> {
   const startedAt = Date.now();
@@ -2398,7 +2545,6 @@ async function runPromptTurnInBackground(
   let mutationReason = "prompt_completed";
   const previousAutomationId = record.activeAutomationId;
   const previousOffPeakTaskId = record.activeOffPeakTaskId;
-  const previousBotDeliveryTarget = record.activeBotDeliveryTarget;
   const activeAutomationId = resolvePromptTurnAutomationId(params);
   const activeOffPeakTaskId = resolvePromptTurnOffPeakTaskId(params);
   const turnToolDisallowlist = buildPromptTurnToolDisallowlist(
@@ -2415,10 +2561,6 @@ async function runPromptTurnInBackground(
   if (activeOffPeakTaskId) {
     // 闲时派发轮同型兜底标记，供 offpeak-port 拒绝递归 OffPeakCreate。
     record.activeOffPeakTaskId = activeOffPeakTaskId;
-  }
-  if (params.botDeliveryTarget) {
-    // Bot 回推地址与 automationId 同一 turn 生命周期：本轮 CronCreate 读它，结束后恢复。
-    record.activeBotDeliveryTarget = params.botDeliveryTarget;
   }
   try {
     const admission = await record.app.sendInput(
@@ -2484,9 +2626,6 @@ async function runPromptTurnInBackground(
     }
     record.activeAutomationId = previousAutomationId;
     record.activeOffPeakTaskId = previousOffPeakTaskId;
-    // Bug 原因：legacy record 会跨 turn 复用；必须恢复 Bot 地址，避免后续普通 UI turn
-    // 创建的定时任务错误继承上一轮 Bot 会话。
-    record.activeBotDeliveryTarget = previousBotDeliveryTarget;
   }
   await afterStateMutation(context, record, mutationReason);
 }
@@ -2784,15 +2923,7 @@ export async function closeSession(context: ZCodeProtocolAgentServerContext, raw
     // immediate；条件关闭必须在 Agent record 上原子判断，不能依赖 renderer 的旧快照。
     return { closed: false };
   }
-  record.unsubscribe?.();
-  await record.app.close?.();
-  // v4 通道：会话关闭同时清 publisher / 订阅调度；重开会话走 snapshot 冷启动。
-  // dispose 必须先于注册表删除——gateway 靠 getSessionWorkspaceId
-  // （读 context.sessions）定位 workspace 才能推 session.removed 给 sessions-index 订阅者。
-  context.v4Gateway?.disposeSession(params.sessionId);
-  context.sessions.delete(params.sessionId);
-  // 内存 event store 随 record 释放。
-  await record.eventStore.deleteSession(params.sessionId as SessionId);
+  await closeOwnedSession(context, record, params.workspace);
   return { closed: true };
 }
 
@@ -3337,7 +3468,9 @@ async function resolveSessionStartupPreferences(
     modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
     nativeSearchEnhancementsEnabled: runtimePreferences.nativeSearchEnhancementsEnabled,
     dangerousCommandPolicy: runtimePreferences.dangerousCommandPolicy,
-    ...(runtimePreferences.toolSearchMode ? { toolSearchMode: runtimePreferences.toolSearchMode } : {}),
+    ...(runtimePreferences.toolSearchMode
+      ? { toolSearchMode: runtimePreferences.toolSearchMode }
+      : {}),
     resolveInitialBashShellSelection: async () => {
       const executionPreferences = await requestSessionRuntimePreferences(
         context,
@@ -3382,6 +3515,7 @@ async function createRecord(
     "workspace" in params && params.workspace
       ? params.workspace
       : buildWorkspaceRef({ workspacePath: context.deps.cwd ?? process.cwd() });
+  const executionDirectory = params.executionDirectory ?? workspace.workspacePath;
   const eventStore = context.deps.createSessionEventStore(sessionId);
   const traceContext = createProtocolRootTraceContext(sessionId, trace);
   const initialModel = "model" in params ? params.model : undefined;
@@ -3454,7 +3588,8 @@ async function createRecord(
       // 这里补一份默认配置开启；具体是否生成仍由 runtime 按 parent/taskType/turnNumber 把关。
       // automation 执行会话显式关闭二次命名，避免回答内容覆盖原始用户 query 标题。
       titleGeneration: params.titleGenerationEnabled === false ? { enabled: false } : {},
-      workingDirectory: workspace.workspacePath,
+      workingDirectory: executionDirectory,
+      workspacePath: executionDirectory,
       // 身份隔离与路径执行分开：core 只把 identity 写入 session.workspace_id，
       // workingDirectory 仍是远端机器上的实际路径；本地 workspace 保持 undefined。
       workspaceIdentity: workspace.workspaceIdentity as WorkspaceId | undefined,
@@ -3516,6 +3651,7 @@ async function createRecord(
     traceContext,
     updatedAt: now,
     workspace,
+    executionDirectory,
   };
   const unsubscribeSessionEvents = app.runtime.subscribeEvents({
     onSessionEvent: (event) => onSessionEvent(context, record, event),
@@ -3649,9 +3785,7 @@ async function snapshotWithDiagnostics(
     ),
     measureSnapshotPhase("persistedMessages", () => readSessionMessages(context, record)),
     knownSession === undefined
-      ? measureSnapshotPhase("persistedSession", () =>
-          getPersistedSession(context, record.app.sessionId),
-        )
+      ? measureSnapshotPhase("persistedSession", () => getPersistedSession(context, record))
       : knownSession,
     measureSnapshotPhase("rewindEvents", () => readSessionRewindEvents(record)),
     measureSnapshotPhase("target", () => readSnapshotTarget(context, record)),
@@ -3683,6 +3817,7 @@ async function snapshotWithDiagnostics(
       dynamicWorkflowEnabled: context.appRuntimePreferences.dynamicWorkflowEnabled,
       env: context.deps.env,
       logger: context.logger,
+      workingDirectory: record.executionDirectory,
     },
     stateRevision: record.stateRevision,
     target: persistedTarget,
@@ -3888,7 +4023,7 @@ async function readActiveSessionMessages(
 ): Promise<MessageWithParts[]> {
   const [messages, session, rewindEvents] = await Promise.all([
     readSessionMessages(context, record),
-    getPersistedSession(context, record.app.sessionId),
+    getPersistedSession(context, record),
     readSessionRewindEvents(record),
   ]);
   return projectActiveSessionMessages(messages, session, rewindEvents);
@@ -4068,22 +4203,12 @@ function applyRewindBranch(
 
 async function getPersistedSession(
   context: ZCodeProtocolAgentServerContext,
-  sessionId: string,
+  record: ZCodeProtocolSessionRecord,
 ): Promise<SessionInfo | null> {
-  const sessionStore = context.deps.sessionStore;
+  const { sessionStore, env } = context.deps;
   if (!sessionStore) return null;
-  const session = await sessionStore.getSession(sessionId as SessionId);
-  if (!session) return null;
-  // 协议冷恢复先用 session.path 创建 runtime，必须在物化前清理旧版 identity/cwd 混写数据。
-  return await repairPersistedRemoteSessionPaths(sessionStore, session, {
-    onPersistenceFailure: (error) => {
-      context.logger?.warn("Session path repair persistence failed; using in-memory repair", {
-        errorMessage: error instanceof Error ? error.message : String(error),
-        event: "zcode_protocol.session.path_repair.persist_failed",
-        sessionId,
-      });
-    },
-  });
+  // 快照是只读操作。旧远端路径修复只在授权后的恢复入口发生。
+  return readProjectSession(sessionStore, record.app.sessionId, record.workspace, env);
 }
 
 /**

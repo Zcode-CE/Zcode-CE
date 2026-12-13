@@ -246,11 +246,12 @@ export class CommandInbox {
     }
   }
 
-  hasPinnedSessionState(sessionId: string): boolean {
+  hasPinnedSessionState(sessionId: string, closingCommandId?: string): boolean {
     const bucketKey = this.bucketKey(sessionId);
+    const pending = this.inFlight.get(bucketKey);
+    const closing = closingCommandId !== undefined && pending?.has(closingCommandId);
     return (
-      (this.inFlight.get(bucketKey)?.size ?? 0) > 0 ||
-      (this.liveInputs.get(bucketKey)?.size ?? 0) > 0
+      (pending?.size ?? 0) > (closing ? 1 : 0) || (this.liveInputs.get(bucketKey)?.size ?? 0) > 0
     );
   }
 

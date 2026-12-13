@@ -11,16 +11,14 @@
     "start": "node dist-server/server/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit"
   },
-  "dependencies": {
-    "@hono/node-server": "^1.14.4",
+  "devDependencies": {
+    "@hono/node-server": "^2.1.11",
     "hono": "^4.10.7",
     "http-mitm-proxy": "^1.1.0",
     "lucide-react": "^1.17.0",
     "react": "^19.2.1",
     "react-dom": "^19.2.1",
-    "vis-timeline": "^8.5.0"
-  },
-  "devDependencies": {
+    "vis-timeline": "^8.5.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",

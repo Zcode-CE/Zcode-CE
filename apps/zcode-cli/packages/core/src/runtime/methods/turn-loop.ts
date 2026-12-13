@@ -192,8 +192,14 @@ export async function runRegularTurnLoop(
         commitTurnRequestEntries(this, state.turnRequestState, [announcement]);
       }
     }
-    const providerEntries = [...state.turnRequestState.entries];
-    const requestEntries = providerEntries;
+    // Guide 可在同轮续跑时禁用 Skill。按本次实际工具面过滤，不能只在轮首检查，
+    // 也不能删除 canonical 前缀，否则正常的下一轮会丢失可用目录。
+    const requestEntries =
+      this.skillLoadOutcome?.skills.length && !tools.some(({ name }) => name === "Skill")
+        ? state.turnRequestState.entries.filter(
+            (entry) => entry.metadata?.source !== "skills_listing",
+          )
+        : [...state.turnRequestState.entries];
     // provider-visible user ordering projection 会改变最终 latest user 落点，
     // cache-control 必须在 projection 后统一设置，避免 raw synthetic entry 抢占缓存锚点。
     // ToolSearch 的曝光决策同样只在这里做一次：目录过滤、历史引用投影与发送的 tools 配套产出。

@@ -10,6 +10,6 @@
   },
   "dependencies": {
     "fontkit": "2.0.4",
-    "pdfkit": "0.17.1"
+    "pdfkit": "0.18.0"
   }
 }

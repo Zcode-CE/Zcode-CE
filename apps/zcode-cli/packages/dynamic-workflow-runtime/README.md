@@ -23,7 +23,7 @@ const settlement = await runWorkflowScript({
   signal,                     // 可选：AbortSignal
   timeoutMs,                  // 可选：墙钟超时
 });
-// settlement: { status: "completed", artifact } | { status: "failed", error } | { status: "cancelled" }
+// settlement: { status: "completed", artifact } | { status: "errored", error } | { status: "stopped", reason, ... }
 ```
 
 ## 架构
@@ -40,8 +40,8 @@ const settlement = await runWorkflowScript({
 
 ## NDJSON 线协议
 
-见 `src/protocol.ts`（唯一真源）。child→parent：`create-actor`（即发即忘）/ `request`（ask、
-world-read）/ `event`（log）/ `complete`；parent→child：`response`。
+见 `src/protocol.ts`（唯一真源）。父进程按行校验子进程发来的 `create-actor`、`request`、`event`
+和 `complete`。只有合法的 `request` 进入请求处理并按 id 回 `response`；线形状校验不替代工具授权。
 
 ## 沙箱边界（防 vm 逃逸）
 
@@ -69,8 +69,7 @@ world-read）/ `event`（log）/ `complete`；parent→child：`response`。
 
 ## 失败裁决与取舍
 
-- run 的裁决归引擎所有。终结失败（脚本抛错 / 子进程崩溃 / 超时 / 协议损坏）都调
-  `engine.fail(error)`——结算 `failed`、driver 侧取消在飞 ask、journal 记 `dwf_run.status =
-  "failed"` + `failure_json`，journal 与调用方看到的结果一致。abort 信号是唯一的"真取消"，
-  调 `engine.cancel()`（结算 `cancelled`，可 resume）。harness 侧的 first-wins finalize 只管
-  子进程清理（清 timer、关 stdin、kill child），不自造结算。
+- 脚本抛错由引擎结算 `errored`。子进程崩溃、超时、非 JSON 行或消息形状损坏则结算为可恢复的
+  `stopped(interrupted)`，journal 记录 `Interrupted`，不等待下一帧或超时。外部取消保留发起原因。
+- 引擎只裁决一次，负责取消在飞 ask、写 journal 并释放 driver。harness 根据同一结算清理计时器、
+  监听器和子进程，不另造结果。

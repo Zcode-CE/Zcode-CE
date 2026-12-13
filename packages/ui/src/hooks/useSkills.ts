@@ -38,7 +38,7 @@ interface UseSkillsOptions {
 /**
  * Composer 的 Skill catalog。
  * 无 prewarm 的 draft 以 workspace 当前扫描为 authority；prewarm/已有 Session 以对应
- * AgentRuntime 冻结快照为 authority。workspace/session/remote attachment/runtime 代次变化时，
+ * AgentRuntime 按会话范围查询的当前目录为 authority。workspace/session/remote attachment/runtime 代次变化时，
  * 旧异步结果一律不得回填。
  */
 export function useSkills(options: UseSkillsOptions): ConversationSkillCatalogState {

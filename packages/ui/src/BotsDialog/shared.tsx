@@ -1,5 +1,6 @@
 import { Bot, Webhook } from "lucide-react";
-import type { BotConfig, BotServiceStatus, BotWorkspaceRef } from "@zcode/shared";
+// Modified by ZCode: 移除未使用的工作区类型依赖。
+import type { BotConfig, BotServiceStatus } from "@zcode/shared";
 import { ALL_BOT_WORKSPACES, BOT_BIND_CODE_TTL_MS } from "@zcode/shared";
 import {
   DingDingChannelIcon,

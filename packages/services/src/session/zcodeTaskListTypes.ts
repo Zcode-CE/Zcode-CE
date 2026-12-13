@@ -14,10 +14,13 @@ export interface ZCodeTaskListQuery {
   workspaceScopes: ZCodeTaskListWorkspaceScope[];
   sortBy: ZCodeTaskListSortBy;
   search?: string;
+  /** 在计数和分页之前应用；与 active 组合时包含置顶任务。 */
+  onlyUnread?: boolean;
   limit?: number;
 }
 
 export type ZCodeTaskListItem = ZCodeTaskMeta & {
+  pinned?: boolean;
   searchSnippet?: string;
   searchSnippets?: string[];
 };
@@ -108,13 +111,18 @@ export interface ZCodeGroupedTaskViewStructure {
   topLevelOrders: ZCodeGroupedTaskViewStructureTopOrder[];
 }
 
-export interface ZCodeGroupedTaskViewOrderInput {
-  workspaceScopes: ZCodeTaskListWorkspaceScope[];
+interface GroupedTaskOrder {
   topLevelNodes: ZCodeGroupedTaskViewTopLevelNodeRef[];
   groups: Array<{
     groupId: string;
     taskRefs: ZCodeGroupedTaskRef[];
   }>;
+}
+
+export interface ZCodeGroupedTaskViewOrderInput extends GroupedTaskOrder {
+  workspaceScopes: ZCodeTaskListWorkspaceScope[];
+  /** 本次操作涉及的节点在操作前的归属和相对次序；旧客户端仅提交操作后的位置。 */
+  previous?: GroupedTaskOrder;
 }
 
 export interface ZCodeWorkspaceEventSubscriptionParams {

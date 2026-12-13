@@ -75,10 +75,6 @@ export class StubNotification {
 // prompt 路径的窗口/源查找由其它桩成员覆盖)。
 export const stubWebContents = {
   fromId: () => undefined,
-  // 沙箱 host 测试经 fromId 查找 guest;测试自行注册实例后覆写本函数。
-  fromIdForTest(id) {
-    return undefined;
-  },
 };
 export const stubDesktopCapturer = {
   getSources: async () => [],

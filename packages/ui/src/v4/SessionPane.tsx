@@ -1,4 +1,4 @@
-// Modified by ZCode: F5: SessionPaneProps 增加 compactForRemoteControl 可选 prop(上游 compactForRemoteControl)。
+// Modified by ZCode: 保留回放接口，紧凑布局由各视图处理。
 import { resolveSelectionSideInheritedModel } from "@/lib/selectionSideInheritedModel.js";
 import { useStartPlanRecommendation } from "@/hooks/useStartPlanRecommendation.js";
 import type { SessionCreateSource } from "@zcode/shared";
@@ -233,7 +233,11 @@ import {
   hasChatLoadingBlockingInteraction,
 } from "@/v4/chatLoadingVisibility.js";
 import type { ZCodeUiError } from "@/lib/zcodeUiError.js";
-import { isProviderNotReadyError } from "@/lib/chatPrepareError.js";
+import {
+  buildSubmissionUiError,
+  isProviderNotReadyError,
+  submissionCommandError,
+} from "@/lib/chatPrepareError.js";
 import { useOptionalCodingPlanUpgradeDialog } from "@/settings/CodingPlanUpgradeDialogProvider.js";
 import { setPendingSettingsSectionIntent } from "@/lib/settingsNavigation.js";
 import { useOptionalTabStore } from "@/store/TabStoreProvider.js";
@@ -294,17 +298,17 @@ export interface SessionPaneProps {
   remoteSessionId?: string | null;
   /** Prompt 模板埋点当前仅覆盖 Desktop；Web / 手机远控保留 UI 行为但不触发该事件。 */
   isDesktop?: boolean;
-  /** 远控紧凑态(F5 plugin-ui 提取带入)。 */
+  /** 兼容 @zcode/ui/replay 的既有调用，SessionPane 不据此切换布局。 */
   compactForRemoteControl?: boolean;
   provider?: ZCodeProvider;
   onSessionCreated?: (sessionId: string) => void;
-  /** deleteSession：删除当前会话后回到 draft（shell 起新草稿）。 */
+  /** 兼容 @zcode/ui/replay 的既有调用，SessionPane 不派发删除事件。 */
   onSessionDeleted?: () => void;
   /** 隐藏副屏的 child 已不存在时，由宿主移除对应 tab。 */
   onSelectionSideChatUnavailable?: () => void;
   /**
    * Focus 层：全局快捷键（Esc stop）与 add-to-chat 事件只路由到
-   * focused pane。单 pane 消费者（V4ChatPane）缺省 true。
+   * focused pane。单窗格缺省 true。
    */
   focused?: boolean;
   /** 向右拆分新 draft 窗格（叶子数达上限时宿主不下发）。 */
@@ -469,7 +473,7 @@ function shouldRestoreQueuedComposerFromAck(status: CommandAck["status"]): boole
 /**
  * 单 pane 竖切：订阅 → 渲染 rows → composer 发送 / stop。
  *
- * React 性能（vercel-react-best-practices）：
+ * 控制流式更新的渲染范围：
  * - 叶子组件（Header/Timeline/QueuePanel/InputControls/Composer/GoalBanner）均 memo；
  * - 所有回调用 useCallback 且**不依赖高频变化的 snapshot**——snapshot/composer 文本经 ref 读取，
  *   使回调在流式增量期间保持稳定引用，避免把新函数灌进 memo 子组件触发无谓重渲染；
@@ -487,7 +491,6 @@ export function SessionPane({
   workspaceIdentity,
   remoteSessionId,
   isDesktop = false,
-  compactForRemoteControl = false,
   provider,
   onSessionCreated,
   onSelectionSideChatUnavailable,
@@ -553,7 +556,16 @@ export function SessionPane({
   });
   // SessionPane 已位于目标 Workspace 的 ServiceProvider 内，直接订阅该 Host Service；
   // 不再从展示组件二次解析 workspace/remote 路由。
-  const [lease, setLease] = useState<SessionLease | null>(null);
+  const workspaceKey = workspaceIdentity?.trim() || workspacePath;
+  const [leased, setLeased] = useState<{
+    layer: typeof layer;
+    workspaceKey: string;
+    lease: SessionLease;
+  } | null>(null);
+  // 同路径的另一个 Host 也可能有同名 session。切换 render 先隔离上一份投影，
+  // 不能等 acquire 的 effect 执行后才阻止它给新身份的草稿播种。
+  const lease =
+    leased?.layer === layer && leased.workspaceKey === workspaceKey ? leased.lease : null;
   const state = useConversationProjection(lease);
   const snapshot = state.snapshot;
   const shareDraft = useConversationShareSelectionStore((storeState) =>
@@ -1040,7 +1052,6 @@ export function SessionPane({
     [onSummaryPanelVariantOverrideChange],
   );
 
-  const workspaceKey = workspaceIdentity?.trim() || workspacePath;
   const workspaceConfigOptions = useZCodeSessionStore(
     (store) => store.getWorkspaceState(workspacePath, workspaceIdentity).configOptions,
   );
@@ -1173,13 +1184,15 @@ export function SessionPane({
     handleDraftSelectModel,
     handleDraftSelectThought,
     handleDraftSwitchMode,
-    promoteComposerDraft,
+    isCurrentComposer,
+    captureComposerSubmission,
     captureAcceptedModelSelection,
     replaceComposerDraft,
     updateComposerContent,
   } = useDraftConfigControl({
     workspacePath,
     workspaceIdentity,
+    remoteSessionId,
     provider,
     sessionId,
     sessionConfig: snapshot?.sessionId === sessionId ? snapshot.config : null,
@@ -1225,7 +1238,6 @@ export function SessionPane({
   const promoteGroupedDraftTask = useZCodeSessionStore((state) => state.promoteGroupedDraftTask);
   const handleDraftSessionCreated = useCallback(
     (createdSessionId: string, groupedDraftTask: GroupedDraftTaskState | null | undefined) => {
-      promoteComposerDraft(createdSessionId);
       // 只有 draft create/promote 的 accepted 边界能继承 grouped placement。
       // fork 和普通任务导航仍复用 onSessionCreated，但不会污染已有 task 的分组排序。
       if (groupedDraftTask) {
@@ -1240,11 +1252,11 @@ export function SessionPane({
           draftId: groupedDraftTask.draftId,
         });
       }
-      onSessionCreated?.(createdSessionId);
+      if (isCurrentComposer()) onSessionCreated?.(createdSessionId);
     },
     [
       onSessionCreated,
-      promoteComposerDraft,
+      isCurrentComposer,
       promoteGroupedDraftTask,
       workspaceIdentity,
       workspacePath,
@@ -2207,7 +2219,7 @@ export function SessionPane({
 
   useEffect(() => {
     if (!effectiveSessionId) {
-      setLease(null);
+      setLeased(null);
       return;
     }
     const nextLease = layer.acquire(effectiveSessionId);
@@ -2216,12 +2228,12 @@ export function SessionPane({
     const offOnlineModelTransition = nextLease.store.onOnlineModelTransition((transition) => {
       onlineModelTransitionHandlerRef.current(effectiveSessionId, nextLease.store, transition);
     });
-    setLease(nextLease);
+    setLeased({ layer, workspaceKey, lease: nextLease });
     return () => {
       offOnlineModelTransition();
       nextLease.release();
     };
-  }, [layer, effectiveSessionId]);
+  }, [layer, effectiveSessionId, workspaceKey]);
 
   useEffect(() => {
     if (!sessionId || !lease || snapshot?.sessionId !== sessionId) return;
@@ -2268,7 +2280,7 @@ export function SessionPane({
       expectedHeldQueueItemIds?: readonly string[],
       submission?: ComposerSubmissionConfig,
       onAccepted?: (messageId: string) => void,
-    ): Promise<boolean | "confirmationRequired"> => {
+    ): Promise<boolean | "confirmationRequired" | "blocked"> => {
       let type: CommandType | null = null;
       let payload: Record<string, unknown> = {};
       // compact 是可排队 input command，不走 CAS；resumeGoal 仍是 CAS。
@@ -2323,6 +2335,9 @@ export function SessionPane({
         return "confirmationRequired";
       }
       if (ack.status !== "accepted" && ack.status !== "noop") {
+        if (ack.reasonCode === "SESSION_DELETING" || ack.reasonCode === "modelUnavailable") {
+          throw submissionCommandError(ack, command.kind);
+        }
         logger.warn(
           `[v4-pane] slash ${command.kind} 被拒绝: ${ack.status} ${ack.reasonCode ?? ""}`,
         );
@@ -2332,6 +2347,8 @@ export function SessionPane({
           // 兼容尚未升级的 CLI：旧端仍会返回 activeTurn，不能再次无声清空命令。
           toast(intl.formatMessage({ id: "chat.compact.runningBlocked" }));
         }
+        // 已识别命令不等于已接纳；普通拒绝也必须保留可重试的草稿。
+        return "blocked";
       } else if (command.kind === "compact" && compactExpectedToQueue) {
         toast(intl.formatMessage({ id: "chat.compact.queued" }));
       } else if (heldQueueDisposition === "clearQueueAndSend") {
@@ -2377,7 +2394,7 @@ export function SessionPane({
         if (!slashCommand.task) return "sent" as const;
       }
 
-      if (!(await ensureDraftModelReadyForSend())) {
+      if (!(await ensureDraftModelReadyForSend()) || !isCurrentComposer()) {
         return "blocked" as const;
       }
 
@@ -2438,7 +2455,7 @@ export function SessionPane({
       if (slashCommand === null || slashCommand.kind === "sendGoalCommand") {
         const original = submission.modelSelection;
         const chosen = await recommendStartPlan(original);
-        if (!chosen) return "blocked" as const;
+        if (!chosen || !isCurrentComposer()) return "blocked" as const;
         if (chosen !== original) {
           onAcceptedSelection = captureAcceptedModelSelection(chosen, original);
           submission = { ...submission, modelSelection: chosen };
@@ -2451,6 +2468,7 @@ export function SessionPane({
         // 就绪，命令可能当时没有目标。首发绑定确定的预热 session 前再同步一次
         // 草稿权威配置，禁止 UI 新值与 runtime 旧值分叉。
         await ensureDraftPrewarmConfigBeforeSendRef.current(prewarmTargetBeforeSend);
+        if (!isCurrentComposer()) return "blocked" as const;
       }
       // slash 命令优先：已有 session 直接消费；draft 首发 /goal 先建空会话再发命令。
       // 携带附件或网页元素上下文时不消费为 v4 原生命令（compact/goal 等无附件语义），随 sendText 直发。
@@ -2463,7 +2481,7 @@ export function SessionPane({
           expectedHeldQueueItemIds,
           submission,
         );
-        if (consumed === "confirmationRequired") return consumed;
+        if (consumed === "confirmationRequired" || consumed === "blocked") return consumed;
         if (consumed) {
           onAcceptedSelection?.();
           return;
@@ -2502,12 +2520,11 @@ export function SessionPane({
               expectedHeldQueueItemIds,
               submission,
             );
-            if (consumed === "confirmationRequired") return consumed;
+            if (consumed === "confirmationRequired" || consumed === "blocked") return consumed;
             if (consumed) {
               onAcceptedSelection?.();
               prewarm.promote();
-              handleDraftSessionCreated(prewarm.sessionId, groupedDraftTaskAtSend);
-              return;
+              return { createdSessionId: prewarm.sessionId, groupedDraftTaskAtSend };
             }
           } catch (error) {
             if (isProviderNotReadyError(error)) throw error;
@@ -2533,15 +2550,14 @@ export function SessionPane({
           null,
         );
         if (createAck.status !== "accepted") {
-          throw new Error(createAck.reasonCode ?? "createSession 被拒绝");
+          throw submissionCommandError(createAck, "createSession 被拒绝");
         }
         const createResult = createAck.result;
         if (!createResult || createResult.type !== "createSession") {
           throw new Error("createSession 缺少 sessionId");
         }
         const newSessionId = createResult.sessionId;
-        handleDraftSessionCreated(newSessionId, groupedDraftTaskAtSend);
-        await dispatchSlashCommand(
+        const consumed = await dispatchSlashCommand(
           draftSlashCommand,
           newSessionId,
           0,
@@ -2549,7 +2565,8 @@ export function SessionPane({
           expectedHeldQueueItemIds,
           submission,
         );
-        return;
+        if (consumed === "confirmationRequired" || consumed === "blocked") return consumed;
+        return { createdSessionId: newSessionId, groupedDraftTaskAtSend };
       }
       if (!sessionId) {
         // 草稿附件在 composer 中已绑定预热 session 完成预传。
@@ -2569,15 +2586,14 @@ export function SessionPane({
             );
             if (ack.status === "accepted") {
               prewarm.promote();
-              handleDraftSessionCreated(prewarm.sessionId, groupedDraftTaskAtSend);
-              return;
+              return { createdSessionId: prewarm.sessionId, groupedDraftTaskAtSend };
             }
             // failed ACK 也可能发生在 runtime 已启动、但 TurnStarted projection commit
             // 超时之后；模型工具副作用无法靠 failed ACK 回滚，不能自动换 command 重跑。
             logger.warn(
               `[v4-draft-prewarm] 预热会话首发未 accepted（${ack.reasonCode ?? ack.status}），禁止自动重发`,
             );
-            throw new Error(ack.reasonCode ?? "预热会话首发未 accepted");
+            throw submissionCommandError(ack, "预热会话首发未 accepted");
           } catch (error) {
             if (isProviderNotReadyError(error)) throw error;
             if (readyAttachments.length > 0) throw error;
@@ -2611,14 +2627,13 @@ export function SessionPane({
             null,
           );
           if (ack.status !== "accepted") {
-            throw new Error(ack.reasonCode ?? "createSession 被拒绝");
+            throw submissionCommandError(ack, "createSession 被拒绝");
           }
           const result = ack.result;
           if (!result || result.type !== "createSession") {
             throw new Error("createSession 缺少 sessionId");
           }
-          handleDraftSessionCreated(result.sessionId, groupedDraftTaskAtSend);
-          return;
+          return { createdSessionId: result.sessionId, groupedDraftTaskAtSend };
         }
         // 本地 desktop localPath 是零拷贝 ready，不依赖 attachment transaction；极短窗口内
         // 预热 session 可能还未返回。此时仍可先创建空 session，再提交现成 ref，发送点击内
@@ -2633,7 +2648,7 @@ export function SessionPane({
           null,
         );
         if (createAck.status !== "accepted") {
-          throw new Error(createAck.reasonCode ?? "createSession 被拒绝");
+          throw submissionCommandError(createAck, "createSession 被拒绝");
         }
         const createResult = createAck.result;
         if (!createResult || createResult.type !== "createSession") {
@@ -2651,10 +2666,9 @@ export function SessionPane({
           newSessionId,
         );
         if (sendAck.status !== "accepted") {
-          throw new Error(sendAck.reasonCode ?? "sendText 被拒绝");
+          throw submissionCommandError(sendAck, "sendText 被拒绝");
         }
-        handleDraftSessionCreated(newSessionId, groupedDraftTaskAtSend);
-        return;
+        return { createdSessionId: newSessionId, groupedDraftTaskAtSend };
       }
       // 附件 ref 已在 composer 预传状态机中收口。
       const ack = await dispatchSubmissionCommand(
@@ -2681,7 +2695,7 @@ export function SessionPane({
         return "confirmationRequired" as const;
       }
       if (ack.status !== "accepted") {
-        throw new Error(ack.reasonCode ?? "sendText 被拒绝");
+        throw submissionCommandError(ack, "sendText 被拒绝");
       }
       if (heldQueueDisposition === "clearQueueAndSend") {
         settleCurrentQueueInputs(sessionId);
@@ -2696,7 +2710,7 @@ export function SessionPane({
       availableSelectionSideSlashCommandNames,
       appSlashCommands,
       appFollowupMode,
-      handleDraftSessionCreated,
+      isCurrentComposer,
       handleDraftSwitchMode,
       handleOpenSelectionSideConversationWithPrompt,
       intl,
@@ -2722,6 +2736,7 @@ export function SessionPane({
       // followupMode 仍通过 Session CAS 同步；模型和模式已封装进 Submission，不再
       // 依赖“配置命令先到、sendText 后到”的跨命令时序。
       return configCommandBarrier.enqueue(async () => {
+        if (!isCurrentComposer()) return "blocked" as const;
         try {
           return await dispatchSendTextAfterConfig(text, submissionOptions);
         } catch (error) {
@@ -2739,6 +2754,7 @@ export function SessionPane({
       configCommandBarrier,
       createSubmissionFromComposer,
       dispatchSendTextAfterConfig,
+      isCurrentComposer,
       markDraftProviderNotReady,
       sessionId,
       workspacePath,
@@ -2762,35 +2778,46 @@ export function SessionPane({
         inputRoutingMode: snapshotRef.current?.inputRouting.mode ?? null,
         heldQueueDisposition: options?.heldQueueDisposition,
       });
+      const accept = captureComposerSubmission();
       try {
         const sendResult = await dispatchSendText(text, options);
         if (sendResult === "blocked" || sendResult === "confirmationRequired") {
           return sendResult;
         }
+        // 仅本次真实首发交接正文。恢复账本重发的旧命令不拥有正在编辑的新任务。
+        const created = typeof sendResult === "object" ? sendResult : undefined;
+        accept(created?.createdSessionId);
+        if (created) {
+          handleDraftSessionCreated(created.createdSessionId, created.groupedDraftTaskAtSend);
+        }
+        if (!isCurrentComposer()) return "sent";
         setSendSubmissionError(null);
         if (shouldFocusLatest) {
           focusTimelineToLatest();
         }
         return "sent";
       } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        const runtimeModelUnavailable = detail.includes("provider.notInRegistry");
-        // 首发前 switchModelConfig 失败只会抛回 Composer；Composer 为了保留草稿
-        // 仅写日志，不会生成 snapshot.control.lastError，用户看到的结果就是“点击没反应”。
-        // 这里把 admission 前失败收口为 pane-local 错误横幅，不改变 desktop continuous 或
-        // Web remote replayable 的发送/恢复语义，草稿仍由 Composer 原路径保留。
-        setSendSubmissionError({
-          code: runtimeModelUnavailable ? "ZCODE_RUNTIME_MODEL_UNAVAILABLE" : "SEND_FAILED",
-          message: runtimeModelUnavailable
-            ? detail
-            : intl.formatMessage({ id: "chat.error.sendFailed" }),
-          detail,
-          ...(sessionId ? { taskId: sessionId } : {}),
-        });
+        if (!isCurrentComposer()) throw error;
+        // 准入失败没有 control.lastError；保留 ACK 原因供横幅本地化，交回 Composer 保留草稿。
+        setSendSubmissionError(
+          buildSubmissionUiError(
+            error,
+            intl.formatMessage({ id: "chat.error.sendFailed" }),
+            sessionId,
+          ),
+        );
         throw error;
       }
     },
-    [dispatchSendText, focusTimelineToLatest, intl, sessionId],
+    [
+      captureComposerSubmission,
+      dispatchSendText,
+      focusTimelineToLatest,
+      handleDraftSessionCreated,
+      intl,
+      isCurrentComposer,
+      sessionId,
+    ],
   );
 
   const handleComposerDraftStateChange = useCallback(
@@ -2836,6 +2863,25 @@ export function SessionPane({
     [dispatchCommand, onSessionCreated, sessionId],
   );
 
+  const handleReplayAck = useCallback(
+    (ack: CommandAck) => {
+      const binding = composerBindingRef.current;
+      if (binding.sessionId !== sessionId || binding.workspaceKey !== workspaceKey) return;
+      if (ack.status === "accepted" || ack.status === "duplicate") {
+        setSendSubmissionError(null);
+      } else if (ack.reasonCode === "modelUnavailable" || ack.reasonCode === "SESSION_DELETING") {
+        setSendSubmissionError(
+          buildSubmissionUiError(
+            submissionCommandError(ack, ack.status),
+            intl.formatMessage({ id: "chat.error.sendFailed" }),
+            sessionId,
+          ),
+        );
+      }
+    },
+    [intl, sessionId, workspaceKey],
+  );
+
   const handleEdit = useCallback(
     async (
       target: ConversationRowTarget,
@@ -2863,6 +2909,7 @@ export function SessionPane({
         current.revision,
         current.logEpoch,
       );
+      handleReplayAck(ack);
       if (ack.status !== "accepted" && ack.status !== "duplicate") {
         logger.warn(`[v4-pane] edit 被拒绝: ${ack.status} ${ack.reasonCode ?? ""}`);
         return false;
@@ -2870,7 +2917,7 @@ export function SessionPane({
       // fork ACK 只做旧协议解码兼容；新 edit 永不导航 child。blocked 由行内冲突弹窗处理。
       return ack;
     },
-    [dispatchCommand, sessionId],
+    [dispatchCommand, handleReplayAck, sessionId],
   );
 
   const dispatchRetryTurn = useCallback(
@@ -2895,7 +2942,8 @@ export function SessionPane({
     (target: ConversationRowTarget) => {
       void dispatchRetryTurn(target)
         .then((ack) => {
-          if (ack.status !== "accepted") {
+          handleReplayAck(ack);
+          if (ack.status !== "accepted" && ack.status !== "duplicate") {
             logger.warn(`[v4-pane] retry 被拒绝: ${ack.status} ${ack.reasonCode ?? ""}`);
           }
         })
@@ -2905,7 +2953,7 @@ export function SessionPane({
           });
         });
     },
-    [dispatchRetryTurn],
+    [dispatchRetryTurn, handleReplayAck],
   );
 
   /**
@@ -3763,7 +3811,7 @@ export function SessionPane({
     (quotaBanner.takesOverError ? null : projectedComposerError);
   useEffect(() => {
     setSendSubmissionError(null);
-  }, [sessionId]);
+  }, [sessionId, workspaceKey]);
   const handleDismissComposerError = useCallback(() => {
     if (draftModelReadinessError) {
       dismissDraftModelReadinessError();
@@ -4173,6 +4221,7 @@ export function SessionPane({
       draftMode={isDraft}
       draftConfig={draftConfig}
       composerDraft={composerDraft}
+      isCurrentComposer={isCurrentComposer}
       replaceComposerDraft={replaceComposerDraft}
       submissionReady={composerSubmissionReady}
       updateComposerContent={updateComposerContent}

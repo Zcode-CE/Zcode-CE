@@ -21,7 +21,8 @@
  * ③字形缺失或整段丢字（豆腐块 / 空段）。三者都是「视觉上也许看不出来，但交付物已经错了」，
  * 因此由结构检查与文本层断言承担，而不是靠渲染截图。
  */
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { writeReport } from "./lib/report-output.mjs";
 import { basename, extname } from "node:path";
 import process from "node:process";
 import { PAGE_SIZES, checkPdf } from "./lib/pdf-checks.mjs";
@@ -127,32 +128,40 @@ async function main() {
   if (extname(options.input).toLowerCase() !== ".pdf")
     return void argumentError("input must be a .pdf file");
   if (!existsSync(options.input)) return void argumentError("no such file: " + options.input);
+  let report;
   try {
-    const { report, failed } = checkPdf(options.input, options);
-    const json = toReportJson(report);
-    process.stdout.write(json);
-    if (options.out) writeFileSync(options.out, json);
-    process.exitCode = failed ? 1 : 0;
+    ({ report } = checkPdf(options.input, options));
   } catch (error) {
-    // 任何未预期失败也必须产出结构化 fail 与非空 detail（不允许「退出码 1 + 空 stdout」）
     const detail =
       (error instanceof Error && error.message.trim()) || "unknown failure while checking the PDF";
-    process.stdout.write(
-      toReportJson({
-        format: "pdf",
-        verdict: "fail",
-        checks: [{ id: "package", status: "fail", detail }],
-        summary: {
-          pages: 0,
-          fonts: [],
-          contentChars: 0,
-          visualCheck: "not_performed",
-          visualCheckReason: detail,
-        },
-      }),
-    );
-    process.exitCode = 1;
+    report = {
+      format: "pdf",
+      verdict: "fail",
+      checks: [{ id: "package", status: "fail", detail }],
+      summary: {
+        pages: 0,
+        fonts: [],
+        contentChars: 0,
+        visualCheck: "not_performed",
+        visualCheckReason: detail,
+      },
+    };
   }
+  // 先完成报告写入再输出唯一结果，避免写入失败时 stdout 拼接两份 JSON。
+  let json = toReportJson(report);
+  if (options.out !== undefined) {
+    try {
+      if (!(await writeReport(options.out, [options.input, options.textFile], json))) {
+        return void argumentError("--out must differ from the input PDF and source text");
+      }
+    } catch (error) {
+      report.verdict = "fail";
+      report.checks.push({ id: "output", status: "fail", detail: error.message });
+      json = toReportJson(report);
+    }
+  }
+  process.stdout.write(json);
+  process.exitCode = report.verdict === "pass" ? 0 : 1;
 }
 
 await main();

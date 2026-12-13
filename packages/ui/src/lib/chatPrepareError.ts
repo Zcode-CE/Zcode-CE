@@ -4,7 +4,27 @@ import {
   type ZCodeProvider,
   type ZCodeError,
 } from "@zcode/shared";
-import { normalizeZCodeUiError } from "@/lib/zcodeUiError.js";
+import type { CommandAck } from "@zcode/shared/zcode-protocol-v4";
+import { normalizeZCodeUiError, type ZCodeUiError } from "@/lib/zcodeUiError.js";
+
+export function submissionCommandError(ack: Pick<CommandAck, "reasonCode">, fallback: string) {
+  return Object.assign(new Error(ack.reasonCode ?? fallback), { code: ack.reasonCode });
+}
+
+export function buildSubmissionUiError(
+  error: unknown,
+  fallbackMessage: string,
+  taskId: string | null,
+): ZCodeUiError {
+  const { code, message: detail } = normalizeUnknownError(error);
+  const modelUnavailable = code === "modelUnavailable" || detail.includes("provider.notInRegistry");
+  return {
+    code: modelUnavailable ? "ZCODE_RUNTIME_MODEL_UNAVAILABLE" : (code ?? "SEND_FAILED"),
+    message: modelUnavailable ? detail : fallbackMessage,
+    detail,
+    ...(taskId ? { taskId } : {}),
+  };
+}
 
 export const MODEL_CONFIG_MISSING_UI_ERROR_CODE = "model_config_missing";
 
@@ -48,48 +68,6 @@ function buildWorkspacePrepareDetail(context: WorkspacePrepareErrorContext): str
     `reason=${context.reason} ` +
     `attempt=${context.attempt}/${context.maxAttempts}`
   );
-}
-
-function stringifyUnknownValue(value: unknown): string {
-  if (typeof value === "string") {
-    return value;
-  }
-  if (value === null) {
-    return "null";
-  }
-  if (value === undefined) {
-    return "undefined";
-  }
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
-    return String(value);
-  }
-
-  try {
-    const serialized = JSON.stringify(value);
-    if (serialized !== undefined) {
-      return serialized;
-    }
-  } catch {
-    // 部分错误对象会带循环引用，序列化失败时回退到 String，避免二次抛错覆盖原始错误。
-  }
-
-  return String(value);
-}
-
-export function getChatErrorMessage(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message || err.name || String(err);
-  }
-
-  if (typeof err === "object" && err !== null && "message" in err) {
-    const message = (err as { message?: unknown }).message;
-    const normalizedMessage = stringifyUnknownValue(message);
-    if (normalizedMessage !== "undefined" && normalizedMessage.length > 0) {
-      return normalizedMessage;
-    }
-  }
-
-  return stringifyUnknownValue(err);
 }
 
 function buildDisplayErrorInput(err: unknown, displayMessage: string | undefined): unknown {

@@ -9,7 +9,7 @@ import {
 } from "../src/v4/conversationTurnRenderUnits.js";
 
 /**
- * 长会话流式派生的复用契约（spec：docs/ui/chat-virtual-scroll.md「每帧派生成本」）。
+ * 长会话流式派生的复用契约。
  *
  * 回归的是上游 3.17.2 修掉的卡顿根因：选择器每帧对全部 rows 分组并逐轮确认「没变」，
  * 成本随历史长度线性增长。修复后历史段按 history 数组引用缓存，每帧只 materialize 尾轮。
@@ -120,6 +120,42 @@ test("尾轮被过滤掉时历史末项按最后一轮重新归一化", () => {
     buildConversationTurnRenderUnits(history, { nowMs: T0 + 1_000_000 }),
   );
   assert.equal(out.history.at(-1)?.isLastTurn, true);
+});
+
+test("同一张加速卡只在到期后标记组尾，即使被中断的尾轮本身没有输出", () => {
+  const select = createConversationTurnRenderUnitsSelector();
+  const expiresAt = T0 + 100;
+  const card = {
+    schemaVersion: 1 as const,
+    cardId: "card",
+    taskId: "task",
+    provider: "provider",
+    model: "model",
+    issuedAt: T0,
+    expiresAt,
+  };
+  const history = [
+    { ...userInput("first", "问题", T0), highspeed: card },
+    assistantText("first", "回答", "complete", T0 + 1),
+  ];
+  const tail = [{ ...userInput("last", "追问", T0 + 2), highspeed: card }];
+  const at = (nowMs: number) => ({ nowMs, sessionPhase: "completedInterrupted" as const });
+  const before = select({ history, tail }, at(expiresAt - 1));
+  assert.equal(before.tail[0]!.showHighspeedOutputFooter, undefined);
+  const expired = select({ history, tail }, at(expiresAt));
+  assert.equal(expired.history, before.history);
+  assert.equal(expired.history[0]!.showHighspeedOutputFooter, undefined);
+  assert.equal(expired.tail[0]!.showHighspeedOutputFooter, true);
+  assert.deepEqual(
+    [...expired.history, ...expired.tail],
+    buildConversationTurnRenderUnits([...history, ...tail], at(expiresAt)),
+  );
+  const next = select({ history, tail }, at(expiresAt + 1));
+  assert.equal(next.tail[0], expired.tail[0]);
+
+  // 回放窗口缩短后不能把已移出窗口的回答算到一张没有可见输出的卡上。
+  const truncated = select({ history: [], tail }, at(expiresAt + 1));
+  assert.equal(truncated.tail[0]!.showHighspeedOutputFooter, undefined);
 });
 
 test("sameItems 只做逐项引用比较", () => {

@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { isCredentialDecryptError } from "@zcode/shared";
-import { SHARED_ZCODE_CREDENTIAL_KEYS, type SharedZCodeCredentialStore } from "@zcode/adapters";
+import type { UnreadableCredential } from "@zcode/shared/credential-security";
+import {
+  SHARED_ZCODE_CREDENTIAL_KEYS,
+  type CliOAuthUser,
+  type SharedZCodeCredentialStore,
+} from "@zcode/adapters";
+import { throwIfAborted } from "./auth-login-abort.js";
 import { ZCodeCliLoginError } from "./auth-login-error.js";
 
 /**
@@ -15,8 +20,27 @@ import { ZCodeCliLoginError } from "./auth-login-error.js";
 
 export type LoginProviderId = "bigmodel" | "zai";
 
-/** 明文快照：null 只表示「键不存在」（= 期望「必须不存在」），不是空值。 */
-export type CredentialSnapshot = Readonly<Record<string, string | null>>;
+/** 直接交给 updateMany 的整组期望；坏值不进入明文集合，不能与不存在的键混用。 */
+export interface CredentialSnapshot {
+  readonly expected: Readonly<Record<string, string | null>>;
+  readonly expectedUnreadable: ReadonlyMap<string, UnreadableCredential>;
+  readonly assertCurrent?: () => void;
+}
+
+async function captureSnapshot(
+  credentialStore: Pick<SharedZCodeCredentialStore, "loadMany">,
+  keys: readonly string[],
+  signal?: AbortSignal,
+): Promise<CredentialSnapshot> {
+  const expectedUnreadable = new Map<string, UnreadableCredential>();
+  const expected = await credentialStore.loadMany(keys, expectedUnreadable);
+  // 取消可发生在授权完成后等文件锁时；必须由 updateMany 在真正写入前复核。
+  return {
+    expected,
+    expectedUnreadable,
+    assertCurrent: signal ? () => throwIfAborted(signal) : undefined,
+  };
+}
 
 /**
  * 会话组键：登录提交的比较集合。
@@ -33,27 +57,35 @@ export function createLoginSessionRevision(): string {
   return randomUUID();
 }
 
-/**
- * 读取登录开始时的会话快照。
- *
- * 时机就是「发起登录」：待授权期间另一进程可能完成登录，只有拿这份快照比较，才能把
- * 迟到的旧响应整组丢掉。会话键里有解不开的密文时基线不成立，按 Host 同一步骤做损坏恢复
- * （SPEC §7.3）：强制清空会话命名空间并轮换版本，再以清空后的快照继续 —— 只清会话键，
- * 账号、插件、MCP 等其他凭据不受影响。
- */
+/** 授权尚未成功时没有删除旧登录的权限；坏键随可读值一起交给提交时的锁内复核。 */
 export async function captureLoginSessionSnapshot(
-  credentialStore: Pick<SharedZCodeCredentialStore, "loadMany" | "updateMany">,
+  credentialStore: Pick<SharedZCodeCredentialStore, "loadMany">,
+  signal?: AbortSignal,
 ): Promise<CredentialSnapshot> {
-  try {
-    return await credentialStore.loadMany(LOGIN_SESSION_KEYS);
-  } catch (error) {
-    if (!isCredentialDecryptError(error)) throw error;
-    await credentialStore.updateMany({
-      ...Object.fromEntries(LOGIN_SESSION_KEYS.map((key) => [key, null] as const)),
-      [SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision]: createLoginSessionRevision(),
-    });
-    return await credentialStore.loadMany(LOGIN_SESSION_KEYS);
+  return captureSnapshot(credentialStore, LOGIN_SESSION_KEYS, signal);
+}
+
+/** Host 读 zai 时按后端 data.user 原样解析，读 bigmodel 时要求归一化的 id/username/displayName。 */
+export function serializeLoginUserInfo(providerId: LoginProviderId, user: CliOAuthUser): string {
+  if (providerId === "zai") {
+    return JSON.stringify(user);
   }
+  const username = user.name || user.email || user.user_id;
+  return JSON.stringify({
+    id: user.user_id,
+    username,
+    displayName: username,
+    rawProfile: user,
+  });
+}
+
+/** 过期会话和账号组都不能覆盖其他进程刚提交的凭据。 */
+export function supersededLoginError(): ZCodeCliLoginError {
+  return new ZCodeCliLoginError(
+    "credential_conflict",
+    "Another sign-in updated the stored credentials during this login, so this result was discarded. " +
+      "Please retry login.",
+  );
 }
 
 /** 一次登录要落的字段。缺失的 refresh token 不写键，保持既有值的字段级合并语义。 */
@@ -75,6 +107,7 @@ export async function commitLoginSessionChange(
   credentialStore: Pick<SharedZCodeCredentialStore, "updateMany">,
   snapshot: CredentialSnapshot,
   change: LoginSessionChange,
+  sessionRevision = createLoginSessionRevision(),
 ): Promise<boolean> {
   const providerKeys = loginProviderKeys(change.providerId);
   const changes: Record<string, string | null> = {
@@ -82,10 +115,10 @@ export async function commitLoginSessionChange(
     [SHARED_ZCODE_CREDENTIAL_KEYS.zcodeJwtToken]: change.zcodeJwtToken,
     [providerKeys.accessToken]: change.accessToken,
     [providerKeys.userInfo]: change.userInfoRaw,
-    [SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision]: createLoginSessionRevision(),
+    [SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision]: sessionRevision,
   };
   if (change.refreshToken) changes[providerKeys.refreshToken] = change.refreshToken;
-  return await credentialStore.updateMany(changes, { expected: snapshot });
+  return await credentialStore.updateMany(changes, snapshot);
 }
 
 /** 账号连接凭据组的键（CLI 私有命名空间，与 OAuth 会话键分开提交）。 */
@@ -106,48 +139,34 @@ export interface StandaloneAccountCredentials extends StandaloneAccountCredentia
  * 哪个账号的 API Key，而 Host 的 OAuth 登录会整体换掉当前账号（且不写这个键）。若不看版本
  * 键，CLI 的旧响应会把 identity 改回上一个账号 —— 这正是「CLI 覆盖 Host 新登录」的另一条路径。
  *
- * 快照里只要有一个键解不开，每次登录都会卡在读取处；因此按「密文解不开」错误码做一次自愈：
- * 逐键复检定位坏键，交给 store 在锁内再确认一次仍损坏才删，然后重取快照。只删坏键、可读的
- * 值留在快照里继续充当 CAS 期望值；存储不可用不是坏密文，直接上抛。自愈后仍读不出来时抛带
- * credential_unreadable 码的错误，避免把「凭据解不开」伪装成配置写入失败。
+ * 连接密钥和身份只有在本次配置成功提交时才替换，不能预先删除。账号组不拥有 OAuth 版本，
+ * 该键损坏时必须明确报错，不能当成缺失跳过比较或顺手删掉它。
  */
 export async function captureStandaloneAccountSnapshot(
-  credentialStore: Pick<SharedZCodeCredentialStore, "deleteUnreadable" | "load" | "loadMany">,
+  credentialStore: Pick<SharedZCodeCredentialStore, "loadMany">,
   keys: StandaloneAccountCredentialKeys,
+  signal?: AbortSignal,
 ): Promise<CredentialSnapshot> {
-  const snapshotKeys = [
-    keys.identityCredentialKey,
-    keys.apiKeyCredentialKey,
+  const snapshot = await captureSnapshot(
+    credentialStore,
+    [
+      keys.identityCredentialKey,
+      keys.apiKeyCredentialKey,
+      SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision,
+    ],
+    signal,
+  );
+  const revisionFailure = snapshot.expectedUnreadable.get(
     SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision,
-  ];
-  try {
-    return await credentialStore.loadMany(snapshotKeys);
-  } catch (error) {
-    // 只按错误码判定可清理：按文案判定会把「存储不可用」也算成坏密文，误删别的进程的凭据。
-    if (!isCredentialDecryptError(error)) throw error;
-    // 批量读取只报「有值解不开」、不说是哪个键：逐键复检，避免把可读的组键一并删掉。
-    const unreadableKeys: string[] = [];
-    for (const key of snapshotKeys) {
-      try {
-        await credentialStore.load(key);
-      } catch (keyError) {
-        if (!isCredentialDecryptError(keyError)) throw keyError;
-        unreadableKeys.push(key);
-      }
-    }
-    if (unreadableKeys.length > 0) await credentialStore.deleteUnreadable(unreadableKeys);
-    try {
-      return await credentialStore.loadMany(snapshotKeys);
-    } catch (retryError) {
-      if (!isCredentialDecryptError(retryError)) throw retryError;
-      throw new ZCodeCliLoginError(
-        "credential_unreadable",
-        "Stored account credentials cannot be decrypted after automatic repair. " +
-          "Retry login; if the error persists, delete the shared credentials file and sign in again.",
-        { cause: retryError },
-      );
-    }
+  );
+  if (revisionFailure) {
+    throw new ZCodeCliLoginError(
+      "credential_unreadable",
+      "The stored sign-in version cannot be decrypted. Sign in again before configuring the account.",
+      { cause: revisionFailure.toError() },
+    );
   }
+  return snapshot;
 }
 
 /**
@@ -160,13 +179,20 @@ export async function commitStandaloneAccountCredentials(
   credentialStore: Pick<SharedZCodeCredentialStore, "updateMany">,
   snapshot: CredentialSnapshot,
   credentials: StandaloneAccountCredentials,
+  loginRevision?: string,
 ): Promise<boolean> {
+  // 账号快照取得前也可能发生换号：不能拿别人的新版本替本次旧登录背书。
+  if (
+    loginRevision !== undefined &&
+    snapshot.expected[SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision] !== loginRevision
+  )
+    return false;
   return await credentialStore.updateMany(
     {
       [credentials.identityCredentialKey]: credentials.accountIdentity,
       [credentials.apiKeyCredentialKey]: credentials.apiKey,
     },
-    { expected: snapshot },
+    snapshot,
   );
 }
 

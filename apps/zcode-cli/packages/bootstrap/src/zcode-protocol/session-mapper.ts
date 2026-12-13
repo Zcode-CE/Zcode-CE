@@ -128,7 +128,8 @@ export async function buildSessionSnapshot(input: {
     }),
     slashCommands: await listProtocolSlashCommands({
       ...input.slashCommandOptions,
-      workingDirectory: input.workspace.workspacePath,
+      workingDirectory:
+        input.slashCommandOptions?.workingDirectory ?? input.workspace.workspacePath,
     }),
     goalStats: buildGoalStats(projection, input.messages),
     todos: input.todos?.map(mapTodoItem) ?? [],

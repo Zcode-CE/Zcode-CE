@@ -1,16 +1,10 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { CreateSessionInput, ProjectId, SessionId } from "@zcode/contracts";
-import {
-  backupSessionDatabaseBeforeMigration,
-  readSessionDatabaseBackupManifest,
-  SESSION_DATABASE_BACKUP_RETENTION,
-} from "../src/storage/session-store/migration-backup.js";
+import { checksum, createDatabaseAt, ledgerIds, tempDir } from "./migrationFixtures.js";
 import {
   DEFAULT_SQLITE_STARTUP_LOCK_TIMEOUT_MS,
   runSqliteSessionMigrations,
@@ -26,52 +20,21 @@ import {
 } from "../src/storage/session-store/sqlite-session-store.js";
 
 /**
- * 会话库迁移 0023–0026 + schema_too_new 守卫 + 删除凭据可解释错误。
+ * 会话库迁移 0023 起的结构、schema_too_new 守卫和删除凭据可解释错误。
  *
  * 每条用例都对应一个只会在真实用户库上暴露的失效形态：
  * ① 一条迁移写错 ⇒ 新库建不起来（启动即失败）；
  * ② 已是最新库被重复记账/重复备份 ⇒ 每次启动都写盘，多窗口互相等锁；
  * ③ 库比程序新却继续写 ⇒ 在「不理解的结构」上写坏数据（旧版最危险的失效）；
  * ④ 结构已在、账本未记账（官方开发构建或中断） ⇒ 重复 alter/建表直接失败，库打不开；
- * ⑤ 迁移前没有可用备份 ⇒ 「迁完才发现语义不对」时无路可退；
+ * ⑤ 迁移快照与回退边界见 migrationBackup.test.ts；
  * ⑥ 官方正在彻底删除某会话 ⇒ 用户看到 SQLite 触发器原文 session-data.deleting。
  */
 
 const KNOWN_MAX_ID = SQLITE_MIGRATIONS.at(-1)?.id ?? "";
 
-function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), "zcode-migration-0023-"));
-}
-
-function checksum(sql: string): string {
-  return createHash("sha256").update(sql.trim()).digest("hex");
-}
-
 function ensureParentDirectory(dbPath: string): void {
   mkdirSync(dirname(dbPath), { recursive: true });
-}
-
-/** 造一个「已发布到第 count 条」的库：结构 + 账本都按冻结清单写，等价于该版本发布的库。 */
-function createDatabaseAt(dbPath: string, count: number): void {
-  ensureParentDirectory(dbPath);
-  const db = new DatabaseSync(dbPath);
-  try {
-    db.exec(
-      "create table schema_migration (id text primary key, checksum text not null, " +
-        "app_version text, time_applied integer not null)",
-    );
-    db.exec("begin immediate");
-    for (const migration of SQLITE_MIGRATIONS.slice(0, count)) {
-      if (migration.apply) migration.apply(db);
-      else db.exec(migration.sql);
-      db.prepare(
-        "insert into schema_migration (id, checksum, app_version, time_applied) values (?, ?, ?, ?)",
-      ).run(migration.id, checksum(migration.sql), migration.appVersion, Date.now());
-    }
-    db.exec("commit");
-  } finally {
-    db.close();
-  }
 }
 
 function runMigrations(dbPath: string, runOptions: SqliteSessionMigrationRunOptions = {}): void {
@@ -91,13 +54,6 @@ function withReadOnlyDatabase<T>(dbPath: string, read: (db: DatabaseSync) => T):
   } finally {
     db.close();
   }
-}
-
-function ledgerIds(db: DatabaseSync): string[] {
-  return db
-    .prepare("select id from schema_migration order by id")
-    .all()
-    .map((row) => String(row.id));
 }
 
 function schemaDump(db: DatabaseSync): string[] {
@@ -156,7 +112,7 @@ function sessionInput(id: string): CreateSessionInput {
   };
 }
 
-test("① 空库从 0 连续迁到 0026：账本、软删列、删除表与 74 条触发器、父会话索引一次建齐", () => {
+test("① 空库从 0 连续迁到最新：软删列、删除表与 74 条触发器、父会话索引一次建齐", () => {
   const root = tempDir();
   const dbPath = join(root, "cli", "db", "db.sqlite");
   const backupRootDir = join(root, "backup");
@@ -164,7 +120,7 @@ test("① 空库从 0 连续迁到 0026：账本、软删列、删除表与 74 �
     runMigrations(dbPath, { backupRootDir });
     const ids = withReadOnlyDatabase(dbPath, (db) => ledgerIds(db));
     assert.equal(ids.at(-1), KNOWN_MAX_ID);
-    assert.equal(ids.at(-1), "0026_dwf_run_parent_session_index");
+    assert.ok(ids.includes("0026_dwf_run_parent_session_index"));
     assert.equal(ids.length, SQLITE_MIGRATIONS.length);
     withReadOnlyDatabase(dbPath, (db) => {
       // 0025 的 74 条触发器是「官方删除中」屏障的全部内容；少一条就有一条写路径漏过。
@@ -185,7 +141,7 @@ test("① 空库从 0 连续迁到 0026：账本、软删列、删除表与 74 �
   }
 });
 
-test("② 已到 0026 的库再打开不改账本、不做备份", () => {
+test("② 最新库再打开不改账本、不做备份", () => {
   const root = tempDir();
   const dbPath = join(root, "cli", "db", "db.sqlite");
   const backupRootDir = join(root, "backup");
@@ -211,7 +167,7 @@ test("③ 账本里有更高未知 id ⇒ 抛 schema_too_new，且一行 DDL 都
   const dbPath = join(root, "cli", "db", "db.sqlite");
   const backupRootDir = join(root, "backup");
   try {
-    // 只到 0022 的库：若守卫缺失，runner 会顺手把 0023–0026 建出来（这是可判别的差异）。
+    // 只到 0022 的库：若守卫缺失，runner 会顺手执行后续迁移。
     createDatabaseAt(dbPath, 22);
     const injector = new DatabaseSync(dbPath);
     try {
@@ -219,27 +175,58 @@ test("③ 账本里有更高未知 id ⇒ 抛 schema_too_new，且一行 DDL 都
         .prepare(
           "insert into schema_migration (id, checksum, app_version, time_applied) values (?, ?, ?, ?)",
         )
-        .run("0027_future_migration", "unknown-checksum", "9.9.9", Date.now());
+        .run("0028_future_migration", "unknown-checksum", "9.9.9", Date.now());
       assert.equal(ledgerIds(injector).length, 23);
     } finally {
       injector.close();
     }
     const before = readState(dbPath);
+    const originalFile = readFileSync(dbPath);
     assert.throws(
       () => runMigrations(dbPath, { backupRootDir }),
       (error: unknown) => {
         const migrationError = error as { kind?: string; migrationId?: string };
         assert.equal(migrationError.kind, "schema_too_new");
-        assert.equal(migrationError.migrationId, "0027_future_migration");
+        assert.equal(migrationError.migrationId, "0028_future_migration");
         return true;
       },
     );
+    // 切换到 WAL 本身也会改写数据库头，拒绝升级时连这一步都不能执行。
+    assert.deepEqual(readFileSync(dbPath), originalFile);
+    assert.equal(existsSync(backupRootDir), false);
     const after = readState(dbPath);
     // 账本没多一行、sqlite_master 没多一个对象：守卫 rollback 后等价于「没打开过」。
     assert.deepEqual(after.ledgerIds, before.ledgerIds);
     assert.deepEqual(after.schema, before.schema);
     assert.equal(after.ledgerIds.includes("0023_session_soft_delete_outcome"), false);
     assert.equal(sessionColumns(dbPath).includes("time_deleted"), false, "失败路径不得留下软删列");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("已记账的上游 0027 校验和与 CE 互认，不补写或备份", () => {
+  const root = tempDir();
+  const dbPath = join(root, "db.sqlite");
+  const backupRootDir = join(root, "backup");
+  try {
+    createDatabaseAt(dbPath, 26);
+    const db = new DatabaseSync(dbPath);
+    try {
+      const sql = ["session", "session_purge"]
+        .map((table) => `alter table ${table} add column owner_project_path text;`)
+        .join("\n          ");
+      db.exec(sql);
+      db.prepare(
+        "insert into schema_migration (id, checksum, app_version, time_applied) values (?, ?, ?, ?)",
+      ).run("0027_session_owner_project_path", checksum(sql), "0.17.3", Date.now());
+    } finally {
+      db.close();
+    }
+    const before = readState(dbPath);
+    runMigrations(dbPath, { backupRootDir });
+    assert.deepEqual(readState(dbPath), before);
+    assert.equal(existsSync(backupRootDir), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -309,53 +296,6 @@ test("④ 0023/0025 半结构（结构已在、账本未记账）⇒ apply 补�
   }
 });
 
-test("⑤ 备份：manifest + sha256 + quick_check 自检，只保留最近两份", () => {
-  const root = tempDir();
-  const dbPath = join(root, "cli", "db", "db.sqlite");
-  const backupRootDir = join(root, "backup");
-  try {
-    runMigrations(dbPath, { backupRootDir });
-    const db = new DatabaseSync(dbPath);
-    try {
-      const appliedMigrationIds = ledgerIds(db);
-      const first = backupSessionDatabaseBeforeMigration(db, dbPath, {
-        backupRootDir,
-        appliedMigrationIds,
-      });
-      assert.equal(first.kind, "created");
-      if (first.kind !== "created") throw new Error("unreachable");
-      const manifest = readSessionDatabaseBackupManifest(first.directory);
-      assert.ok(manifest, "manifest 必须可解析");
-      assert.equal(manifest.databaseLabel, basename(dirname(dirname(dbPath))));
-      assert.deepEqual(manifest.migrations, appliedMigrationIds);
-      assert.equal(
-        manifest.sha256,
-        createHash("sha256")
-          .update(readFileSync(join(first.directory, "db.sqlite")))
-          .digest("hex"),
-      );
-      assert.ok(manifest.databaseBytes > 0);
-      const copy = new DatabaseSync(join(first.directory, "db.sqlite"), { readOnly: true });
-      try {
-        const row = copy.prepare("pragma quick_check").get() as Record<string, unknown>;
-        assert.equal(Object.values(row)[0], "ok");
-      } finally {
-        copy.close();
-      }
-      for (let index = 0; index < SESSION_DATABASE_BACKUP_RETENTION; index += 1) {
-        backupSessionDatabaseBeforeMigration(db, dbPath, { backupRootDir, appliedMigrationIds });
-      }
-      // 目录名带毫秒时间 + 随机后缀，同一毫秒内也不会互相覆盖。
-      const remaining = readdirSync(backupRootDir).filter((name) => name.startsWith("cli-"));
-      assert.equal(remaining.length, SESSION_DATABASE_BACKUP_RETENTION);
-    } finally {
-      db.close();
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("⑥ 官方删除凭据在库时，写入抛可解释的 SESSION_DELETING 而不是触发器原文", async () => {
   const root = tempDir();
   const dbPath = join(root, "cli", "db", "db.sqlite");
@@ -364,28 +304,50 @@ test("⑥ 官方删除凭据在库时，写入抛可解释的 SESSION_DELETING �
     const targetSessionId = "sess_official_purging";
     const seeding = new DatabaseSync(dbPath);
     try {
-      seeding
-        .prepare(
-          "insert into session_purge (session_id, root_id, operation_id, retained_artifacts, workspace_path, workspace_identity, state) values (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .run(targetSessionId, targetSessionId, "op-1", "[]", "/tmp/workspace", null, "deleting");
+      const mark = seeding.prepare(
+        "insert into session_purge (session_id, root_id, operation_id, retained_artifacts, workspace_path, state) values (?, ?, ?, ?, ?, ?)",
+      );
+      mark.run(targetSessionId, targetSessionId, "op-1", "[]", root, "deleting");
+      mark.run("deleted", "deleted", "op-2", "[]", root, "deleted");
+      seeding.exec(`create trigger another_guard before insert on session when new.id='other'
+        begin select raise(abort, 'other session-data.deleting-hint'); end`);
     } finally {
       seeding.close();
     }
     const store = createSqliteSessionStore({ dbPath, backupRootDir: join(root, "backup") });
     try {
-      await assert.rejects(
-        () => store.createSession(sessionInput(targetSessionId)),
-        (error: unknown) => {
-          const mapped = error as { code?: string; message?: string };
-          // 稳定 code 让 UI 按 code 本地化（zcode.error.SESSION_DELETING）；触发器原文只留在 cause。
-          assert.equal(mapped.code, SESSION_DELETING_ERROR_CODE);
-          assert.match(mapped.message ?? "", /newer ZCode version/);
-          assert.equal((mapped.message ?? "").includes("session-data.deleting"), false);
-          return true;
-        },
+      const deletionError = (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal("code" in error && error.code, SESSION_DELETING_ERROR_CODE);
+        assert.equal("reasonCode" in error && error.reasonCode, SESSION_DELETING_ERROR_CODE);
+        assert.match(error.message, /new session/i);
+        assert.doesNotMatch(error.message, /session-data\.deleting/);
+        assert.ok(error.cause instanceof Error && error.cause.message === "session-data.deleting");
+        return true;
+      };
+      for (const id of [targetSessionId, "deleted"]) {
+        await assert.rejects(() => store.createSession(sessionInput(id)), deletionError);
+        assert.equal(await store.getSession(id as SessionId), null);
+      }
+      // 工作流追加事件用 INSERT … RETURNING 取回序号；跨会话产物引用也会触发 0025。
+      const journal = store.workflowJournalStore();
+      const runId = "run-unrelated";
+      journal.createRun({ runId, status: "running", caps: { maxConcurrency: 1 }, spentTokens: 0 });
+      assert.throws(
+        () =>
+          journal.appendEvent(runId, {
+            type: "log",
+            message: `zcode-artifact://${targetSessionId}/output`,
+          }),
+        deletionError,
       );
-      // 其他会话不受影响：守卫只换「正在删除」这一种失败。
+      assert.deepEqual(journal.listEvents(runId), []);
+      assert.equal(journal.appendEvent(runId, { type: "log", message: "ok" }).sequence, 0);
+      // 其他触发器恰好含相近字样，不能谎报删除。
+      await assert.rejects(() => store.createSession(sessionInput("other")), {
+        code: "ERR_SQLITE_ERROR",
+        message: "other session-data.deleting-hint",
+      });
       const created = await store.createSession(sessionInput("sess_unrelated"));
       assert.equal(created.id, "sess_unrelated");
     } finally {
@@ -396,7 +358,7 @@ test("⑥ 官方删除凭据在库时，写入抛可解释的 SESSION_DELETING �
   }
 });
 
-test("⑦ 异步启动路径（openStartup，Desktop Host/CLI 带进度）同样迁到 0026 并报告 ready", async () => {
+test("⑦ 异步启动路径（openStartup，Desktop Host/CLI 带进度）同样迁到最新并报告 ready", async () => {
   const root = tempDir();
   const dbPath = join(root, "cli", "db", "db.sqlite");
   const backupRootDir = join(root, "backup");
@@ -408,7 +370,7 @@ test("⑦ 异步启动路径（openStartup，Desktop Host/CLI 带进度）同样
       { onProgress: async (progress) => void phases.push(progress.phase) },
     );
     try {
-      assert.equal(store.debugMigrationIds().at(-1), "0026_dwf_run_parent_session_index");
+      assert.equal(store.debugMigrationIds().at(-1), KNOWN_MAX_ID);
     } finally {
       store.close();
     }

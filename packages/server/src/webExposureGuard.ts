@@ -1,44 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 
-/**
- * 跨站请求防护（CSRF）与安全响应头。
- *
- * 背景（威胁模型，依据 `.local/reports/security/web-security/SURVEY.md` 的 G1/G2/G5）：
- * - 本服务的凭据是 cookie（`zcode_lite_token`），而 cookie 会被浏览器**自动附带**；
- * - WebSocket 握手**不受同源策略约束**：RFC 6455 §10.2 指出，当 WebSocket 由浏览器里的
- *   网页使用时，浏览器用 origin 模型限制哪些页面能连；而该协议**唯一**的服务端防护手段就是
- *   §4.1 说的「校验 `Origin` 头，不接受就回一个 HTTP 错误码」；
- * - HTTP 侧的写操作（如 `POST /api/rpc-host-capability`）同样可被跨站表单触发。
- *
- * 因此：**不做来源校验时，一个已授权的浏览器会话 + 任意一个恶意页面 = 完全接管工作区**。
- *
- * 语义与取舍（与 docs/development/web-remote-control.md「跨站请求防护与安全响应头」同口径）：
- * 1. **只校验来源，不校验用户**：用户身份仍由网关的令牌中间件负责；本模块是并列的第二道闸。
- * 2. **保护面**：全部 `/ws*` 升级请求 + 写方法的 HTTP 请求（非 GET/HEAD/OPTIONS）。
- *    读方法的 GET 不做拦截（跨站读会被浏览器同源策略挡住，且我们不发 CORS 头）。
- * 3. **同源定义**：`Origin` 去掉默认端口后的串 == 请求 `Host` 去掉默认端口后的串
- *    （附协议/主机/端口三元组一致性检查）。不比 IP，因此 127.0.0.1 与 localhost 视为**不同源**
- *    —— 这是标准口径，宁可让运维显式登记，也不放宽判定。
- * 4. **缺 `Origin` 时放行**（**这是有意的取舍，不是遗漏**）：非浏览器客户端（CLI、桌面、
- *    `ws` 库、本仓库的鉴权覆盖测试）不发该头，而浏览器对**任何跨站请求都会发**，
- *    所以「无 Origin 即放行」不放宽浏览器的跨站面，却避免打断既有非浏览器链路。
- *    代价写清：该策略无法防御一个「不发 Origin 的非浏览器恶意客户端」——但那种客户端
- *    本来就不受浏览器规则约束（它可以随意伪造 Origin），所以来源校验对它毫无意义，
- *    真正拦住它的是令牌那一层。
- * 5. **跨源合法部署**由 `trustedOrigins`（环境变量 `ZCODE_SERVER_TRUSTED_ORIGINS`，
- *    逗号分隔）放行：反代在不同域名、端口映射不同时才需要显式声明。此项与前四项不同，
- *    是**新增**的配置机制。
- * 6. **拒绝语义**：统一 403 且带可操作原因（不泄漏内部地址）。
- */
-
+// 浏览器会自动附带凭据，写操作和 WebSocket 握手都需检查来源，不能只依赖 Cookie。
 const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-
-/** 在 HTTP 层拒绝升级时用的状态行文案（避免为一个 3 项映射引入 node:http 依赖）。 */
-const STATUS_CODES_BY_CODE: Record<number, string> = {
-  400: "Bad Request",
-  401: "Unauthorized",
-  403: "Forbidden",
-};
 
 /** 默认端口：用于把 `https://a` 与 `https://a:443` 视为同一来源（标准端口等价）。 */
 const DEFAULT_PORTS: Record<string, string> = { "http:": "80", "https:": "443" };
@@ -82,7 +45,7 @@ function toOrigin(protocol: string, endpoint: string): string {
   );
 }
 
-/** 解析一条来源配置（`https://host[:port]`），非法值返回 null。 */
+/** 读取逗号分隔的来源列表，忽略无法解析的条目。 */
 export function parseTrustedOrigins(raw: string | undefined): string[] {
   if (!raw?.trim()) {
     return [];
@@ -100,35 +63,17 @@ export function parseTrustedOrigins(raw: string | undefined): string[] {
         parsed.push(toOrigin(url.protocol, endpoint));
       }
     } catch {
-      // 非法项忽略：一个写错的域名不应让整个服务起不来（启动期会告警）。
+      // 无法解析的项不参与匹配，启动日志只列出生效来源。
     }
   }
   return parsed;
 }
 
-/**
- * 求请求的「自我来源」：浏览器在同源时给出的 Origin 就是它。
- *
- * `Host` 头是唯一第一手信息（`c.req.url` 在 Hono/Node 下由它派生）。
- */
-function resolveSelfOrigin(
-  hostHeader: string | undefined,
-  protocol: string | undefined,
-  requestUrl: string,
-): string | null {
-  if (!hostHeader) {
-    return null;
-  }
-  let effectiveProtocol = protocol === "https:" ? "https:" : "http:";
-  if (!protocol && requestUrl) {
-    try {
-      effectiveProtocol = new URL(requestUrl).protocol === "https:" ? "https:" : "http:";
-    } catch {
-      // 调用方给了畸形 URL：按 http 处理（不影响来源判定的严格性，只是默认端口口径）。
-    }
-  }
-  const endpoint = normalizeEndpoint(hostHeader, effectiveProtocol);
-  return endpoint ? toOrigin(effectiveProtocol, endpoint) : null;
+interface RequestOrigin {
+  originHeader?: string;
+  hostHeader?: string;
+  /** 服务实际收到的请求协议，不是代理转发头。 */
+  protocol?: string;
 }
 
 export interface CrossSiteDecision {
@@ -148,25 +93,14 @@ export function shouldGuardRequest(method: string, pathname: string): boolean {
   return STATE_CHANGING_METHODS.has(method.toUpperCase());
 }
 
-/**
- * 判定一次请求是否允许通过。导出为纯函数，便于逐档钉测试与反向验证。
- */
+/** 由调用方先判断路径和方法；这里先匹配同源，再匹配显式登记的来源。 */
 export function evaluateRequestOrigin(
-  params: {
-    method: string;
-    pathname: string;
-    originHeader?: string;
-    hostHeader?: string;
-    /** 请求协议（http:/https:），用于把自身 host 与 Origin 归一化到同一口径。 */
-    protocol?: string;
-    /** 完整请求 URL；仅在缺 protocol 时用于推断协议。 */
-    requestUrl?: string;
-  },
+  params: RequestOrigin,
   trustedOrigins: readonly string[] = [],
 ): CrossSiteDecision {
   const origin = params.originHeader?.trim();
   if (!origin) {
-    // 见文件头第 4 条：非浏览器客户端不发 Origin，放行是有意的取舍。
+    // 兼容不发送 Origin 的 CLI 和桌面客户端，令牌仍由后续中间件校验。
     return { allowed: true };
   }
   // 浏览器在跨站时会把 Origin 设成字面量 "null"（sandbox iframe、data:、部分重定向场景）。
@@ -190,9 +124,12 @@ export function evaluateRequestOrigin(
   }
   const exactOrigin = toOrigin(parsed.protocol, originEndpoint);
 
-  const selfOrigin = resolveSelfOrigin(params.hostHeader, params.protocol, params.requestUrl ?? "");
-  if (selfOrigin && exactOrigin === selfOrigin) {
-    return { allowed: true };
+  if (params.hostHeader) {
+    const protocol = params.protocol === "https:" ? "https:" : "http:";
+    const endpoint = normalizeEndpoint(params.hostHeader, protocol);
+    if (endpoint && exactOrigin === toOrigin(protocol, endpoint)) {
+      return { allowed: true };
+    }
   }
   if (trustedOrigins.includes(exactOrigin)) {
     return { allowed: true };
@@ -206,56 +143,34 @@ export function evaluateRequestOrigin(
   };
 }
 
-/**
- * 判定一次 **WebSocket 升级请求**是否允许。与 HTTP 的判定共用同一份口径
- * （`evaluateRequestOrigin`），差别只在调用点与响应通道（见 `rejectUpgrade`）。
- */
+/** WebSocket 在 Node upgrade 入口校验，拒绝时不进入适配器。 */
 export function evaluateUpgradeOrigin(
-  params: {
-    pathname: string;
-    originHeader?: string;
-    hostHeader?: string;
-    protocol?: string;
-    requestUrl?: string;
-  },
+  params: RequestOrigin & { pathname: string },
   trustedOrigins: readonly string[] = [],
 ): CrossSiteDecision {
   if (!shouldGuardRequest("GET", params.pathname)) {
     return { allowed: true };
   }
-  return evaluateRequestOrigin({ method: "GET", ...params }, trustedOrigins);
+  return evaluateRequestOrigin(params, trustedOrigins);
 }
 
 /**
- * 在 **HTTP 层**拒绝一次 WebSocket 升级。
- *
- * 为什么不能只在 Hono 中间件里 `return c.json(..., 403)`：`@hono/node-ws` 的升级适配器
- * 拿到响应后**只取 statusCode，自己拼一条 `Content-Length: 0` 的响应**，我们的 JSON 原因
- * 与安全响应头**都会丢掉**（实测见 webOriginGuard.test.ts 的「跨站 WS 拒绝」两档断言）。
- * 这里直接写 socket，才能保证被拒的客户端拿到可操作原因与安全头。
- *
- * 返回 true 表示已拒绝（调用方必须**不要**再 `wss.handleUpgrade`）。
+ * 直接给升级请求返回带安全头的 JSON 原因。拒绝后不得再交给 WebSocket 适配器。
  */
 export function rejectUpgrade(params: {
   socket: { write(data: string): unknown; destroy?(): unknown; end(data?: string): unknown };
-  statusCode?: number;
   reason: string;
-  extraHeaders?: Record<string, string>;
-}): true {
-  const status = params.statusCode ?? 403;
+  extraHeaders: Record<string, string>;
+}): void {
   const body = JSON.stringify({ error: params.reason });
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": String(Buffer.byteLength(body, "utf8")),
     Connection: "close",
-    ...(params.extraHeaders ?? {}),
+    ...params.extraHeaders,
   };
   const head =
-    "HTTP/1.1 " +
-    status +
-    " " +
-    (STATUS_CODES_BY_CODE[status] ?? "Forbidden") +
-    "\r\n" +
+    "HTTP/1.1 403 Forbidden\r\n" +
     Object.entries(headers)
       .map(([name, value]) => name + ": " + value)
       .join("\r\n") +
@@ -267,20 +182,12 @@ export function rejectUpgrade(params: {
     // 对端已断开时写失败不算异常路径；销毁 socket 收尾即可，不要让它变成未捕获错误。
     params.socket.destroy?.();
   }
-  return true;
 }
 
 export interface CrossSiteGuardOptions {
   trustedOrigins: readonly string[];
   warn?: (message: string) => void;
-  /**
-   * 拒绝响应要带上的额外响应头（由调用方传入安全头构造器，见 http.ts）。
-   *
-   * 为什么要显式传：**WS 升级被拒的那条 403 不会经过任何后续中间件**，
-   * 实测（见 webOriginGuard.test.ts 的「跨站 WS 拒绝」断言）「在 handler 返回之后统一写头」
-   * 的中间件对这条响应无效 —— 于是它的响应里一个安全头都没有。宁可多传一个函数，
-   * 也不要让最关键的拒绝路径裸奔。
-   */
+  /** HTTP 拒绝响应的附加头，升级拒绝由 rejectUpgrade 单独处理。 */
   denialHeaders?: () => Record<string, string>;
   /**
    * 拒绝回调（审计埋点，B1）。**只传判定所需的字段**，不透传请求对象 —— 这样审计实现无法
@@ -308,39 +215,23 @@ export interface CrossSiteGuardOptions {
 export function createCrossSiteGuard(options: CrossSiteGuardOptions): MiddlewareHandler {
   const once = new Set<string>();
   return async (c, next) => {
-    const requestPath = new URL(c.req.url).pathname;
-    // 保护面判定必须在这里做（2026-09-27 修）。
-    //
-    // 此前本中间件直接调 evaluateRequestOrigin，跳过了 shouldGuardRequest，
-    // 于是它对所有方法都做来源判定 ⇒ 跨源 GET 会被 403，而文件头第 1 条与
-    // docs/development/web-remote-control.md §4.1 都写明「读方法 GET/HEAD 不在保护面内」。
-    // 后果是口径漂移：纯函数与测试按"先问在不在保护面"判定（webOriginGuard.test.ts:204
-    // 的注释警告的正是这件事），而真实中间件比它更严 —— 读面被误伤。
-    //
-    // 方向上是"过严"而非"过松"，所以没有安全缺口；但它会让跨源 GET 拿到 403 而不是
-    // 按设计放行（跨站读本就受浏览器同源策略约束，且本服务不发 CORS 头）。
-    // 修法：把保护面判定提到最前，与 evaluateUpgradeOrigin 同口径。
-    if (!shouldGuardRequest(c.req.method, requestPath)) {
+    const { pathname: requestPath, protocol } = new URL(c.req.url);
+    // 读接口不检查来源；WebSocket 升级在 Node 的 upgrade 入口处理。
+    if (
+      !shouldGuardRequest(c.req.method, requestPath) ||
+      c.req.header("upgrade")?.toLowerCase() === "websocket"
+    ) {
       await next();
       return;
     }
     const decision = evaluateRequestOrigin(
       {
-        method: c.req.method,
-        pathname: requestPath,
         originHeader: c.req.header("origin"),
         hostHeader: c.req.header("host"),
-        protocol: new URL(c.req.url).protocol,
-        requestUrl: c.req.url,
+        protocol,
       },
       options.trustedOrigins,
     );
-    // WebSocket 升级由 HTTP 层的 gate 处理（见 evaluateUpgradeOrigin / rejectUpgrade）：
-    // 在 fetch 层返回的 403 会被 @hono/node-ws 丢掉响应体与响应头，所以不在这一层做。
-    if (c.req.header("upgrade")?.toLowerCase() === "websocket") {
-      await next();
-      return;
-    }
     if (decision.allowed) {
       await next();
       return;
@@ -380,17 +271,10 @@ export function createCrossSiteGuard(options: CrossSiteGuardOptions): Middleware
 }
 
 export interface SecurityHeadersOptions {
-  /** 是否随 https 请求下发 HSTS。默认 false（见 docs：HSTS 一旦下发就无法回退）。 */
+  /** HSTS 要求 secure 同时为真，不按代理转发头推断。 */
   hsts?: boolean;
   hstsMaxAgeSeconds?: number;
-  /**
-   * CSP 模式：
-   * - "report-only"（默认）：只上报不拦截，给运维观察期（我们尚未盘点构建产物里的内联脚本）；
-   * - "enforce"：真正拦截；
-   * - "off"：完全不发。
-   * 注意：`frame-ancestors 'none'` 与 `X-Frame-Options: DENY` 是**无条件**下发的（点击劫持
-   * 这一条与 CSP 的其余部分无关，面板能执行命令，不能用观察期换风险）。
-   */
+  /** 控制 frame-ancestors；off 不影响 X-Frame-Options。 */
   cspMode?: "report-only" | "enforce" | "off";
   secure: boolean;
 }

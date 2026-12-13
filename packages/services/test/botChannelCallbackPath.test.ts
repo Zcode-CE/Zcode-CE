@@ -2,25 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { DEFAULT_BOT_COMMANDS } from "@zcode/shared";
 import { BOTS_CONFIG_FILE } from "../src/bots/config.js";
 import { createBotsService } from "../src/bots/botsService.js";
 import { getAppConfigDir, setDataBaseDir } from "../src/paths.js";
 
-/**
- * 打到最终消费点：用真实 botsService 走 webhook 入站回调，验证三件事。
- *
- * 为什么必须走真实服务而不是只调校验器：本批的缺陷（R8 日志泄露正文、localPath 越权读、
- * downloadUrl SSRF）都发生在 `processProviderCallback` 这条真实消费路径上，
- * 而不是校验器内部。只测校验器会漏掉「调用点忘了接校验器」这一类最可能的回归。
- *
- * 入口选 `handleProviderCallbackResponse`：它是 HTTP 路由
- * （packages/server/src/http.ts 的 `POST /api/bots/:provider`）唯一调用的方法，
- * 也就是第三方 IM 真正能打到的那一层。
- *
- * 运行：cd packages/services && node --import tsx --test test/botChannelCallbackPath.test.ts
- */
+// 从 Host 的 handleProviderCallbackResponse 验证凭据、附件来源与日志脱敏。HTTP 闸门另测。
 
 interface Harness {
   handle(payload: unknown): Promise<{
@@ -97,7 +85,6 @@ async function withBotsService(
           lastWorkspaceSession: [{ kind: "local", workspacePath: home }],
         }),
         update: async () => undefined,
-        updateDataBaseDir: async () => undefined,
         ensureDefaultProject: async () => ({ path: home, created: false }),
       } as never,
       runStartupBackgroundTasks: false,

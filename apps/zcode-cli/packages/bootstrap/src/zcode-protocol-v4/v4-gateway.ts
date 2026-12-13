@@ -24,12 +24,13 @@ import type {
   DynamicWorkflowRunSessionSummary,
   MessageWithParts,
   SessionEvent,
+  SessionLastOutcome,
   TargetChangedPayload,
   TurnId,
   FileSystemErrorCode,
 } from "@zcode/contracts";
 import type { ConversationSnapshot } from "@zcode/shared/zcode-protocol-v4";
-import { SessionEventType, isFileSystemPortError } from "@zcode/contracts";
+import { SessionEventType, isFileSystemPortError, sessionTurnOutcome } from "@zcode/contracts";
 import type { ZCodeWorkspaceRef } from "@zcode/shared";
 import { extractMarkdownArtifactImageRefs } from "@zcode/shared";
 import type {
@@ -37,6 +38,7 @@ import type {
   AttachmentRef,
   CommandEnvelope,
   CommandKey,
+  CommandPayloadMap,
   CommandResult,
   ConversationRowTarget,
   CommandsQueryResult,
@@ -129,6 +131,7 @@ import {
 import { AttachmentUploadRegistry } from "./attachment-upload-registry.js";
 import {
   ColdSessionResumeCoordinator,
+  assertResumeScope,
   type ColdSessionResumeOutcome,
 } from "./cold-session-resume.js";
 import { CommandInbox } from "./command-inbox.js";
@@ -215,6 +218,10 @@ export interface V4GatewayHost {
   cliVersion?: string;
   /** 会话是否在宿主注册表中活跃（inbox 的 sessionNotFound 裁决依据）。 */
   sessionExists(sessionId: string): boolean;
+  /** 每个订阅单独核验，已激活、正在恢复的实例也不能跳过。 */
+  assertSessionAccess?(sessionId: string, workspace?: ZCodeWorkspaceRef): Promise<void>;
+  /** 关闭命令进幂等表和 FIFO 之前固定目标，执行前再确认仍为同一实例。 */
+  captureSessionClose?(sessionId: string, workspaceId?: string): Promise<(() => boolean) | null>;
   /**
    * V4 冷恢复钩子。gateway 用同一个 READY promise 包住 runtime activation 与 projection
    * hydration；宿主只负责恢复 record。
@@ -268,7 +275,7 @@ export interface V4GatewayHost {
     persistedMessages?: MessageWithParts[],
   ): Promise<SessionUsageSeed | null> | SessionUsageSeed | null;
   /** sessions-index：某 workspace 下当前在册的会话 id（冷启动 snapshot 用）。 */
-  listWorkspaceSessionIds?(workspaceId: string): string[];
+  listWorkspaceSessionIds?(workspaceId: string, stored: readonly SessionSummary[]): string[];
   /**
    * sessions-index：draft 判定——deferred 持久化且未发首条输入的会话不进列表。
    * 旧 workspace prepare 路径会预建 deferred 会话（历史上列表读 sqlite、
@@ -596,7 +603,12 @@ export class ConversationV4Gateway {
   /** 首次 hydration 按 session 单飞；并发 pane 共享同一份重建结果。 */
   private readonly hydrationInFlight = new Map<string, Promise<ConversationTopicPublisher>>();
   /** cold activation 到 hydration 的 READY 水位；只阻塞本次恢复期间的 command/query。 */
-  private readonly readyFlights = new Map<string, Promise<ConversationTopicPublisher>>();
+  private readonly readyFlights = new Map<
+    string,
+    Promise<ConversationTopicPublisher> & {
+      workspace?: ZCodeWorkspaceRef;
+    }
+  >();
   /** load await 窗口内的 raw accepted events；重建后按 cursor/eventId 补回。 */
   private readonly hydrationBuffers = new Map<string, HydrationBuffer>();
   /** transcript 合成序列与 runtime raw 序列之间的 per-session 单调映射。 */
@@ -1114,7 +1126,7 @@ export class ConversationV4Gateway {
       this.indexFanoutThrottle.request(sessionId);
       return;
     }
-    this.publishCurrentSummaryToIndex(sessionId);
+    this.publishCurrentSummaryToIndex(sessionId, sessionTurnOutcome(event));
   }
 
   /**
@@ -1125,7 +1137,7 @@ export class ConversationV4Gateway {
    * hydration 完成后若没有下一条 runtime event，child 就永远停在 draft 基线，
    * task-index syncer 无法观察到 draft→visible，也就不会创建侧栏 task row。
    */
-  private publishCurrentSummaryToIndex(sessionId: string): void {
+  private publishCurrentSummaryToIndex(sessionId: string, lastOutcome?: SessionLastOutcome): void {
     // 这一次发布带的就是窗内合并后的当前摘要：待发的 trailing 到此被满足，不重复发帧。
     this.indexFanoutThrottle.notePublished(sessionId);
     const getWorkspaceId = this.host.getSessionWorkspaceId;
@@ -1138,9 +1150,10 @@ export class ConversationV4Gateway {
       if (!indexPublisher) return;
       const conversationPublisher = this.publishers.get(sessionId);
       if (!conversationPublisher) return;
+      const metadata = this.resolveIndexMeta(sessionId);
       const changed = indexPublisher.ingestConversation(
         conversationPublisher.getSnapshot(),
-        this.resolveIndexMeta(sessionId),
+        lastOutcome ? { ...metadata, lastOutcome } : metadata,
       );
       if (changed) this.flushIndex(workspaceId);
     } catch (error) {
@@ -1218,6 +1231,14 @@ export class ConversationV4Gateway {
     if (workspaceId === null) {
       throw new Error(`Not a sessions-index topic: ${params.topic}`);
     }
+    if (
+      params.workspace &&
+      (params.workspace.workspaceKey !== workspaceId ||
+        (params.workspace.workspaceIdentity?.trim() || params.workspace.workspacePath) !==
+          workspaceId)
+    ) {
+      throw new Error("Sessions index workspace mismatch");
+    }
     const publisher = await this.ensureIndexPublisher(workspaceId, params.legacyTaskIds);
     // ensure 内部可能跨异步 store/claim；dispose 发生在 await 返回前时禁止继续登记订阅。
     this.indexPublishers.ensureActive();
@@ -1282,7 +1303,9 @@ export class ConversationV4Gateway {
     const stored = refreshed ?? (await this.host.getStoredSessionSummaries?.(workspaceId)) ?? [];
     for (const summary of stored) publisher.seed(summary);
     // 种子 2：已加载会话用 live 投影覆盖（更准的 phase/preview/backgroundWork）。
-    const liveIds = this.host.listWorkspaceSessionIds?.(workspaceId) ?? [...this.publishers.keys()];
+    const liveIds = this.host.listWorkspaceSessionIds?.(workspaceId, stored) ?? [
+      ...this.publishers.keys(),
+    ];
     for (const sessionId of liveIds) {
       const conversationPublisher = this.publishers.get(sessionId);
       if (!conversationPublisher) continue;
@@ -1435,6 +1458,8 @@ export class ConversationV4Gateway {
     // - 有 publisher 且事件日志完整（流式 live）→ 保留，重放会双计且打断流。
     const restoreStartedAt = performance.now();
     const existingReady = this.readyFlights.get(sessionId);
+    if (existingReady) assertResumeScope(existingReady.workspace, params.workspace);
+    else if (isLiveConversation) await this.host.assertSessionAccess?.(sessionId, params.workspace);
     const publisher = existingReady
       ? await existingReady
       : !isLiveConversation
@@ -1445,6 +1470,12 @@ export class ConversationV4Gateway {
             params.additionalDirectories,
           )
         : await this.hydratePublisher(sessionId);
+    if (existingReady || !isLiveConversation) {
+      await this.host.assertSessionAccess?.(sessionId, params.workspace);
+    }
+    if (this.disposed || this.publishers.get(sessionId) !== publisher) {
+      throw new Error("Session changed during subscription");
+    }
     const cliSessionRestoreMs = !isLiveConversation
       ? Math.max(0, Math.round(performance.now() - restoreStartedAt))
       : undefined;
@@ -2417,6 +2448,30 @@ export class ConversationV4Gateway {
    * settle 仍然固化结果供 duplicate 重放。
    */
   async handleCommand(rawParams: unknown): Promise<CommandAck> {
+    let closeTargetUnchanged: (() => boolean) | null = null;
+    if (
+      this.host.captureSessionClose &&
+      typeof rawParams === "object" &&
+      rawParams !== null &&
+      "type" in rawParams &&
+      rawParams.type === "deleteSession"
+    ) {
+      const parsed = parseCommandEnvelope(rawParams);
+      if (parsed.ok && parsed.envelope.sessionId !== null) {
+        const { sessionId, commandId, payload } = parsed.envelope;
+        // parseCommandEnvelope 已按 deleteSession 的 schema 校验 payload。
+        const close = payload as CommandPayloadMap["deleteSession"];
+        closeTargetUnchanged = await this.host.captureSessionClose(sessionId, close.workspaceId);
+        // 请求发出时尚在恢复或已有别的实例，不能等 READY 后误关新会话，也不能复用别人的 ACK。
+        if (!closeTargetUnchanged)
+          return {
+            commandId,
+            status: "rejected",
+            reasonCode: "proto.sessionNotFound",
+            revisionAtDecision: 0,
+          };
+      }
+    }
     let ttftCapacityRejected = false;
     const ttftCommand =
       typeof rawParams === "object" && rawParams !== null && "ttft" in rawParams
@@ -2524,6 +2579,9 @@ export class ConversationV4Gateway {
         (await this.host.admitCommandInput?.(outcome.envelope, admission)) ?? null;
       if (durableInputIntent && outcome.envelope.sessionId !== null) {
         this.inbox.pinLiveInput(outcome.envelope.sessionId, durableInputIntent);
+      }
+      if (closeTargetUnchanged && !closeTargetUnchanged()) {
+        return settleOnce({ status: "stale", reasonCode: "proto.staleRevision" });
       }
       const result = await this.host.executeCommand(outcome.envelope, admission);
       // 新建/侧聊命令采用结果会话的开关，避免把父会话或当前 App 设置误记到新会话。
@@ -2692,8 +2750,13 @@ export class ConversationV4Gateway {
   }
 
   /** Resident 回收保护：publisher queue 与 CommandInbox pinned facts 任一存在都不可关闭。 */
-  hasResidencyBlockingCommands(sessionId: string): boolean {
-    return this.getQueueLength(sessionId) > 0 || this.inbox.hasPinnedSessionState(sessionId);
+  hasResidencyBlockingCommands(sessionId: string, closingCommandId?: string): boolean {
+    return (
+      this.readyFlights.has(sessionId) ||
+      this.hydrationInFlight.has(sessionId) ||
+      this.getQueueLength(sessionId) > 0 ||
+      this.inbox.hasPinnedSessionState(sessionId, closingCommandId)
+    );
   }
 
   getQueueHead(sessionId: string): {
@@ -3006,16 +3069,19 @@ export class ConversationV4Gateway {
     const existingFlight = this.readyFlights.get(sessionId);
     if (existingFlight) return existingFlight;
     // 先登记同一个 READY，再开始所有耗时工作。
-    const operation = Promise.resolve().then(async () => {
+    const operation: Promise<ConversationTopicPublisher> = Promise.resolve().then(async () => {
       const persistedMessages = await this.coldResume.ensureResumed(
         sessionId,
         resumeThoughtLevel,
         workspace,
         additionalDirectories,
       );
+      if (this.disposed || this.readyFlights.get(sessionId) !== operation) {
+        throw new Error("Session changed during activation");
+      }
       return this.hydratePublisher(sessionId, persistedMessages);
     });
-    this.readyFlights.set(sessionId, operation);
+    this.readyFlights.set(sessionId, Object.assign(operation, { workspace }));
     // 成功和失败都由同一清理函数释放；不创建会重复传播 rejection 的派生 promise。
     const clear = () => {
       if (this.readyFlights.get(sessionId) === operation) this.readyFlights.delete(sessionId);

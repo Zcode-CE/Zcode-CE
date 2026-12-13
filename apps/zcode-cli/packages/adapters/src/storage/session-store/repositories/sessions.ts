@@ -1,3 +1,4 @@
+// Modified by ZCode: 按 82a618d4 分列提交会话更新，保留 CE 的归档、时间和标题语义。
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   SESSION_TASK_TYPES,
@@ -12,69 +13,83 @@ import {
   type SessionRevert,
   type UpdateSessionInput,
   type SessionTaskType,
+  type WorkspaceId,
 } from "@zcode/contracts";
 import { decodeSessionRow } from "../codecs.js";
 import { encodeJson } from "../json.js";
 import type { SessionRow } from "../rows.js";
 
+const VISIBLE_SESSION = `time_deleted is null
+  and not exists (select 1 from session_purge where session_id = session.id)`;
+
 export function createSession(
   db: DatabaseSync,
   input: CreateSessionInput,
+  operation: "create" | "fork" = "create",
 ): SessionInfo {
-  const now = Date.now();
-  const timeCreated = input.time?.created ?? now;
+  const timeCreated = input.time?.created ?? Date.now();
   const timeUpdated = input.time?.updated ?? timeCreated;
+  const values: SQLInputValue[] = [
+    input.id,
+    input.projectID,
+    input.workspaceID ?? null,
+    input.parentID ?? null,
+    input.traceID ?? null,
+    input.taskType ?? "interactive",
+    input.slug,
+    input.directory,
+    input.path ?? null,
+    input.title,
+    input.titleSource ?? "first_input",
+    input.titleMessageID ?? null,
+    input.version,
+    input.shareURL ?? null,
+    encodeJson(input.permission),
+    timeCreated,
+    timeUpdated,
+    input.titleSource || input.titleMessageID ? timeUpdated : null,
+    input.ownerProjectPath ?? null,
+  ];
 
-  db
-    .prepare(
-      `
-      insert into session (
-        id, project_id, workspace_id, parent_id, trace_id, task_type, slug, directory, path,
-        title, title_source, title_message_id, version,
-        share_url, summary_additions, summary_deletions, summary_files, summary_diffs,
-        revert, permission, time_created, time_updated, time_title_updated,
-        time_compacting, time_archived
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, ?, ?, ?, ?, null, null)
-      on conflict(id) do update set
-        project_id = excluded.project_id,
-        workspace_id = excluded.workspace_id,
-        parent_id = excluded.parent_id,
-        trace_id = coalesce(session.trace_id, excluded.trace_id),
-        task_type = excluded.task_type,
-        slug = excluded.slug,
-        directory = excluded.directory,
-        path = excluded.path,
-        title = excluded.title,
-        title_source = excluded.title_source,
-        title_message_id = excluded.title_message_id,
-        version = excluded.version,
-        share_url = excluded.share_url,
-        permission = coalesce(excluded.permission, session.permission),
-        time_title_updated = excluded.time_title_updated,
-        time_updated = excluded.time_updated
-      `,
-    )
-    .run(
-      input.id,
-      input.projectID,
-      input.workspaceID ?? null,
-      input.parentID ?? null,
-      input.traceID ?? null,
-      input.taskType ?? "interactive",
-      input.slug,
-      input.directory,
-      input.path ?? null,
-      input.title,
-      input.titleSource ?? "first_input",
-      input.titleMessageID ?? null,
-      input.version,
-      input.shareURL ?? null,
-      encodeJson(input.permission),
-      timeCreated,
-      timeUpdated,
-      input.titleSource || input.titleMessageID ? timeUpdated : null,
-    );
+  // 旧分叉入口也会直接调用 createSession。在同一条 SQL 中核对父行和身份；
+  // 已有归属由父行决定，旧 NULL 父行只能使用本次已证明的归属，不反向回填。
+  let owner = "?";
+  if (
+    operation === "fork" ||
+    input.taskType === "fork" ||
+    input.taskType === "selection_side_chat"
+  ) {
+    owner = `coalesce(parent.owner_project_path, ?) from session as parent
+      where parent.id = ? and parent.workspace_id is ? and parent.directory = ?
+        and parent.time_deleted is null`;
+    values.push(input.parentID ?? null, input.workspaceID ?? null, input.directory);
+  }
 
+  // 导入重试允许刷新元数据，但同 ID 不得重新绑定项目、工作区、父行或执行目录。
+  const result = db
+    .prepare(`
+    insert into session (
+      id, project_id, workspace_id, parent_id, trace_id, task_type, slug, directory, path,
+      title, title_source, title_message_id, version, share_url,
+      permission, time_created, time_updated, time_title_updated, owner_project_path
+    ) select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${owner}
+    on conflict(id) do update set
+      trace_id = coalesce(session.trace_id, excluded.trace_id),
+      task_type = excluded.task_type,
+      slug = excluded.slug,
+      title = excluded.title,
+      title_source = excluded.title_source,
+      title_message_id = excluded.title_message_id,
+      version = excluded.version,
+      share_url = excluded.share_url,
+      permission = coalesce(excluded.permission, session.permission),
+      time_title_updated = excluded.time_title_updated,
+      time_updated = excluded.time_updated
+    where session.workspace_id is excluded.workspace_id and session.directory = excluded.directory
+      and session.parent_id is excluded.parent_id and session.time_deleted is null
+  `)
+    .run(...values);
+  if (!result.changes) throw new Error("Session ownership or deletion state conflict");
   return mustGetSession(db, input.id);
 }
 
@@ -82,98 +97,96 @@ export async function updateSession(
   db: DatabaseSync,
   input: UpdateSessionInput,
 ): Promise<SessionInfo> {
-  const current = await getSession(db, input.id);
-  if (!current) {
-    throw new Error(`Session not found: ${input.id}`);
+  // 终态、标题和归档可从不同连接同时到达。整行读改写会把刚提交的其他列冲回旧值。
+  const fields: string[] = [];
+  const values: SQLInputValue[] = [];
+  const set = (column: string, value: SQLInputValue | undefined) => {
+    if (value === undefined) return;
+    fields.push(`${column} = ?`);
+    values.push(value);
+  };
+  set("directory", input.directory);
+  set("path", input.path);
+  set("title", input.title);
+  set("title_source", input.titleSource);
+  set("title_message_id", input.titleMessageID);
+  set("share_url", input.shareURL);
+  if (input.summary !== undefined) {
+    set("summary_additions", input.summary?.additions ?? null);
+    set("summary_deletions", input.summary?.deletions ?? null);
+    set("summary_files", input.summary?.files ?? null);
+    set("summary_diffs", encodeJson(input.summary?.diffs));
   }
-
-  const summary =
-    input.summary === undefined
-      ? {
-          additions: current.summaryAdditions,
-          deletions: current.summaryDeletions,
-          files: current.summaryFiles,
-          diffs: current.summaryDiffs,
-        }
-      : input.summary;
+  if (input.revert !== undefined) set("revert", encodeJson(input.revert));
+  if (input.permission !== undefined) set("permission", encodeJson(input.permission));
+  set("time_compacting", input.timeCompacting);
+  set("time_archived", input.timeArchived);
   const now = Date.now();
-  if (
-    input.title !== undefined &&
-    input.expectedTitleSources &&
-    input.expectedTitleSources.length > 0 &&
-    !input.expectedTitleSources.includes(current.titleSource ?? "first_input")
-  ) {
-    return current;
+  if (input.titleSource !== undefined || input.titleMessageID !== undefined) {
+    set("time_title_updated", now);
+  } else if (input.title !== undefined) {
+    fields.push("time_title_updated = case when title <> ? then ? else time_title_updated end");
+    values.push(input.title, now);
   }
-  const titleChanged = input.title !== undefined && input.title !== current.title;
-  const nextTitleSource = input.titleSource ?? current.titleSource ?? "first_input";
-
-  db
-    .prepare(
-      `
-      update session set
-        directory = ?,
-        path = ?,
-        title = ?,
-        title_source = ?,
-        title_message_id = ?,
-        share_url = ?,
-        summary_additions = ?,
-        summary_deletions = ?,
-        summary_files = ?,
-        summary_diffs = ?,
-        revert = ?,
-        permission = ?,
-        time_title_updated = ?,
-        time_compacting = ?,
-        time_archived = ?,
-        -- 路径自愈可能携带并发读取前的旧时间，不能回退真实活动时间。
-        time_updated = max(time_updated, ?)
-      where id = ?
-      `,
-    )
-    .run(
-      input.directory ?? current.directory,
-      input.path === undefined ? (current.path ?? null) : input.path,
-      input.title ?? current.title,
-      nextTitleSource,
-      input.titleMessageID === undefined
-        ? (current.titleMessageID ?? null)
-        : input.titleMessageID,
-      input.shareURL === undefined ? (current.shareURL ?? null) : input.shareURL,
-      summary === null ? null : (summary.additions ?? null),
-      summary === null ? null : (summary.deletions ?? null),
-      summary === null ? null : (summary.files ?? null),
-      summary === null ? null : encodeJson(summary.diffs),
-      input.revert === undefined ? encodeJson(current.revert) : encodeJson(input.revert),
-      input.permission === undefined ? encodeJson(current.permission) : encodeJson(input.permission),
-      titleChanged || input.titleSource !== undefined || input.titleMessageID !== undefined
-        ? now
-        : (current.time.titleUpdated ?? null),
-      input.timeCompacting === undefined ? (current.time.compacting ?? null) : input.timeCompacting,
-      input.timeArchived === undefined ? (current.time.archived ?? null) : input.timeArchived,
-      input.timeUpdated ?? now,
-      input.id,
-    );
-
-  return mustGetSession(db, input.id);
+  const timeUpdated = input.timeUpdated ?? now;
+  if (input.lastOutcome !== undefined) {
+    // 与时间水位在同一条 SQL 内判断，旧终态不能借 max(time_updated) 获得新版本。
+    fields.push("last_outcome = case when time_updated <= ? then ? else last_outcome end");
+    values.push(timeUpdated, input.lastOutcome);
+  }
+  fields.push("time_updated = max(time_updated, ?)");
+  values.push(timeUpdated, input.id);
+  const sources = input.title !== undefined ? input.expectedTitleSources : undefined;
+  const guard = sources?.length
+    ? ` and coalesce(title_source, 'first_input') in (${sources.map(() => "?").join(",")})`
+    : "";
+  if (sources?.length) values.push(...sources);
+  db.prepare(`update session set ${fields.join(", ")} where id = ?${guard}`).run(...values);
+  const session = getSession(db, input.id);
+  if (!session) throw new Error(`Session not found: ${input.id}`);
+  return session;
 }
 
-export function getSession(
-  db: DatabaseSync,
-  sessionID: SessionId,
-): SessionInfo | null {
+export function getSession(db: DatabaseSync, sessionID: SessionId): SessionInfo | null {
   const row = db.prepare("select * from session where id = ?").get(sessionID) as
     | SessionRow
     | undefined;
   return row ? decodeSessionRow(row) : null;
 }
 
+function workspaceFilter(
+  values: SQLInputValue[],
+  workspaceID: WorkspaceId | null | undefined,
+  ownerProjectPath?: string,
+): string {
+  if (workspaceID === undefined && ownerProjectPath !== undefined) {
+    // 本地历史可能显式保存了路径身份；不能因此匹配同目录下的任一远端身份。
+    values.push(ownerProjectPath);
+    return "(workspace_id is null or workspace_id = ?)";
+  }
+  values.push(workspaceID ?? null);
+  return "workspace_id is ?";
+}
+
+export function listLegacySessionDirectories(
+  db: DatabaseSync,
+  workspaceID: WorkspaceId | null | undefined,
+  ownerProjectPath?: string,
+): string[] {
+  const values: SQLInputValue[] = [];
+  const scope = workspaceFilter(values, workspaceID, ownerProjectPath);
+  return db
+    .prepare(`select distinct directory from session
+      where ${scope} and owner_project_path is null and ${VISIBLE_SESSION}`)
+    .all(...values)
+    .map((row) => String(row.directory));
+}
+
 export async function listSessions(
   db: DatabaseSync,
   input: ListSessionsInput = {},
 ): Promise<SessionInfo[]> {
-  const clauses: string[] = [];
+  const clauses = [VISIBLE_SESSION];
   const values: SQLInputValue[] = [];
 
   if (input.projectID) {
@@ -181,12 +194,20 @@ export async function listSessions(
     values.push(input.projectID);
   }
 
-  if (input.workspaceID !== undefined) {
-    if (input.workspaceID === null) {
-      clauses.push("workspace_id is null");
+  if (input.workspaceID !== undefined || input.ownerProjectPath !== undefined) {
+    clauses.push(workspaceFilter(values, input.workspaceID, input.ownerProjectPath));
+  }
+
+  if (input.ownerProjectPath !== undefined) {
+    const owner = "coalesce(owner_project_path, directory) = ?";
+    values.push(input.ownerProjectPath);
+    if (input.legacyDirectories?.length) {
+      // 只对旧空归属生效；工作树证明集合和归属过滤都在 limit 之前应用。
+      clauses.push(`(${owner} or (owner_project_path is null
+        and directory in (select value from json_each(?))))`);
+      values.push(JSON.stringify(input.legacyDirectories));
     } else {
-      clauses.push("workspace_id = ?");
-      values.push(input.workspaceID);
+      clauses.push(owner);
     }
   }
 
@@ -218,7 +239,7 @@ export async function listSessions(
     clauses.push("time_archived is null");
   }
 
-  const where = clauses.length > 0 ? `where ${clauses.join(" and ")}` : "";
+  const where = `where ${clauses.join(" and ")}`;
   const limitValue = input.limit && input.limit > 0 ? input.limit : undefined;
   const limit = limitValue === undefined ? "" : " limit ?";
   if (limitValue !== undefined) {
@@ -243,7 +264,7 @@ export function claimLegacySessionWorkspace(
     .prepare(
       `update session
        set workspace_id = ?
-       where workspace_id is null
+       where workspace_id is null and owner_project_path is null and ${VISIBLE_SESSION}
          and directory = ?
          and id in (${sessionIDs.map(() => "?").join(", ")})`,
     )
@@ -261,8 +282,8 @@ export function repairLegacyRemoteSessionWorkspace(
     .prepare(
       `update session
        set project_id = ?, workspace_id = ?, directory = ?, path = ?
-       where id = ?
-         and workspace_id is null
+       where id = ? and ${VISIBLE_SESSION}
+         and workspace_id is null and owner_project_path is null
          and directory = ?
          and (path is null or path = ?)`,
     )
@@ -288,7 +309,7 @@ export function repairRemoteSessionPaths(
     .prepare(
       `update session
        set directory = ?, path = ?, time_updated = max(time_updated, ?)
-       where id = ?
+       where id = ? and ${VISIBLE_SESSION}
          and workspace_id = ?
          and directory = ?
          and ((? is null and path is null) or path = ?)`,
@@ -337,9 +358,10 @@ export async function clearRevert(db: DatabaseSync, sessionID: SessionId): Promi
 }
 
 export function touchSession(db: DatabaseSync, sessionID: SessionId, timeUpdated: number): void {
-  db
-    .prepare("update session set time_updated = max(time_updated, ?) where id = ?")
-    .run(timeUpdated, sessionID);
+  db.prepare("update session set time_updated = max(time_updated, ?) where id = ?").run(
+    timeUpdated,
+    sessionID,
+  );
 }
 
 function normalizeSessionTaskTypes(taskTypes: readonly SessionTaskType[] | undefined): string[] {

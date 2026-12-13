@@ -114,6 +114,33 @@ test("CronCreate 成功后标题冻结传递 expectedTitleSources（custom 不�
   ]);
 });
 
+test("即使旧会话还携带群话题地址，CronCreate 也不再将它写入任务", async () => {
+  const { context } = makeContext();
+  const record = context.sessions.get("task-session-1")!;
+  Object.assign(record, {
+    activeBotDeliveryTarget: {
+      botId: "bot-1",
+      chatType: "group",
+      provider: "lark",
+      providerUserId: "group-1",
+      threadId: "thread-1",
+    },
+  });
+  const request = context.requestClient;
+  let created: unknown;
+  context.requestClient = (method, params, schema) => {
+    if (method === zcodeProtocolMethods.automationCreate) created = params;
+    return request(method, params, schema);
+  };
+  await createProtocolAutomationPort(context, () => record).create(
+    { title: "每日构建", prompt: "跑构建", cron: "0 9 * * *" },
+    { sessionId: record.app.sessionId },
+  );
+  assert.ok(created && typeof created === "object" && "targetTaskId" in created);
+  assert.equal(created.targetTaskId, "task-session-1");
+  assert.ok(!Object.hasOwn(created, "botDeliveryTarget"));
+});
+
 test("无 createContext 时经 resolveOwnSession 解析归属会话并冻结标题", async () => {
   const { context, titleFreezeCalls } = makeContext();
   const record = makeRecord({ titleFreezeCalls });

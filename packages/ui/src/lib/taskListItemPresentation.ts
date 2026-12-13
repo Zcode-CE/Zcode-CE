@@ -9,9 +9,8 @@ export function deriveTaskLeadingIndicator(
     return "error";
   }
 
-  // 搜索结果或 sessions-index 尚未水合时可能没有 activity sidecar。
-  // 这种情况仅回退持久化 error；一旦有 sessions-index，phase 就是实时权威。
-  if (!activity && task.status === "error") {
+  // completedSuccess 也可能只是冷列表的空闲占位；合并后的状态保留了真正的失败。
+  if ((!activity || activity.phase === "completedSuccess") && task.status === "error") {
     return "error";
   }
 

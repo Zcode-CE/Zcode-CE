@@ -1,4 +1,4 @@
-import { Buffer } from "node:buffer";
+import { zaiUserProfile } from "../oauthProfileSchema.js";
 import {
   ApiError,
   type ApiClient,
@@ -64,99 +64,6 @@ function normalizeExpiresIn(raw: number | undefined, now: () => number): number 
   }
 
   return now() + raw * 1000;
-}
-
-function inferBase64ImageMimeType(decoded: Buffer): string {
-  if (
-    decoded.length >= 8 &&
-    decoded[0] === 0x89 &&
-    decoded[1] === 0x50 &&
-    decoded[2] === 0x4e &&
-    decoded[3] === 0x47
-  ) {
-    return "image/png";
-  }
-
-  if (decoded.length >= 3 && decoded[0] === 0xff && decoded[1] === 0xd8 && decoded[2] === 0xff) {
-    return "image/jpeg";
-  }
-
-  if (decoded.length >= 6 && decoded.toString("ascii", 0, 3) === "GIF") {
-    return "image/gif";
-  }
-
-  if (
-    decoded.length >= 12 &&
-    decoded.toString("ascii", 0, 4) === "RIFF" &&
-    decoded.toString("ascii", 8, 12) === "WEBP"
-  ) {
-    return "image/webp";
-  }
-
-  return "image/png";
-}
-
-function toBase64ImageDataUrl(raw: string): string | null {
-  const normalized = raw.replace(/\s/g, "");
-  if (normalized.length < 16 || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
-    return null;
-  }
-
-  const decoded = Buffer.from(normalized, "base64");
-  if (decoded.length === 0) {
-    return null;
-  }
-
-  const encoded = decoded.toString("base64").replace(/=+$/, "");
-  if (encoded !== normalized.replace(/=+$/, "")) {
-    return null;
-  }
-
-  return `data:${inferBase64ImageMimeType(decoded)};base64,${normalized}`;
-}
-
-function normalizeBackendAvatarUrl(avatar: string | undefined): string | undefined {
-  const trimmed = avatar?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  if (/^data:image\/[^;]+;base64,/i.test(trimmed) || /^https?:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-
-  const dataUrl = toBase64ImageDataUrl(trimmed);
-  if (dataUrl) {
-    return dataUrl;
-  }
-
-  // ZAI 后端现在稳定返回可展示 URL 或 base64，客户端继续拼 chat.z.ai 前缀会改坏服务端语义。
-  // 这里只保留原值，避免把后端返回的 avatar 二次加工成错误地址。
-  return trimmed;
-}
-
-function toBackendUserProfile(user: ZaiBackendUserPayload | undefined): OAuthUserProfile {
-  if (!user) {
-    return {
-      id: "unknown",
-      username: "user",
-      displayName: "User",
-    };
-  }
-
-  const id = user.user_id ?? "unknown";
-  // ZAI 后端 token body 里的 user.name 才是用户可见昵称，之前只读 email，
-  // 导致登录成功后侧栏和日志都显示 phone.local 邮箱；avatar 只做必要的 base64 展示格式归一化。
-  const username = user.name?.trim() || user.email || id;
-  const avatarUrl = normalizeBackendAvatarUrl(user.avatar);
-
-  return {
-    id,
-    username,
-    displayName: username,
-    ...(avatarUrl ? { avatarUrl } : {}),
-    rawProfile: user,
-  };
 }
 
 function hasMeaningfulBackendUser(
@@ -373,7 +280,7 @@ export class ZaiProviderAdapter implements OAuthProviderAdapter {
     if (hasMeaningfulBackendUser(backendUser)) {
       this.lastBackendUserProfile = {
         state: context.state,
-        profile: toBackendUserProfile(backendUser),
+        profile: zaiUserProfile(backendUser),
       };
     } else {
       // 后端偶发不返回 data.user（或只返回空对象）时，之前会缓存 unknown/User 并短路后续 userinfo。

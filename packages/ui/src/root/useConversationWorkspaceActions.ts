@@ -16,11 +16,11 @@ export function useConversationWorkspaceActions({
   setWorkspaceActionError: (error: string | null) => void;
 }) {
   const handleSelectConversationWorkspace = useCallback(
-    (path: string) => {
+    (path: string, viewOnly = false) => {
       // 对话工作区是 app 管理的共享 cwd，不属于用户项目：不走跨窗口项目激活，
       // 也不写 recentProjects，只用 purpose 让展示层把它归到“对话”。
       logger.info("[Root] select conversation workspace", { path });
-      addTab(path, { workspacePurpose: "conversation" });
+      addTab(path, { workspacePurpose: "conversation", viewOnly });
       setWorkspaceActionError(null);
     },
     [addTab, setWorkspaceActionError],

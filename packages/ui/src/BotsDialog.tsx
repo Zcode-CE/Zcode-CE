@@ -1,4 +1,5 @@
-/* eslint-disable max-lines -- BotsDialog 现在保留数据加载、保存和轮询编排；右侧卡片已拆到 BotsDialog/* 子组件，后续再继续下沉状态 hook。 */
+// Modified by ZCode: 运行状态由可见期间的串行轮询维护，配置刷新不重复读取状态。
+/* eslint-disable max-lines -- BotsDialog 集中编排配置、登录与轮询，展示卡片在 BotsDialog/。 */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import QRCode from "qrcode";
 import { Bot, Loader2, Plus } from "lucide-react";
@@ -29,6 +30,7 @@ import { toast } from "@/components/ui/toast.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
 import { useServices } from "@/hooks/useServices.js";
+import { useBotStatusPolling } from "@/hooks/useImBotChannel.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { isImeComposingKeyEvent } from "@/lib/imeComposition.js";
 import { logger } from "@/logger.js";
@@ -219,38 +221,16 @@ export function BotsDialog({
     setWeixinRegistration(null);
   }, [selectedBotId, selectedBot?.provider]);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const pollStatus = async () => {
-      try {
-        const nextStatus = await botsService.getStatus();
-        if (!cancelled) setStatus(nextStatus);
-      } catch (error) {
-        logger.debug("[BotsDialog] 刷新 Bot 运行状态失败", error);
-      } finally {
-        // 投递在后台完成；只在弹窗可见时串行刷新，避免慢 RPC 堆积或关闭后回写。
-        if (!cancelled) timer = setTimeout(() => void pollStatus(), 2000);
-      }
-    };
-    void pollStatus();
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [botsService, open]);
+  useBotStatusPolling(open ? botsService : undefined, setStatus);
 
   const refresh = useCallback(async () => {
     try {
-      const [nextConfig, nextStatus, nextWorkspaces, nextBotStates] = await Promise.all([
+      const [nextConfig, nextWorkspaces, nextBotStates] = await Promise.all([
         botsService.getConfig(),
-        botsService.getStatus(),
         botsService.listWorkspaceRefs({ currentWorkspace }),
         botsService.getBotStates(),
       ]);
       setConfig(nextConfig);
-      setStatus(nextStatus);
       setWorkspaceRefs(nextWorkspaces);
       setBotStates(nextBotStates);
       setConfigLoaded(true);
@@ -1030,44 +1010,31 @@ export function BotsDialog({
         className="flex h-[calc(100dvh-6rem)] max-h-168 w-[calc(100vw-1.5rem)] max-w-4xl flex-col overflow-hidden rounded-2xl"
         onEscapeKeyDown={handleDialogEscapeKeyDown}
       >
-        <DialogHeader>
-          <div className="flex items-center gap-2">
-            <Bot className="size-5 text-foreground" />
-            <DialogTitle className="text-ui-lg font-medium text-foreground">
-              {intl.formatMessage({ id: "bots.title" })}
-            </DialogTitle>
-            <DialogDescription className="ml-3">
-              {intl.formatMessage({ id: "bots.description" })}
-            </DialogDescription>
-          </div>
+        <DialogHeader className="gap-1 pr-8 sm:flex-row sm:items-center sm:gap-4">
+          <DialogTitle className="flex shrink-0 items-center gap-2 text-ui-lg font-medium text-foreground">
+            <Bot className="size-5" />
+            {intl.formatMessage({ id: "bots.title" })}
+          </DialogTitle>
+          <DialogDescription>{intl.formatMessage({ id: "bots.description" })}</DialogDescription>
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-3 md:flex-row">
-          {/* 手机浏览器也能进入本弹窗：窄屏时列表在上、详情在下，避免固定 256px 侧栏把主区挤成一条。 */}
-          <aside className="flex max-h-48 w-full shrink-0 flex-col md:max-h-none md:w-64">
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              <Button
-                type="button"
-                variant="outline"
-                size="lg"
-                onClick={handleBeginAddBot}
-                className="mb-3 w-full justify-start gap-2 rounded-xl"
-              >
-                <Plus className="size-4" />
-                <span className="min-w-0 truncate">
-                  {intl.formatMessage({ id: "bots.addBot" })}
-                </span>
-              </Button>
-              {config.bots.length === 0 ? (
-                <div className="p-4 text-ui-base text-foreground-subtle">
-                  {creatingBot
-                    ? intl.formatMessage({
-                        id: "bots.newBot.selectProviderHint",
-                      })
-                    : intl.formatMessage({ id: "bots.empty" })}
-                </div>
-              ) : (
-                config.bots.map((bot) => {
+          {config.bots.length > 0 && (
+            <aside className="flex max-h-48 w-full shrink-0 flex-col md:max-h-none md:w-64">
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="lg"
+                  onClick={handleBeginAddBot}
+                  className="mb-3 w-full justify-start gap-2 rounded-xl"
+                >
+                  <Plus className="size-4" />
+                  <span className="min-w-0 truncate">
+                    {intl.formatMessage({ id: "bots.addBot" })}
+                  </span>
+                </Button>
+                {config.bots.map((bot) => {
                   const runtime = status?.botRuntime.find((item) => item.botId === bot.id);
                   const selected = bot.id === selectedBotId;
                   return (
@@ -1107,10 +1074,10 @@ export function BotsDialog({
                       </div>
                     </button>
                   );
-                })
-              )}
-            </div>
-          </aside>
+                })}
+              </div>
+            </aside>
+          )}
 
           <section className="min-w-0 flex-1 overflow-y-auto rounded-xl border border-border bg-background p-4">
             {creatingBot ? (

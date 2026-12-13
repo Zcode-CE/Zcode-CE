@@ -1,3 +1,4 @@
+// Modified by ZCode: 分区缓存只比较实际渲染字段，保留加速卡组尾布局。
 /* eslint-disable max-lines -- 与上游 3.17.2 同构的单个派生模块：分组、materialize 与分区选择器共用
    私有 DraftTurnRenderUnit 形状，按行数强行拆分会把内部类型提升成跨模块公共面，反而恶化可维护性。 */
 import { isPluginUiPinnedToolRow } from "@/plugin-ui/index.js";
@@ -20,7 +21,7 @@ import type {
 } from "@zcode/shared/zcode-protocol-v4";
 // 分区类型上游落在 shared 协议包；本仓库该文件由协议组维护，先用 ui 内等价定义。
 import type { ConversationRowsPartition } from "@/v4/conversationRowsPartition.js";
-import type { AssistantWorkRow, ConversationTurnFlowItem } from "@/v4/conversationTurnFlowItems.js";
+import type { AssistantWorkRow } from "@/v4/conversationTurnFlowItems.js";
 import {
   isWorkflowLaunchUserInputRow,
   resolveWorkflowLaunchMeta,
@@ -69,6 +70,7 @@ function isHookInvocationRow(row: ConversationRow): row is HookInvocationRow {
 }
 
 function isVisibleAssistantWorkRow(row: AssistantWorkRow): boolean {
+  if (row.kind === "toolCall" && row.providerExecuted) return true;
   // 包装参数未完整时没有权威目标身份，通用卡片会绕过 Todo 等隐藏规则。
   // 仅隐藏参数生成期；目标身份到达后复用原 renderer，失败和停止仍保留反馈。
   if (
@@ -429,22 +431,17 @@ export function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
   return true;
 }
 
-/** 与 shallow 的对象语义一致：自有字段集合相同且逐字段 Object.is；可忽略一个字段。 */
-function sameFields(a: object | undefined, b: object | undefined, ignoredKey?: string): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
+/** 与 shallow 的对象语义一致：自有字段集合相同且逐字段 Object.is。 */
+function sameFields(a: object, b: object): boolean {
   const left = a as Record<string, unknown>;
   const right = b as Record<string, unknown>;
-  let fieldCount = 0;
   for (const key in left) {
-    if (key === ignoredKey) continue;
     if (!Object.hasOwn(right, key) || !Object.is(left[key], right[key])) return false;
-    fieldCount += 1;
   }
   for (const key in right) {
-    if (key !== ignoredKey) fieldCount -= 1;
+    if (!Object.hasOwn(left, key)) return false;
   }
-  return fieldCount === 0;
+  return true;
 }
 
 function groupDraftUnits(rows: readonly ConversationRow[]): DraftTurnRenderUnit[] {
@@ -502,7 +499,7 @@ function hasHighspeedCard(unit: ConversationTurnRenderUnit): boolean {
   return unit.visibleUserInputs.some((row) => row.highspeed !== undefined);
 }
 
-/** 与 rows 分区对应的 render unit（spec：docs/ui/chat-virtual-scroll.md「每帧派生成本」）。 */
+/** 与 rows 分区对应的 render unit。 */
 export interface ConversationTurnRenderUnitsPartition {
   /** 历史段的 unit；只在历史派生结果变化时更换引用。 */
   readonly history: readonly ConversationTurnRenderUnit[];
@@ -598,20 +595,13 @@ export function createConversationTurnRenderUnitsSelector() {
     return entry;
   };
 
-  // 卡级 footer 每次重新收口；仅当数值与其他派生字段都未变时复用上一份最终 unit。
+  // 卡片组尾可能随时间或尾轮变化；全部派生字段都未变才复用。
   const reuseFinal = (
     unit: ConversationTurnRenderUnit,
     lookup: (key: string) => ConversationTurnRenderUnit | undefined,
   ): ConversationTurnRenderUnit => {
     const old = lookup(unit.key);
-    if (!old || old === unit) return unit;
-    const target = unit.highspeedOutputFooterTarget;
-    const oldTarget = old.highspeedOutputFooterTarget;
-    return sameFields(unit, old, "highspeedOutputFooterTarget") &&
-      target?.cardId === oldTarget?.cardId &&
-      sameFields(target?.metrics, oldTarget?.metrics)
-      ? old
-      : unit;
+    return old && old !== unit && sameFields(unit, old) ? old : unit;
   };
 
   const isHistoryReusable = (
@@ -727,7 +717,9 @@ export function createConversationTurnRenderUnitsSelector() {
 
     const cardIndexes = history.cardIndexes;
     const marked = markHighspeedOutputFooterUnits(
-      [...cardIndexes.map((index) => historyUnits[index]!), ...tailUnits],
+      cardIndexes.length === 0
+        ? tailUnits
+        : [...cardIndexes.map((index) => historyUnits[index]!), ...tailUnits],
       currentOptions.nowMs,
     );
     const historyLookup = (key: string) =>
@@ -745,14 +737,12 @@ export function createConversationTurnRenderUnitsSelector() {
       historyFinal = { base: historyUnits, units };
       historyFinalByKey = new Map(units.map((unit) => [unit.key, unit]));
     }
-    const tailFinal = marked
-      .slice(cardIndexes.length)
-      .map((unit) =>
-        reuseFinal(
-          unit,
-          (key) => previousTailFinalByKey.get(key) ?? previousHistoryFinalByKey.get(key),
-        ),
-      );
+    const tailFinal = tailUnits.map((_, index) =>
+      reuseFinal(
+        marked[cardIndexes.length + index]!,
+        (key) => previousTailFinalByKey.get(key) ?? previousHistoryFinalByKey.get(key),
+      ),
+    );
     tailFinalByKey = new Map(tailFinal.map((unit) => [unit.key, unit]));
     return { history: historyFinal!.units, tail: tailFinal };
   };

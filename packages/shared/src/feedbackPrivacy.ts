@@ -9,9 +9,32 @@ function normalizeKey(key: string): string {
   return key.replace(/[^a-z0-9]/gi, "");
 }
 
+// 快照只取版本与平台，但错误原文、日志和目录里仍会出现身份信息。
+// 只匹配完整字段，不能用 user / device 子串吞掉 hasUserId、usernameSource 等诊断项。
+const identityKey =
+  /^(?:user(?:name|id|email|phone|displayname)?|account(?:id|name|email)|loginname|x?device(?:mid|id)|hostname|email(?:address)?|(?:phone|mobile)(?:number)?)$/i;
+
+export function isFeedbackIdentityKey(key: string): boolean {
+  return identityKey.test(normalizeKey(key));
+}
+
+// 排除网址中的 /home/ 和 /users/ 路由；兼容 Windows 日志的转义反斜杠和带空格的用户目录。
+const userDirectory =
+  /(?<![\w.-])(?:\/(?:Users|home)\/|[a-z]:[\\/]+Users[\\/]+)[^\\/\s"'<>,;=]+(?: +(?!(?:[\w.-]+[=:]))[^\\/\s"'<>,;=]+)*(?:[\\/][^\s"'<>,;)}\]]*)?/gi;
+const emailAddress = /(?<![\w.%+-])[\w.%+-]{1,64}@[\w.-]{1,253}\.[a-z]{2,63}\b/gi;
+
+export function redactFeedbackIdentifiers(text: string): string {
+  const result = text.replace(userDirectory, "[USER_PATH]");
+  return result.includes("@") ? result.replace(emailAddress, "[EMAIL]") : result;
+}
+
 function shouldRedactKey(key: string, diagnostic: boolean): boolean {
   const normalized = normalizeKey(key);
-  return sensitiveKey.test(normalized) || (diagnostic && diagnosticBodyKey.test(normalized));
+  return (
+    identityKey.test(normalized) ||
+    sensitiveKey.test(normalized) ||
+    (diagnostic && diagnosticBodyKey.test(normalized))
+  );
 }
 
 // 与 JSON 对象共用键名判定；带引号、转义和分隔符的字段不能走另一份精简名单。
@@ -60,7 +83,7 @@ function shouldRedactUrlPath(url: URL, diagnostic: boolean): boolean {
 }
 
 function redactValues(text: string, diagnostic: boolean): string {
-  let result = text
+  const result = text
     .replace(/\b((?:Proxy-)?Authorization|Cookie|Set-Cookie)\s*:\s*[^\r\n]+/gi, `$1: ${REDACTED}`)
     .replace(
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
@@ -87,12 +110,8 @@ function redactValues(text: string, diagnostic: boolean): string {
       } catch {
         return REDACTED;
       }
-    })
-    .replace(/(?:\/(?:Users|home)\/|[a-z]:\\Users\\)[^\s"'<>]+/gi, "[USER_PATH]");
-  if (diagnostic) {
-    result = result.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[EMAIL]");
-  }
-  return result;
+    });
+  return redactFeedbackIdentifiers(result);
 }
 
 function scrubValue(value: unknown, diagnostic: boolean, depth = 0): unknown {
@@ -105,7 +124,7 @@ function scrubValue(value: unknown, diagnostic: boolean, depth = 0): unknown {
   if (value && typeof value === "object") {
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => [
-        key,
+        redactFeedbackIdentifiers(key),
         shouldRedactKey(key, diagnostic) ? REDACTED : scrubValue(item, diagnostic, depth + 1),
       ]),
     );

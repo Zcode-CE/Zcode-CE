@@ -45,10 +45,11 @@ import {
 } from "electron";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { spawn } from "node:child_process";
-import { join } from "node:path";
-import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import {
-  createSettingService,
+  createSettingServiceWithMigrations,
+  getSettingsFile,
+  prepareDataDirectoryMaintenance,
   buildRuntimeProcessEnvPatch,
   captureLoginShellEnvSnapshot,
   getConversationWorkspaceDir,
@@ -65,7 +66,6 @@ import {
   DEFAULT_ZCODE_ENDPOINT_ORIGIN,
   DEFAULT_LOCALE,
   ZCODE_VERSION,
-  buildZCodeEndpointUrls,
   resolveZCodeEndpointOrigin,
   type UpdateStatePayload,
   HostMessageTypes,
@@ -74,6 +74,7 @@ import { logger } from "./logger.js";
 import { registerWebServiceIpc } from "./web-service/ipc.js";
 import { createWebServiceConnectionPlane } from "./web-service/remoteControlClient.js";
 import { createWebServiceRuntime } from "./web-service/runtime.js";
+import type { WebServiceController } from "./web-service/service.js";
 import { markMainLaunchAppReady } from "./desktopLaunchMarks.js";
 import { createCuaPipFocusRouter, resolveCuaPipWindowKey } from "./cuaPipFocusRouter.js";
 import {
@@ -96,7 +97,6 @@ import {
   type AppShutdownKind,
 } from "./appShutdownPolicy.js";
 import { createPrimaryWindowCoordinator } from "./primaryWindowCoordinator.js";
-import { createTempTextAttachment } from "./tempTextAttachment.js";
 import { flushMainE2ECoverage } from "./e2eCoverage.js";
 import { resolveStartupWindowBootstrap, type StartupWindowBootstrap } from "./startupWorkspace.js";
 import {
@@ -104,7 +104,8 @@ import {
   type ExplicitStartupWorkspaceRequest,
   resolveExplicitStartupWorkspaceBootstrap,
 } from "./startupWorkspaceDeepLinkGate.js";
-import { executeDesktopCommand } from "./desktopCommandHandlers.js";
+import { clearAppSessions, executeDesktopCommand } from "./desktopCommandHandlers.js";
+import { createDesktopDataMaintenance } from "./desktopDataMaintenance.js";
 import { clampDesktopZoomLevel, resolveDesktopZoomLevelFromFactor } from "./desktopZoom.js";
 import {
   getDesktopMenuLabel as getDesktopMenuLabelByLocale,
@@ -142,7 +143,6 @@ import {
 } from "./desktopWindowLifecycle.js";
 import { resolveZCodeBuiltinProviderConfigFilePath } from "./desktopProviderConfig.js";
 import {
-  getCredentialsDir,
   isDockerDaemonAvailable,
   listSSHConfigAliases,
   listAvailableDockerContainers,
@@ -195,11 +195,6 @@ import {
   type AppSettingsSyncPatch,
 } from "./desktopMainIpcPlatform.js";
 import { createExecutableFileOpenConfirmer } from "./file-open-apps/index.js";
-import {
-  loadCliMcpFromUserDirectory,
-  migrateLegacyCommonMcp,
-  saveCliMcpToUserDirectory,
-} from "./mcpUserDirectory/index.js";
 import { registerRemoteIpcHandlers } from "./desktopMainIpcRemote.js";
 import { registerRendererHeapSampleIpc } from "./processResourceRendererHeapSource.js";
 import { startMainMemoryDiagnosticsLog } from "./mainMemoryDiagnosticsLog.js";
@@ -516,7 +511,7 @@ async function runBrowserCommandOnView(params: {
 let currentDesktopZoomLevel = 0;
 let currentDesktopWindowSize: DesktopWindowSize | undefined;
 const preloadPath = join(import.meta.dirname, "../preload/index.cjs");
-const settingsFile = join(homedir(), ".zcode", "v2", "setting.json");
+const settingsFile = getSettingsFile();
 let activeAppShutdownPolicy = resolveAppShutdownPolicy("normal", process.platform);
 let activeAppShutdownKind: AppShutdownKind | null = null;
 const WINDOWS_AGENT_FORCE_KILL_TIMEOUT_MS = 2_000;
@@ -603,7 +598,7 @@ let appQuitPreparationInFlight: Promise<void> | null = null;
 let hasPreparedAppQuit = false;
 const windowWorkspaceMap = new Map<number, Set<string>>();
 const windowTaskRealtimeHostIdMap = new Map<number, string>();
-const windowUnreadCountMap = new Map<number, number>();
+const unreadTasksByWindow = new Map<number, readonly string[]>();
 const windowHostProcessMap = new Map<number, ElectronUtilityProcess>();
 const cuaPipFocusRouter = createCuaPipFocusRouter({
   send: (windowId, event) => {
@@ -657,7 +652,42 @@ const UPDATE_STATUS_WINDOW_COMPACT_HEIGHT = 205;
 const UPDATE_STATUS_WINDOW_PROGRESS_HEIGHT = 224;
 const UPDATE_STATUS_WINDOW_READY_HEIGHT = UPDATE_STATUS_WINDOW_PROGRESS_HEIGHT - 54;
 const UPDATE_STATUS_WINDOW_TRAFFIC_LIGHT_POSITION = { x: 10, y: 10 } as const;
-const mainSettingService = createSettingService();
+const { service: mainSettingService, stopWritesForShutdown } = createSettingServiceWithMigrations();
+let webService: WebServiceController | undefined;
+let webServiceStarts = 0;
+const dataMaintenance = createDesktopDataMaintenance({
+  locale: () => currentApplicationLocale,
+  prepare: (action) =>
+    prepareDataDirectoryMaintenance(
+      action,
+      app.isPackaged ? dirname(process.resourcesPath) : undefined,
+    ),
+  show: async (options) => (await dialog.showMessageBox(options)).response,
+  isBusy: async () => {
+    // Web 服务可由别的实例启动；只检查，不代替用户终止独立进程。
+    const status = await webService?.status();
+    return (
+      status?.state !== "stopped" ||
+      (status.staleReason !== undefined && status.staleReason !== "pid-dead") ||
+      webServiceStarts > 0 ||
+      forceQuitRef.current ||
+      getRunningAgentSessionCount() > 0
+    );
+  },
+  stopWriters: async () => {
+    const shutdown = prepareAppQuit("data-maintenance");
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.destroy();
+    }
+    await shutdown;
+    logger.stopFileWrites();
+  },
+  clearSessions: clearAppSessions,
+  relaunch() {
+    app.relaunch();
+    app.exit(0);
+  },
+});
 async function resolveCurrentZCodeEndpointOrigin() {
   return resolveZCodeEndpointOrigin({
     env: ZCODE_ENV,
@@ -784,29 +814,12 @@ let startupOpenWorkspaceRequest: ExplicitStartupWorkspaceRequest | null =
       ? { path: startupDeepLinkWorkspacePath, source: "deep-link" }
       : null;
 
-let forceUpdateMainWindowCreationBlocked = false;
-
 function resolveExternalWorkspaceConfirmationCopy() {
   const effectiveLocale =
     currentApplicationLocale === DEFAULT_LOCALE && app.isReady()
       ? resolveSystemApplicationLocale()
       : currentApplicationLocale;
   return resolveExternalWorkspaceOpenDialogCopy(effectiveLocale);
-}
-
-function focusForceUpdateGateWindow() {
-  const gateWindow = getApplicationWindowsExcludingCuaIndicator()[0];
-  if (!gateWindow) {
-    return;
-  }
-
-  if (gateWindow.isMinimized()) {
-    gateWindow.restore();
-  }
-  if (!gateWindow.isVisible()) {
-    gateWindow.show();
-  }
-  gateWindow.focus();
 }
 
 const primaryWindowCoordinator = createPrimaryWindowCoordinator({
@@ -833,18 +846,9 @@ const primaryWindowCoordinator = createPrimaryWindowCoordinator({
     });
   },
   createWindow: (startupBootstrap) => {
-    createWindowInstance(startupBootstrap);
+    if (!forceQuitRef.current) createWindowInstance(startupBootstrap);
   },
-  canCreateWindow: (reason) => {
-    if (!forceUpdateMainWindowCreationBlocked) {
-      return true;
-    }
-
-    // 强制升级命中后，Dock/托盘/activate/deep link 不能绕过 app-ready gate 创建旧版主界面。
-    logger.warn(`[force-update] 已阻止主窗口创建入口：${reason}`);
-    focusForceUpdateGateWindow();
-    return false;
-  },
+  canCreateWindow: () => !forceQuitRef.current,
   logger,
 });
 
@@ -967,21 +971,11 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
     `[app-quit] waiting for host process cleanup (${reason}), kind=${activeAppShutdownKind}, hosts=${hostProcesses.length}, forceKillDelayMs=${activeAppShutdownPolicy.forceKillDelayMs}, waitTimeoutMs=${activeAppShutdownPolicy.waitTimeoutMs}`,
   );
 
-  appQuitPreparationInFlight = Promise.all([
-    // 退出屏障结束后再启动窗口尺寸写入，可能在 app.exit 前留下 setting.json.lock。
-    // 尺寸已在 resize 防抖或最大化状态变化时保存，退出屏障不再创建新的尺寸写入。
-    // 遥测移除（P1）：这里原有 appTelemetryCore.flushPendingReports（等待在途 /event/report，
-    // 最多 2 秒）与 rendererActionTraceBroker.shutdown()。两者随上报链路删除，
-    // 退出屏障不再为遥测预留预算。
-    // 旧流程先等待 Cron 的 1.5s deadline，再启动 Host timer，导致声明的
-    // 4.5s/9s 退出总预算被串行放大。两类 owner 无关闭依赖，统一并行进入同一屏障。
-    (async () => {
-      try {
-        await cronSchedulerToDispose?.dispose();
-      } catch (error) {
-        logger.warn(`[app-quit] cron scheduler dispose failed (${reason}):`, error);
-      }
-    })(),
+  const requireCleanExit = dataMaintenance.stopping;
+  appQuitPreparationInFlight = Promise.allSettled([
+    // 与各窗口一起排空。不能因 Main 设置写入先失败就重启，留下仍在写库的 Host。
+    requireCleanExit ? stopWritesForShutdown() : undefined,
+    cronSchedulerToDispose?.dispose(),
     // remote session、attachment 和 transport 都由窗口 Host 持有；这里先清理
     // Main 的请求关联，再由下方每窗口唯一 Host 的 shutdown barrier 释放真实连接与 Agent。
     remoteSessionManager.disposeAllAndWaitForAppShutdown(reason),
@@ -994,15 +988,19 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
         {
           forceKillDelayMs: activeAppShutdownPolicy.forceKillDelayMs,
           waitTimeoutMs: activeAppShutdownPolicy.waitTimeoutMs,
+          requireCleanExit,
         },
       ),
     ),
   ])
-    .then(() => {
+    .then((results) => {
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) {
+        logger.error(`[app-quit] process cleanup failed (${reason}):`, failure.reason);
+        if (requireCleanExit) throw failure.reason;
+        return;
+      }
       logger.info(`[app-quit] host process cleanup completed (${reason})`);
-    })
-    .catch((error) => {
-      logger.error(`[app-quit] host process cleanup failed (${reason}):`, error);
     })
     .finally(() => {
       // before-quit 是同步事件。只发 Dispose 就继续退出 main 的话，
@@ -1285,11 +1283,12 @@ async function executeDesktopCommandForApp(
     onZCodeEndpointChanged: handleZCodeEndpointChanged,
     zcodeEndpointEnvBaseOrigin: resolveZCodeEndpointEnvBaseOrigin(hostProcessLocalEnv),
     onRelaunchApp: async () => {
+      if (dataMaintenance.pending) return;
       await prepareAppQuit("desktop-command-relaunch");
       app.relaunch();
       app.quit();
     },
-    credentialsDir: getCredentialsDir(),
+    onClearData: () => dataMaintenance.run({ kind: "clear" }),
     currentApplicationLocale,
   });
 }
@@ -1649,9 +1648,6 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
             windowsCuaOperationIndicator.handleState(source, event),
           onCuaOperationStateSourceExited: (source) =>
             windowsCuaOperationIndicator.clearSource(source),
-          // 遥测移除（P1）：这里原有 5 个 onAgentProcess* 回调（Agent 进程生命周期 → ARMS
-          // perf_* 事件）、onMcpTelemetry 与 onSessionCreateTelemetry。只删遥测回调，
-          // Host 进程生命周期管理的其它选项全部保留。
           onCronRunResult: forwardCronRunResult,
           onOffPeakRunResult: forwardOffPeakRunResult,
           onCronSchedulerWakeRequested: wakeCronScheduler,
@@ -1708,6 +1704,7 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
     resolveBrowserViewOwner: (webContentsId) =>
       browserGuestManager.getTabOwnerByWebContentsId(webContentsId) ?? undefined,
     persistWindowSize: async (state) => {
+      if (forceQuitRef.current) return;
       currentDesktopWindowSize = state;
       await mainSettingService.update({ desktopWindowSize: state });
     },
@@ -1721,11 +1718,6 @@ registerDeepLinkProtocol(logger, { iconPath: linuxDesktopIntegrationIconPath });
 app.on("open-url", (event, url) => {
   event.preventDefault();
   const workspacePath = extractOpenWorkspacePathFromDeepLinkUrl(url);
-  if (workspacePath && forceUpdateMainWindowCreationBlocked) {
-    logger.warn("[force-update] 已忽略强制升级期间的 open-url workspace 请求");
-    focusForceUpdateGateWindow();
-    return;
-  }
   if (workspacePath && getApplicationWindowsExcludingCuaIndicator().length === 0) {
     // macOS 冷启动 Finder Service 会先触发 open-url，再创建首窗。
     // 把目标目录按 deep link 来源记录，首窗 bootstrap 前仍要走确认 gate。
@@ -1749,8 +1741,6 @@ app.on("second-instance", (_event, argv, _workingDirectory, additionalData) => {
     handleSecondInstanceWorkspaceRequest({
       additionalData,
       argv,
-      focusForceUpdateGateWindow,
-      forceUpdateBlocked: forceUpdateMainWindowCreationBlocked,
       handleDeepLink: (url, options) => handleDeepLink(url, logger, options),
       handleOpenWorkspacePath: (path, options) =>
         handleOpenWorkspacePath(path, logger, {
@@ -1761,7 +1751,6 @@ app.on("second-instance", (_event, argv, _workingDirectory, additionalData) => {
             (() => getApplicationWindowsExcludingCuaIndicator()[0] ?? null),
         }),
       resolveApplicationWindow: () => getApplicationWindowsExcludingCuaIndicator()[0] ?? null,
-      logger,
       workspaceConfirmationCopy: resolveExternalWorkspaceConfirmationCopy(),
     })
   ) {
@@ -1869,6 +1858,7 @@ app.whenReady().then(async () => {
     app.quit();
   });
   onLocalDatabaseStartupReady(() => {
+    if (forceQuitRef.current) return;
     try {
       cronScheduler = spawnCronScheduler({
         hostProcessLocalEnv,
@@ -2105,10 +2095,11 @@ app.whenReady().then(async () => {
     focusWorkspaceInExistingWindow: (path, extra) =>
       focusWorkspaceInExistingWindow(path, windowWorkspaceMap, extra),
     windowWorkspaceMap,
-    windowUnreadCountMap,
+    unreadTasksByWindow,
     resolveSystemLocale: resolveSystemApplicationLocale,
     currentApplicationLocale: () => currentApplicationLocale,
     executeDesktopCommand: executeDesktopCommandForApp,
+    changeDataBaseDir: (baseDir) => dataMaintenance.run({ kind: "move", baseDir }),
     acknowledgePostUpdateReleaseNotes: (version) =>
       acknowledgePostUpdateReleaseNotes(version, mainSettingService),
     syncActiveTaskSession: (windowId, sessionId) =>
@@ -2178,9 +2169,21 @@ app.whenReady().then(async () => {
     status: () => webServiceRuntime.controller.status(),
     tokenPath: webServiceRuntime.tokenPath,
   });
+  webService = webServiceRuntime.controller;
   registerWebServiceIpc({
     ipcMain,
-    controller: webServiceRuntime.controller,
+    controller: {
+      ...webService,
+      async start(options) {
+        if (dataMaintenance.pending) throw new Error("Data maintenance in progress");
+        webServiceStarts++;
+        try {
+          return await webServiceRuntime.controller.start(options);
+        } finally {
+          webServiceStarts--;
+        }
+      },
+    },
     connectionPlane: webServiceConnectionPlane,
     broadcast: (channel, payload) => {
       for (const win of BrowserWindow.getAllWindows()) {
@@ -2197,28 +2200,8 @@ app.whenReady().then(async () => {
   // ≈60 秒读一次 main 内存），现在由本模块自持唯一的 unref 定时器。
   mainMemoryDiagnosticsLog = startMainMemoryDiagnosticsLog({ logger });
 
-  // 社区版**不执行**远端强制升级门（force-update gate）。
-  //
-  // 为什么禁用：该门读的是**官方** `/api/v1/client/configs` 的 `forceUpdate.minimalVersion`，
-  // 命中后会阻止创建主窗口并 `app.quit()` —— 失败模式是"应用完全打不开"。对社区版而言：
-  //   1. 官方下发的 `minimalVersion` 面向官方发行版，社区版未必有对应版本可升；
-  //   2. 版本号形态不同（`3.14.1-ce.1` 这类带预发布后缀），即使剥离后缀比较，也可能出现
-  //      "官方要求 ≥ 3.15.0 而社区版最新仍是 3.14.1-ce.N" 的窗口期，用户直接无法使用；
-  //   3. 社区版没有强制用户升级的正当性 —— 用户在自己的机器上使用，升级与否应由用户决定。
-  //
-  // 注意这**只禁用强更门**，不影响更新检查与下载：更新源已绑定本项目自己的 GitHub Release
-  // （见 `applyUpdateProvider`），用户可在帮助菜单里正常检查并升级。
-  //
-  // 保留 `maybeBlockStartupForForceUpdate` 与其调用形态不删：`forceUpdateGuard` 仍被远端配置
-  // 解析等路径引用，且将来若要做"社区版自己的强更策略"，这里是唯一接线点。
-  const forceUpdateGuardResult = { blocked: false } as const;
-  logger.info("[force-update] 社区版跳过远端强制升级检查");
-
   logger.info("[startup] 创建主窗口");
   await primaryWindowCoordinator.ensurePrimaryWindow("app-ready");
-
-  // 遥测移除（P1）：这里原有 scheduleReportPerfAppStartAfterMainViewReady（主视图就绪后
-  // 上报 perf_app_start），随 desktopStabilityTelemetry 删除。
 
   // 启动后检测 CPU 架构是否匹配（如 Apple 芯片误装 x64 版本经 Rosetta 转译运行），
   // 命中后异步弹框提示安装原生架构版本，不阻塞主界面。
@@ -2247,8 +2230,8 @@ app.on("browser-window-created", (_, win) => {
     browserGuestManager.closeWindow(win.id);
     windowWorkspaceMap.delete(win.id);
     windowTaskRealtimeHostIdMap.delete(win.id);
-    if (windowUnreadCountMap.delete(win.id)) {
-      syncApplicationUnreadBadge(windowUnreadCountMap);
+    if (unreadTasksByWindow.delete(win.id)) {
+      syncApplicationUnreadBadge(unreadTasksByWindow);
     }
     // Electron 进入 closed 回调时，win.webContents 可能已经被销毁。
     // 之前这里现取 win.webContents.id，会在关窗收尾阶段抛出 "Object has been destroyed"。
@@ -2265,7 +2248,7 @@ app.on("browser-window-created", (_, win) => {
   });
 });
 app.on("window-all-closed", () => {
-  if (process.platform === "darwin") {
+  if (dataMaintenance.stopping || process.platform === "darwin") {
     // macOS: keep app running when all windows are closed
     return;
   }
@@ -2273,6 +2256,10 @@ app.on("window-all-closed", () => {
   app.quit();
 });
 app.on("before-quit", (event) => {
+  if (dataMaintenance.stopping) {
+    event.preventDefault();
+    return;
+  }
   // Windows 最后窗口关闭会在 close 阶段提前确认并标记 forceQuit；
   // macOS 的 Cmd+Q / 菜单退出不会走该窗口关闭确认，必须在 before-quit 保留应用级确认兜底。
   if (!forceQuitRef.current && shouldConfirmAppQuit() && !confirmAppQuit()) {

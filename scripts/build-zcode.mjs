@@ -3,12 +3,12 @@ import { loadEndpointEnv } from "./load-endpoint-env.mjs";
 import { quoteArgsForWindowsShell, resolveSpawnRuntimeOptions } from "./spawn-command.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { chmod, cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import {
   copyRuntimeNodeModules,
-  patchNodePtyPrebuilds,
   stageBundledSkillPack,
   stageTuiRuntime,
 } from "./zcode-distribution/assets.mjs";
@@ -124,11 +124,6 @@ function commandText(command, args) {
 
 function run(command, args, options = {}) {
   console.log(`[zcode] ${commandText(command, args)}`);
-  // Windows 上 bare `pnpm`/`npm` 由 cmd shim 提供，spawnSync 直接找 `pnpm` 会 ENOENT。
-  // 复用 scripts/spawn-command.mjs 的既有判定（它同时处理「含空格路径要按 cmd 规则加引号」），
-  // 而不是在本文件重写一份 —— 那份注释记录了当初用 `pnpm.cmd` 改写踩过的坑。
-  // 2026-09-27 修：此前漏了这一步，导致 cross-platform 工作流的 Windows job 红在
-  // `spawnSync pnpm ENOENT`（实测见 .local/reports/audit/ce4-candidate-pool/ 的跨平台实测记录）。
   const runtimeOptions = resolveSpawnRuntimeOptions(command);
   const spawnArgs = runtimeOptions.shell ? quoteArgsForWindowsShell(args) : args;
   const result = spawnSync(command, spawnArgs, {
@@ -153,7 +148,7 @@ async function readJson(file) {
 
 async function sha256File(file) {
   const hash = createHash("sha256");
-  hash.update(await readFile(file));
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest("hex");
 }
 
@@ -178,21 +173,11 @@ async function buildOutputs(skipBuild) {
   }
 
   run("pnpm", ["--filter", "@zcode/cli...", "build"]);
-  // TUI 运行时 staging 还需要几个"没有 build 脚本"的 workspace 包（清单与理由见 runtime-dist-prerequisites.mjs）。
-  // 为什么必须显式补：pnpm 会静默跳过没有 build 脚本的 workspace 包，而 stageTuiRuntime 对
-  // 它们逐个要求 dist/index.js ⇒ 只跑上面那条 filter 的调用方（CI 的 headless server package job、
-  // 本地首次构建、任何自动化）都会在 stageTuiRuntime 处失败，报 Missing @zcode/shared dist files。
-  // 也不能靠根 typecheck 兜底：那是另一个命令，且 CI 的这个 job 从不跑它。
-  // 用 tsc -b（与根 typecheck 同一种模式）：这些包是 tsc 工程，且 -b 会跟随 project references，
-  // 将来给它们加 references 时不会静默失效。
+  // pnpm 跳过没有 build 脚本的包，但 TUI 要求这些依赖也有 dist/index.js。
   if (tuiRuntimeWorkspaceBuildProjects.length > 0) {
     run("pnpm", ["exec", "tsc", "-b", ...tuiRuntimeWorkspaceBuildProjects]);
   }
-  await rm(resolve(root, "packages", "server", "dist"), {
-    force: true,
-    recursive: true,
-  });
-  run("pnpm", ["--filter", "@zcode/server", "build"]);
+  run("pnpm", ["--filter", "@zcode/server", "build:http"]);
   run("pnpm", ["--filter", "@zcode/web", "build"]);
 }
 
@@ -219,8 +204,11 @@ async function stageZCodePackage({ packageRoot, version }) {
   await cp(webDist, resolve(packageRoot, "web"), {
     recursive: true,
   });
+  // --skip-build 可能复用全量构建；远端 stdio 和桌面远控不由无头包分发。
+  const remoteDist = resolve(serverDist, "remote");
   await cp(serverDist, resolve(packageRoot, "server"), {
     recursive: true,
+    filter: (source) => source !== remoteDist,
   });
   await mkdir(resolve(packageRoot, "agent"), {
     recursive: true,
@@ -240,7 +228,6 @@ async function stageZCodePackage({ packageRoot, version }) {
   // 漏了它，/workflow 会要求模型读一个包里不存在的技能（详见 assets.mjs 的模块注释）。
   await stageBundledSkillPack(packageRoot);
   await copyRuntimeNodeModules(packageRoot);
-  await patchNodePtyPrebuilds(packageRoot);
 
   await mkdir(resolve(packageRoot, "bin"), {
     recursive: true,

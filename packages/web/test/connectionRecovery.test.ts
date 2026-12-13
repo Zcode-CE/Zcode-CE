@@ -9,15 +9,6 @@ import {
 } from "../src/connectionRecovery.js";
 import { evaluateServerCompatibility } from "../src/serverCompatibility.js";
 
-/**
- * 断线自愈的护栏（task-16 的最高价值项）。
- *
- * 为什么必须钉住：手机锁屏/切后台必然断连，而修复前 `packages/client/src/websocket.ts` 不重连、
- * web 入口的 onClose 是空实现 —— 断线后页面假死且没有任何提示。这里断言的是行为契约：
- * 退避序列、失败次数上限、用户手动重试、以及断线后一定会重新建立连接。
- * 时钟与连接函数都是注入的，因此不依赖真实网络与真实计时器。
- */
-
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 function createFakeClock() {
@@ -167,6 +158,23 @@ test("已连接后断线（手机锁屏）：立刻进入重连并回到可用",
     ["session-1", "session-2"],
     "重连成功必须重新回调会话（应用据此重新挂载）",
   );
+});
+
+test("面板断开不会自动重连，手动重连后仍能从普通网络中断恢复", async () => {
+  const { clock, connector, sessions, supervisor } = createHarness();
+  supervisor.start();
+  await connector.succeedWith("first");
+  supervisor.notifyClosed(4001);
+  supervisor.notifyClosed(1006);
+  assert.equal(supervisor.phase(), "disconnected");
+  assert.deepEqual(clock.pendingDelays(), []);
+  assert.equal(connector.calls(), 1);
+  supervisor.retryNow();
+  await connector.succeedWith("second");
+  supervisor.notifyClosed(1006);
+  await clock.runPending();
+  await connector.succeedWith("third");
+  assert.deepEqual(sessions, ["first", "second", "third"]);
 });
 
 test("连续失败到上限：进入 failed、停止自动重连；用户重试后恢复预算", async () => {

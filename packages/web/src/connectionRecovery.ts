@@ -1,16 +1,11 @@
-/**
- * 连接监督器：把「断线」变成「可恢复」。
- *
- * 背景：`packages/client/src/websocket.ts` 只负责建立连接，不重连；Web 入口在 task-16
- * 之前把 `onClose` 直接丢弃，于是手机锁屏/切后台/服务重启后页面假死（看着正常、
- * 完全不动），只能手动刷新。这里把重连策略收敛成一个可注入、可测的纯逻辑单元：
- * 定时器与连接函数都由调用方注入，便于在 node:test 里用假时钟断言退避序列。
- *
- * 本模块不依赖任何浏览器/Vite 专有全局（只用传入的 setTimeout 实现），因此可以在
- * Node 测试里直接跑。
- */
+import { REMOTE_CONTROL_REVOKED_CLOSE_CODE } from "@zcode/shared";
 
-export type ConnectionPhase = "connecting" | "connected" | "reconnecting" | "failed";
+export type ConnectionPhase =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "failed";
 
 export interface ReconnectPolicy {
   /** 首次重试等待（毫秒）。 */
@@ -70,7 +65,7 @@ export interface ConnectionSupervisor {
   start(): void;
   stop(): void;
   /** 已建立的连接被对端/网络关闭时由调用方上报（幂等：仅 connected 状态下生效）。 */
-  notifyClosed(): void;
+  notifyClosed(code?: number): void;
   /** 用户点「重试」：清空失败计数并立即再连一次。 */
   retryNow(): void;
   phase(): ConnectionPhase;
@@ -177,8 +172,13 @@ export function createConnectionSupervisor<TSession>(
       stopped = true;
       clearPendingTimer();
     },
-    notifyClosed(): void {
+    notifyClosed(code): void {
       if (stopped || currentPhase !== "connected") {
+        return;
+      }
+      // 主动断开不会撤销共享令牌；自动重连会立即抵消面板操作。
+      if (code === REMOTE_CONTROL_REVOKED_CLOSE_CODE) {
+        setPhase("disconnected", { attempt: 0 });
         return;
       }
       // 刚建立起来的连接断了：从第一次退避（baseDelayMs）开始重连，而不是直接跳到第二轮。

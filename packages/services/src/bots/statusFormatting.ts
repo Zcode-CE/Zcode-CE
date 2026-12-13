@@ -1,10 +1,7 @@
-import {
-  type ZCodePersistedToolCall,
-  type ZCodeSessionFile,
-  type ZCodeStreamEvent,
-  type ZCodeTaskMeta,
-} from "@zcode/shared";
+// Modified by ZCode: 从 botsService.ts 归并 /status 文案与状态投影（zai-org/ZCode aac47556，Apache-2.0）。
+import type { Locale, ZCodeSessionFile, ZCodeStreamEvent, ZCodeTaskMeta } from "@zcode/shared";
 import { buildPerTurnChangeSummaries } from "../session/taskChangeSummary.js";
+import { formatBotMessage as msg, type BotMessageId } from "./messages.js";
 
 const MS_IN_SECOND = 1_000;
 const MS_IN_MINUTE = 60 * MS_IN_SECOND;
@@ -61,6 +58,66 @@ export function formatStatusTaskLine(task: ZCodeTaskMeta, label = "Task"): strin
   return `${label}: ${task.title} (${task.taskId})`;
 }
 
+function formatStatusStateValue(locale: Locale | undefined, state: string): string {
+  if (locale === "en-US") return state;
+  switch (state) {
+    case "draft":
+      return msg(locale, "statusDraft");
+    case "remote disconnected":
+      return msg(locale, "statusRemoteDisconnected");
+    case "running":
+      return msg(locale, "streamingStatusRunning");
+    case "completed":
+      return msg(locale, "streamingStatusCompleted");
+    case "error":
+    case "failed":
+      return msg(locale, "streamingStatusFailed");
+    case "cancelled":
+      return msg(locale, "statusCancelled");
+    case "stopped":
+      return msg(locale, "statusStopped");
+    default:
+      return state;
+  }
+}
+
+export function formatBotStatus(
+  locale: Locale | undefined,
+  workspace: string,
+  model: string,
+  status:
+    | { disconnected: true; taskId: string | null; workspacePath: string }
+    | {
+        disconnected: false;
+        task: ZCodeTaskMeta | null;
+        workedDurationMs: number | null;
+        latestProgress: string | null | undefined;
+      },
+): string {
+  const line = (label: BotMessageId, value: string) => `${msg(locale, label)}: ${value}`;
+  const lines = [line("statusWorkspace", workspace), line("statusModel", model), "------"];
+  if (status.disconnected) {
+    lines.push(
+      line("statusTask", status.taskId ?? msg(locale, "statusDraft")),
+      line("statusState", formatStatusStateValue(locale, "remote disconnected")),
+      msg(locale, "remoteDisconnectedStatus", { workspacePath: status.workspacePath }),
+    );
+  } else {
+    const { task, workedDurationMs, latestProgress } = status;
+    lines.push(
+      task
+        ? formatStatusTaskLine(task, msg(locale, "statusTask"))
+        : line("statusTask", msg(locale, "statusDraft")),
+      line("statusState", formatStatusStateValue(locale, task ? taskStatus(task) : "draft")),
+    );
+    if (workedDurationMs !== null) {
+      lines.push(line("statusWorked", formatTaskRunningDuration(workedDurationMs)));
+    }
+    if (latestProgress) lines.push(line("statusProgress", latestProgress));
+  }
+  return lines.join("\n");
+}
+
 export function readTaskWorkedDurationMs(
   snapshot: ZCodeSessionFile | null,
   task: ZCodeTaskMeta,
@@ -90,32 +147,18 @@ export function readTaskWorkedDurationMs(
   return null;
 }
 
-export function readLatestAssistantTurnChangeSummary(
+export function readAssistantTurnChangeSummary(
   snapshot: ZCodeSessionFile | null,
+  turnIndex: number,
 ): ZCodeTaskMeta["changeSummary"] | null {
-  if (!snapshot?.fileChanges || snapshot.fileChanges.length === 0) {
-    return null;
-  }
-  const latestAssistantTurnIndex = snapshot.messages.findLast(
-    (message) => message.role === "assistant" && message.turnIndex !== undefined,
-  )?.turnIndex;
-  if (latestAssistantTurnIndex === undefined) {
-    return null;
-  }
-
-  // Bugfix: meta.changeSummary 是任务级聚合摘要，会把历史轮次合并进第三方消息。
-  // 第三方完成回复只应该展示本轮 assistant 对应 turnIndex 的文件变更。
-  const summary =
-    buildPerTurnChangeSummaries(snapshot.fileChanges).get(latestAssistantTurnIndex) ?? null;
+  const turn = snapshot?.fileChanges?.find((item) => item.turnIndex === turnIndex);
+  if (!turn) return null;
+  const summary = buildPerTurnChangeSummaries([turn]).get(turnIndex);
   return summary && summary.fileCount > 0 && summary.files.length > 0 ? summary : null;
 }
 
 export function normalizeStatusProgressText(value: string): string {
   return value.trim().replace(/\s+/g, " ");
-}
-
-function truncateStatusProgressText(value: string, maxLength = 180): string {
-  return value.length > maxLength ? `${value.slice(0, maxLength - 3)}...` : value;
 }
 
 export function truncateLiveStatusProgressText(value: string, maxLength = 1000): string {
@@ -143,19 +186,6 @@ function readStatusStringField(value: unknown, keys: readonly string[]): string 
   return null;
 }
 
-function formatStatusToolProgress(tool: ZCodePersistedToolCall | undefined): string | null {
-  if (!tool) {
-    return null;
-  }
-  const title = normalizeStatusProgressText(tool.title ?? tool.toolName ?? tool.kind ?? "tool");
-  const detail =
-    readStatusStringField(tool.input, ["command", "path", "file_path", "filePath", "prompt"]) ??
-    readStatusStringField(tool.output, ["command", "path", "file_path", "filePath", "prompt"]) ??
-    readStatusStringField(tool.raw, ["command", "path", "file_path", "filePath", "prompt"]);
-  const status = tool.status ? ` [${tool.status}]` : "";
-  return detail ? `${title}${status}: ${detail}` : `${title}${status}`;
-}
-
 export function formatStatusStreamToolProgress(
   event: Extract<ZCodeStreamEvent, { type: "tool_call" | "tool_call_update" }>,
 ): string | null {
@@ -168,35 +198,4 @@ export function formatStatusStreamToolProgress(
     readStatusStringField(event.raw, ["command", "path", "file_path", "filePath", "prompt"]);
   const status = "status" in event && event.status ? ` [${event.status}]` : "";
   return detail ? `${title}${status}: ${detail}` : `${title}${status}`;
-}
-
-export function readLatestTaskProgress(snapshot: ZCodeSessionFile | null): string | null {
-  const messages = snapshot?.messages ?? [];
-  for (const latestMessage of [...messages].reverse()) {
-    if (latestMessage.role !== "assistant") {
-      continue;
-    }
-    // Bugfix: /status 的 Progress 之前直接读最后一条 message，最后落盘如果是用户 prompt，
-    // 第三方客户端看到的就会是“用户刚问了什么”，不是 task 的真实执行进展。
-    // 这里只从最近的 assistant 消息读取 content/thought/tool-call，避免把用户输入误报为进度。
-    for (const part of [...(latestMessage.parts ?? [])].reverse()) {
-      if ((part.type === "content" || part.type === "thought") && part.content.trim()) {
-        return truncateStatusProgressText(normalizeStatusProgressText(part.content));
-      }
-      if (part.type === "tool-call") {
-        const toolProgress = formatStatusToolProgress(latestMessage.tools?.[part.toolIndex]);
-        if (toolProgress) {
-          return truncateStatusProgressText(toolProgress);
-        }
-      }
-    }
-    const text =
-      readStatusStringField(latestMessage.content, []) ??
-      readStatusStringField(latestMessage.thought, []) ??
-      formatStatusToolProgress(latestMessage.tools?.at(-1));
-    if (text) {
-      return truncateStatusProgressText(text);
-    }
-  }
-  return null;
 }

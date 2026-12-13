@@ -2,35 +2,7 @@ import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { getAppConfigDir } from "../paths.js";
 
-/**
- * Bot 入站附件的本地路径校验（任意文件读防护）。
- *
- * 背景：webhook 渠道的入站 payload 里 `attachments[].localPath` 完全由请求方控制
- * （providers/webhookProvider.ts:99-101 直接透传），botsService 又对它直接
- * `readFile(attachment.localPath)`（botsService.ts:1122-1126）。原实现没有任何路径校验，
- * 于是「能打到入站面的人」可以读本机任意文件（~/.ssh/id_rsa、凭据库、任意工作区源码）。
- *
- * 允许目录的定义与依据
- * --------------------
- * 只允许 bot 自己的附件缓存目录，即 `getAppConfigDir()/bot-attachments`。依据：
- *   1. 该目录是 botsService 自己创建并写入的唯一附件落点
- *      （`buildAttachmentCachePath`，botsService.ts:1065-1082）；
- *   2. `localPath` 在这条链路上的唯一正当来源就是它 —— 上游的 provider 适配器
- *      要么给 `dataBase64`、要么给 `downloadUrl`，没有任何 provider 依赖外部传入的
- *      `localPath`（全仓 grep 只有 webhookProvider 从 payload 读它）；
- *   3. 因此「允许目录 = 附件缓存根」既能满足真实用途，又不给出任何额外的读取面。
- * 注意这里不是「允许用户配置一个目录列表」—— 那会把决策权交给配置，而配置同样
- * 可以被写；单一固定根更小、更可审。
- *
- * 校验口径（为什么不是字符串前缀比较）
- * ------------------------------------
- *   · 先 `resolve` 成绝对路径再比，避免 `..` 穿越；
- *   · 再 `realpath` 解析符号链接 —— 否则缓存目录里一个指向 /etc 的软链就能绕过；
- *   · 比较用「相对路径不以 .. 开头」，而不是 `startsWith(root)`：后者会让
- *     `/root/bot-attachments-evil` 被误判为在 `/root/bot-attachments` 内；
- *   · Windows 下大小写不敏感，统一按平台规则比较（`sep` 与 relative 天然处理分隔符）。
- */
-
+// Webhook 提供的 localPath 不可信，只允许从 Bot 自己的附件缓存读取。
 export class BotAttachmentPathRejectedError extends Error {
   readonly code = "bot_attachment_path_rejected";
 

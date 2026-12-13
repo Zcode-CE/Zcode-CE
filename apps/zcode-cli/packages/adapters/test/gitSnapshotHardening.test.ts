@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -41,6 +41,80 @@ async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promis
 const runnable = process.platform !== "win32" && (await gitAvailable());
 
 const describe = runnable ? test : test.skip;
+
+test("自动快照不启动必需、包含配置和含等号的 filter，仍报告工作树改动", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "zcode-git-filters-")));
+  const originalEnv = process.env;
+  t.after(async () => {
+    process.env = originalEnv;
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env = {
+    ...Object.fromEntries(Object.entries(originalEnv).filter(([key]) => !/^GIT_/i.test(key))),
+    HOME: root,
+    USERPROFILE: root,
+    XDG_CONFIG_HOME: root,
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  await git(repo, ["init", "-q"]);
+  await git(repo, ["config", "user.name", "Snapshot Test"]);
+  await git(repo, ["config", "user.email", "test@example.com"]);
+  await writeFile(
+    join(repo, ".gitattributes"),
+    "a.txt filter=One.Clean\nb.txt filter=A=B\nc.txt filter=proc\n",
+  );
+  const files = ["a.txt", "b.txt", "c.txt"];
+  for (const file of files) await writeFile(join(repo, file), "old\n");
+  await git(repo, ["add", "."]);
+  await git(repo, ["commit", "-qm", "base"]);
+  const calls = join(repo, ".git", "calls");
+  await writeFile(
+    join(repo, ".git", "record.sh"),
+    'echo "$1" >> .git/calls\nif test "$1" = process; then exit 1; fi\ncat\n',
+  );
+  await writeFile(
+    join(repo, ".git", "filters"),
+    '[filter "One.Clean"]\nclean = sh .git/record.sh included\nrequired = true\n',
+  );
+  await git(repo, ["config", "include.path", "filters"]);
+  await git(repo, ["config", "filter.A=B.clean", "sh .git/record.sh equals"]);
+  await git(repo, ["config", "filter.A=B.required", "true"]);
+  for (const file of files) {
+    // 同长度且时间戳不同，迫使 status 比内容而非命中 index stat 缓存。
+    await writeFile(join(repo, file), "new\n");
+    await utimes(join(repo, file), 1_700_000_000, 1_700_000_000);
+  }
+
+  await git(repo, ["status", "--short"]);
+  const nativeCalls = await readFile(calls, "utf8");
+  assert.match(nativeCalls, /included/);
+  assert.match(nativeCalls, /equals/);
+  await rm(calls);
+  await git(repo, ["config", "filter.proc.process", "sh .git/record.sh process"]);
+  await git(repo, ["config", "filter.proc.required", "true"]);
+  await assert.rejects(git(repo, ["status", "--short", "--", "c.txt"]));
+  assert.match(await readFile(calls, "utf8"), /process/);
+  await rm(calls);
+
+  const snapshot = await resolveGitSnapshot(repo);
+  assert.equal(snapshot.gitStatus, "dirty");
+  assert.deepEqual(
+    snapshot.gitStatusLines?.map((line) => line.trim()),
+    files.map((name) => `M ${name}`),
+  );
+  assert.match(snapshot.recentCommits?.[0] ?? "", / base$/);
+  assert.equal(snapshot.gitUser, "Snapshot Test");
+  assert.equal(existsSync(calls), false);
+
+  // 探测失败不是“没有过滤器”，也没有依据告诉模型工作区干净。
+  await writeFile(join(repo, ".git", "filters"), "[invalid");
+  const unavailable = await resolveGitSnapshot(repo);
+  assert.equal(unavailable.isGitRepository, true);
+  assert.equal(unavailable.gitStatus, undefined);
+  assert.equal(existsSync(calls), false);
+});
 
 describe("automatic git hardening with a real git", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "zcode-git-hardening-")));

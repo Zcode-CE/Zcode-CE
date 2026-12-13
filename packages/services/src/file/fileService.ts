@@ -1,6 +1,6 @@
 /* eslint-disable max-lines */
-import type { Dirent } from "node:fs";
-import { mkdir, open, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { constants, type Dirent } from "node:fs";
+import { access, mkdir, open, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, join, relative, sep } from "node:path";
 import type {
@@ -392,12 +392,13 @@ export function createFileService(options: CreateFileServiceOptions = {}): IFile
         return a.name.localeCompare(b.name);
       });
     },
-    async stat(params: { path: string }) {
+    async stat(params) {
       const fileStat = await stat(params.path);
-      // markdown 链接点击时需要区分文件和目录。
-      // 之前统一当文件打开，目录会落到 CodeViewer 里读文件失败；这里把判断收口到服务层，
-      // UI 只根据结构化结果分流到预览或临时文件树。
       const isDirectory = fileStat.isDirectory();
+      // stat 成功不代表可以进入该目录；重新打开与桌面预热使用相同权限条件。
+      if (params.checkDirectoryAccess && isDirectory) {
+        await access(params.path, constants.R_OK | constants.X_OK);
+      }
       return {
         path: params.path,
         type: isDirectory ? ("directory" as const) : ("file" as const),

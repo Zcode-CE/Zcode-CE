@@ -3,15 +3,21 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { BIGMODEL_PROVIDER_ID, ZAI_PROVIDER_ID } from "@zcode/shared";
+import {
+  ApiError,
+  BIGMODEL_PROVIDER_ID,
+  CREDENTIAL_DECRYPT_ERROR_CODE,
+  ZAI_PROVIDER_ID,
+} from "@zcode/shared";
+import type { OAuthProviderAdapter } from "../src/oauth/providers/index.js";
 import type {
   ApiClient,
   OAuthCallbackParams,
-  OAuthProviderAdapter,
   OAuthTokenSet,
   OAuthUserProfile,
 } from "@zcode/shared";
 import {
+  CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
   createSystemCredentialCipher,
   type CredentialKeyStore,
 } from "@zcode/shared/credential-security";
@@ -93,9 +99,7 @@ function createRepo(service: ReturnType<typeof createCredentialService>): OAuthC
 /** 保留来源与密钥指纹、破坏载荷：模拟「密钥还在但密文损坏」。 */
 async function damageStoredCredential(filePath: string, key: string): Promise<void> {
   const record = JSON.parse(await readFile(filePath, "utf8")) as Record<string, string>;
-  const [prefix, source, fingerprint] = (record[key] ?? "").split(":");
-  record[key] =
-    `${prefix}:${source}:${fingerprint}:${Buffer.from("damaged").toString("base64url")}`;
+  record[key] = record[key]!.replace(/[^:]+$/, "damaged");
   await writeFile(filePath, `${JSON.stringify(record, null, 2)}\n`);
 }
 
@@ -154,30 +158,261 @@ test("8 个服务实例并发提交同一份快照：只有一个生效，通知
   }
 });
 
-test("密文损坏等价强制登出：清掉损坏键后同一次登录仍能提交", async () => {
-  const harness = await createHarness();
-  const repo = createRepo(harness.createService());
-  assert.equal(
+test("展示恢复与账号访问不被其他 provider 或 refresh 坏值阻断；普通读取不清理", async () => {
+  const { filePath, events, createService } = await createHarness();
+  const store = createService();
+  const repo = createRepo(store);
+  await repo.commitSessionChange(
+    await repo.captureSessionSnapshot(),
+    zaiLoginChange("access", "main"),
+  );
+  await store.updateMany({ "oauth:bigmodel:user_info": "bad", "oauth:zai:refresh_token": "bad" });
+  await damageStoredCredential(filePath, "oauth:bigmodel:user_info");
+  await damageStoredCredential(filePath, "oauth:zai:refresh_token");
+  const before = await readFile(filePath);
+  events.length = 0;
+  const service = new OAuthService(store, { adapters: [createLoginAdapter()] });
+  assert.equal((await service.restoreCachedSession())?.id, "main");
+  assert.deepEqual(await repo.loadTokenSet(ZAI_PROVIDER_ID), {
+    accessToken: "access",
+    zcodeJwtToken: "jwt-main",
+  });
+  await assert.rejects(() => repo.loadUserProfile(BIGMODEL_PROVIDER_ID), {
+    code: CREDENTIAL_DECRYPT_ERROR_CODE,
+  });
+  assert.deepEqual(await readFile(filePath), before);
+  assert.equal(events.length, 0);
+});
+
+test("个人套餐业务凭据：JWT 损坏不阻断 ZAI access，BigModel 不发送旧 JWT 镜像", async () => {
+  const { filePath, createService } = await createHarness();
+  const store = createService();
+  const repo = createRepo(store);
+  await store.updateMany({
+    "oauth:zai:access_token": "zai-business",
+    "oauth:bigmodel:access_token": "jwt-copy",
+    zcodejwttoken: "jwt-copy",
+  });
+  assert.equal(await repo.loadAccessToken(BIGMODEL_PROVIDER_ID), null);
+  await damageStoredCredential(filePath, "zcodejwttoken");
+  const before = await readFile(filePath);
+  assert.equal(await repo.loadAccessToken(ZAI_PROVIDER_ID), "zai-business");
+  await assert.rejects(() => repo.loadAccessToken(BIGMODEL_PROVIDER_ID), {
+    code: CREDENTIAL_DECRYPT_ERROR_CODE,
+  });
+  assert.deepEqual(await readFile(filePath), before);
+});
+
+test("鉴权、刷新分别只消费有效材料，自动失效不能借坏值覆盖凭据", async () => {
+  const { filePath, events, createService } = await createHarness();
+  const store = createService();
+  const repo = createRepo(store);
+  await repo.commitSessionChange(
+    await repo.captureSessionSnapshot(),
+    zaiLoginChange("access", "main"),
+  );
+  await store.save("oauth:zai:refresh_token", "old-refresh");
+  await damageStoredCredential(filePath, "oauth:zai:refresh_token");
+  const adapter = createLoginAdapter();
+  adapter.refreshToken = async () => {
+    throw new Error("unexpected refresh");
+  };
+  const service = new OAuthService(store, { adapters: [adapter] });
+  const before = await readFile(filePath);
+  events.length = 0;
+  await assert.rejects(() => service.refreshToken(), { code: CREDENTIAL_DECRYPT_ERROR_CODE });
+  await assert.rejects(
+    () =>
+      service.logoutIfCurrentCredentialRequest(
+        "https://example.test/user",
+        new Headers({ Authorization: "Bearer jwt-main" }),
+      ),
+    { code: CREDENTIAL_DECRYPT_ERROR_CODE },
+  );
+  assert.deepEqual(await readFile(filePath), before);
+  assert.equal(events.length, 0);
+});
+
+test("当前 profile 解不开：拒绝恢复但不删登录；只有重登成功才替换它", async () => {
+  const { filePath, events, createService } = await createHarness();
+  const store = createService();
+  const repo = createRepo(store);
+  await repo.commitSessionChange(await repo.captureSessionSnapshot(), zaiLoginChange("old", "old"));
+  await damageStoredCredential(filePath, "oauth:zai:user_info");
+  const before = await readFile(filePath);
+  events.length = 0;
+  const logouts: string[] = [];
+  const service = new OAuthService(store, {
+    adapters: [createLoginAdapter()],
+    onProviderLogout: async (id) => {
+      logouts.push(id);
+    },
+  });
+  await assert.rejects(() => service.restoreCachedSessionState(), {
+    code: CREDENTIAL_DECRYPT_ERROR_CODE,
+  });
+  await service.startOAuth(ZAI_PROVIDER_ID);
+  await service.cancelPending();
+  assert.deepEqual(await readFile(filePath), before);
+  assert.deepEqual(logouts, []);
+  assert.equal(events.length, 0);
+  const { state } = await service.startOAuth(ZAI_PROVIDER_ID);
+  try {
+    await service.handleCallback(`https://example.test/callback?code=code&state=${state}`);
+  } finally {
+    await service.cancelPending();
+  }
+  assert.equal((await repo.loadUserProfile(ZAI_PROVIDER_ID))?.id, "late-user");
+  assert.equal((await repo.loadTokenSet(ZAI_PROVIDER_ID))?.accessToken, "late-token");
+  assert.equal(events.length, 1);
+});
+
+test("存储故障不是未登录，缺 access 也不能销毁可信展示与 JWT", async () => {
+  const { filePath, events, createService } = await createHarness();
+  const store = createService();
+  await store.updateMany({
+    "oauth:active_provider": ZAI_PROVIDER_ID,
+    "oauth:zai:user_info": JSON.stringify(profile("main", "main")),
+    zcodejwttoken: "jwt-main",
+  });
+  const before = await readFile(filePath);
+  events.length = 0;
+  const options = { adapters: [createLoginAdapter()] };
+  const locked = new OAuthService(
+    createCredentialService({
+      cipher: createSystemCredentialCipher({ filePath, env: {}, keyStore: createFakeKeyStore() }),
+    }),
+    options,
+  );
+  await assert.rejects(() => locked.restoreCachedSessionState(), {
+    code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
+  });
+  const service = new OAuthService(store, options);
+  assert.equal(await service.restoreSession(), null);
+  assert.equal((await service.restoreCachedSession())?.id, "main");
+  assert.deepEqual(await readFile(filePath), before);
+  assert.equal(events.length, 0);
+});
+
+test("主动退出清理确认的损坏会话；复核期间有人修复则整组放弃", async () => {
+  const { filePath, events, createService } = await createHarness();
+  const store = createService();
+  const repo = createRepo(store);
+  await repo.commitSessionChange(
+    await repo.captureSessionSnapshot(),
+    zaiLoginChange("old", "main"),
+  );
+  await store.save("plugin:keep", "independent");
+  await damageStoredCredential(filePath, "oauth:zai:user_info");
+  const logouts: string[] = [];
+  const options = {
+    adapters: [createLoginAdapter()],
+    onProviderLogout: async (id: string) => {
+      logouts.push(id);
+    },
+  };
+  const racingService = new OAuthService(
+    {
+      ...store,
+      async updateMany(changes, guards) {
+        await store.save("oauth:zai:user_info", JSON.stringify(profile("new", "new")));
+        return store.updateMany(changes, guards);
+      },
+    },
+    options,
+  );
+  events.length = 0;
+  await assert.rejects(() => racingService.logout(), /会话.*更新/);
+  assert.equal((await repo.loadUserProfile(ZAI_PROVIDER_ID))?.id, "new");
+  assert.deepEqual(logouts, []);
+  assert.equal(events.length, 1);
+  await damageStoredCredential(filePath, "oauth:zai:user_info");
+  await new OAuthService(store, options).logout();
+  assert.equal(await repo.getActiveProvider(), null);
+  assert.equal(await store.load("oauth:zai:user_info"), null);
+  assert.equal(await store.load("plugin:keep"), "independent");
+  assert.deepEqual(logouts, [ZAI_PROVIDER_ID]);
+});
+
+test("远端校验返回旧 401 时不能清除新登录", async () => {
+  const { createService } = await createHarness();
+  const store = createService();
+  const repo = createRepo(store);
+  await repo.commitSessionChange(await repo.captureSessionSnapshot(), zaiLoginChange("old", "old"));
+  const adapter = createLoginAdapter();
+  adapter.fetchUserInfo = async () => {
     await repo.commitSessionChange(
       await repo.captureSessionSnapshot(),
-      zaiLoginChange("token-old", "user-old"),
-    ),
-    true,
-  );
-  await damageStoredCredential(harness.filePath, "oauth:zai:user_info");
+      zaiLoginChange("new", "new"),
+    );
+    throw new ApiError({
+      status: 401,
+      message: "Invalid session",
+      url: "https://example.test/user",
+    });
+  };
+  const service = new OAuthService(store, { adapters: [adapter] });
+  assert.equal(await service.restoreSession(), null);
+  assert.equal((await repo.loadUserProfile(ZAI_PROVIDER_ID))?.id, "new");
+  assert.equal((await repo.loadTokenSet(ZAI_PROVIDER_ID))?.accessToken, "new");
+});
 
-  // 读取触发强制登出（与既有语义一致）；返回的快照必须与清理后的磁盘一致，
-  // 否则接下来的登录提交会以「版本键不匹配」永远失败。
-  const snapshot = await repo.captureSessionSnapshot();
-  assert.equal(snapshot.values["oauth:zai:access_token"], null);
-  assert.match(snapshot.values[OAUTH_SESSION_REVISION_KEY] ?? "", /^[0-9a-f-]{36}$/);
+test("仅真实 401/403 可失效当前会话；错误正文含 401 或存储故障不能触发退出", async () => {
+  const { createService, filePath, events } = await createHarness();
+  const store = createService();
+  const repo = createRepo(store);
+  await repo.commitSessionChange(await repo.captureSessionSnapshot(), zaiLoginChange("old", "old"));
+  const before = await readFile(filePath);
+  events.length = 0;
+  let failure: Error = new ApiError({
+    status: 503,
+    message: "Upstream 401",
+    url: "https://example.test/user",
+  });
+  const adapter = createLoginAdapter();
+  adapter.fetchUserInfo = async () => {
+    throw failure;
+  };
+  const service = new OAuthService(store, { adapters: [adapter] });
+  await assert.rejects(() => service.restoreSession(), { status: 503 });
+  failure = Object.assign(new Error("Forbidden"), {
+    code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
+  });
+  await assert.rejects(() => service.restoreSession(), {
+    code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
+  });
+  assert.deepEqual(await readFile(filePath), before);
+  assert.equal(events.length, 0);
+  failure = new ApiError({ status: 403, message: "Denied", url: "https://example.test/user" });
+  assert.equal(await service.restoreSession(), null);
+  assert.equal(await repo.getActiveProvider(), null);
+  assert.equal(events.length, 1);
+});
 
-  assert.equal(
-    await repo.commitSessionChange(snapshot, zaiLoginChange("token-new", "user-new")),
-    true,
-  );
-  assert.equal((await repo.loadTokenSet(ZAI_PROVIDER_ID))?.accessToken, "token-new");
-  assert.equal((await repo.loadUserProfile(ZAI_PROVIDER_ID))?.id, "user-new");
+test("有效展示与缺少 JWT、JWT 密文损坏不混淆；主动退出全部可清除损坏的 provider 选择", async () => {
+  const { createService, filePath, events } = await createHarness();
+  const store = createService();
+  const repo = createRepo(store);
+  await repo.commitSessionChange(await repo.captureSessionSnapshot(), zaiLoginChange("old", "old"));
+  const service = new OAuthService(store, { adapters: [createLoginAdapter()] });
+  await store.delete("zcodejwttoken");
+  assert.deepEqual(await service.restoreCachedSessionState(), { status: "signed-out" });
+  await store.save("zcodejwttoken", "old");
+  await damageStoredCredential(filePath, "zcodejwttoken");
+  const damaged = await readFile(filePath);
+  events.length = 0;
+  await assert.rejects(() => service.restoreCachedSessionState(), {
+    code: CREDENTIAL_DECRYPT_ERROR_CODE,
+  });
+  assert.deepEqual(await readFile(filePath), damaged);
+  await damageStoredCredential(filePath, "oauth:active_provider");
+  await assert.rejects(() => service.getActiveProvider(), { code: CREDENTIAL_DECRYPT_ERROR_CODE });
+  assert.equal(events.length, 0);
+  await service.logoutAll();
+  assert.equal(await repo.getActiveProvider(), null);
+  assert.equal(await store.load("zcodejwttoken"), null);
+  assert.equal(await repo.loadUserProfile(ZAI_PROVIDER_ID), null);
+  assert.equal(events.length, 1);
 });
 
 test("旧响应以过期快照提交：返回 false 且磁盘字节不变", async () => {

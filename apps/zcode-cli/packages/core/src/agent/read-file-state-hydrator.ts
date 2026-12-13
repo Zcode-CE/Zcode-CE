@@ -49,7 +49,7 @@ export async function hydrateReadFileStateFromSession(input: {
     if (message.info.role !== "assistant") continue;
 
     for (const part of dedupeParts(message.parts)) {
-      if (!isCompletedToolPart(part)) continue;
+      if (!isCompletedToolPart(part) || part.providerExecuted) continue;
 
       if (part.tool === "Read") {
         const restored = restoreReadToolState(input, part, result);

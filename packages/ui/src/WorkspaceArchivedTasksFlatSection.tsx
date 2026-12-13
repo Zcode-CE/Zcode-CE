@@ -1,29 +1,45 @@
 import { Fragment, useMemo, useState } from "react";
-import { ArchiveX, Cloud, CloudDownload, Folder, Smartphone, Trash2 } from "lucide-react";
+import { ArchiveX, Cloud, CloudDownload, Folder, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import { cn } from "@/components/lib/utils.js";
+import { toast } from "@/components/ui/toast.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
-import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
+import { isGlobalTaskOffline, useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { useSettings } from "@/hooks/useSettingService.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import type { ArchivedTaskDeletionTarget } from "@/lib/archivedTaskDeletion.js";
+import { clearPersistedComposerDraft } from "@/lib/chatComposerDraftStorage.js";
 import { formatTaskRelativeTime } from "@/lib/taskListItemPresentation.js";
 import { getTaskChangeSummary } from "@/lib/taskChangeSummary.js";
 import { getPathLeaf } from "@/lib/path.js";
 import { logger } from "@/logger.js";
 import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
 import type { WorkspaceTabState } from "@/store/tabStore.js";
-import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
-import { applyTaskQueryCacheMutation } from "@/store/taskQueryCacheStore.js";
+import { buildTaskEntityKey, buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
 import { removeTaskFromTaskCaches } from "@/lib/taskListMetaSync.js";
 import { TaskListRemoteSyncHint } from "@/TaskListRemoteSyncHint.js";
 import { TaskListLoadingHint } from "@/TaskListLoadingHint.js";
 import { buildWorkspaceServiceLookup } from "@/lib/workspaceServiceResolver.js";
 import { DeleteAllArchivedTasksButton } from "@/DeleteAllArchivedTasksButton.js";
+import { clearV4ComposerDraft } from "@/v4/composer/composerDraftStore.js";
 import { WorkspaceArchivedGroupHeader } from "@/workspace-archived-tasks/WorkspaceArchivedGroupHeader.js";
-import { groupArchivedTasksByWorkspace } from "@/workspace-archived-tasks/groupArchivedTasks.js";
+import { deleteArchivedTask } from "@/workspace-archived-tasks/deleteArchivedTask.js";
+import {
+  getArchivedTaskPage,
+  groupArchivedTasksByWorkspace,
+} from "@/workspace-archived-tasks/groupArchivedTasks.js";
 import { useArchivedWorkspaceCollapse } from "@/workspace-archived-tasks/useArchivedWorkspaceCollapse.js";
+
+const PAGE_SIZE = 20;
+
+function onDeleted(target: ArchivedTaskDeletionTarget) {
+  // 归档只是移动；单项与批量条件删除确认成功后才回收这个任务的草稿。
+  clearV4ComposerDraft(target.workspacePath, target.workspaceIdentity, target.taskId);
+  clearPersistedComposerDraft(target.workspacePath, target.taskId, target.workspaceIdentity);
+  removeTaskFromTaskCaches(target);
+}
 
 export function WorkspaceArchivedTasksFlatSection({
   workspaceTabs,
@@ -44,6 +60,7 @@ export function WorkspaceArchivedTasksFlatSection({
     targetWorkspacePath: string,
     taskId: string,
     targetWorkspaceIdentity?: string,
+    expectedUnreadAt?: number,
   ) => void;
 }) {
   const { intl } = useZCodeIntl();
@@ -56,79 +73,129 @@ export function WorkspaceArchivedTasksFlatSection({
   const sessionIdByWorkspacePath = useRemoteWorkspaceSessionStore(
     (state) => state.sessionIdByWorkspacePath,
   );
-  const serviceResolverState = useMemo(
-    () => ({
+  const { settings: sharedSettings } = useSettings();
+  const [visibleLimits, setVisibleLimits] = useState<Record<string, number>>({});
+  const [pendingKeys, setPendingKeys] = useState<Set<string>>(() => new Set());
+  const { expandedWorkspaceKeys, toggleWorkspaceCollapsed } = useArchivedWorkspaceCollapse();
+  const workspaces = useMemo(() => {
+    const lookup = buildWorkspaceServiceLookup(workspaceTabs, baseServices, {
       sessionsById,
       sessionIdByWorkspaceIdentity,
       sessionIdByWorkspacePath,
-    }),
-    [sessionIdByWorkspaceIdentity, sessionIdByWorkspacePath, sessionsById],
-  );
-  const { settings: sharedSettings } = useSettings();
-  const [showAllTasks, setShowAllTasks] = useState(false);
-  const [deletingTaskKeys, setDeletingTaskKeys] = useState<Set<string>>(() => new Set());
-  const { collapsedWorkspaceKeys, toggleWorkspaceCollapsed } = useArchivedWorkspaceCollapse();
-  const collapsedLimit = 20;
-  const workspaceLabelByKey = useMemo(
-    () =>
-      new Map(
-        workspaceTabs.map((tab) => {
-          const key = buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity);
-          const override = sharedSettings?.workspaceDisplayNames?.[key]?.trim();
-          return [key, override || tab.label || getPathLeaf(tab.workspacePath)] as const;
-        }),
-      ),
-    [sharedSettings?.workspaceDisplayNames, workspaceTabs],
-  );
-
-  const workspaceServiceLookup = useMemo(
-    () => buildWorkspaceServiceLookup(workspaceTabs, baseServices, serviceResolverState),
-    [baseServices, serviceResolverState, workspaceTabs],
-  );
+    });
+    return new Map(
+      workspaceTabs.map((tab) => {
+        const key = buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity);
+        const override = sharedSettings?.workspaceDisplayNames?.[key]?.trim();
+        const resolved = lookup.get(key);
+        return [
+          key,
+          {
+            workspacePath: tab.workspacePath,
+            workspaceIdentity: tab.workspaceIdentity,
+            label: override || tab.label || getPathLeaf(tab.workspacePath),
+            service: resolved?.services.zcodeTaskService,
+            remoteSessionId: resolved?.remoteSessionId,
+          },
+        ] as const;
+      }),
+    );
+  }, [
+    baseServices,
+    sessionsById,
+    sessionIdByWorkspaceIdentity,
+    sessionIdByWorkspacePath,
+    sharedSettings?.workspaceDisplayNames,
+    workspaceTabs,
+  ]);
   const activeWorkspaceKey = buildTaskWorkspaceKey(activeWorkspacePath, activeWorkspaceIdentity);
-  const { items, total, loading, syncingRemoteWorkspaces, refresh } = useGlobalTaskList({
+  const { items, total, loading, syncingRemoteWorkspaces, refresh, failed } = useGlobalTaskList({
     kind: "archived",
     workspaceTabs,
     sortBy,
     searchQuery: "",
-    expanded: showAllTasks,
-    collapsedLimit,
+    expanded: true,
+    collapsedLimit: PAGE_SIZE,
   });
-  const canToggleExpanded = total > collapsedLimit;
   const archivedGroups = useMemo(
     () =>
       groupArchivedTasksByWorkspace(
         items,
         (task) => buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity),
-        (task, key) => workspaceLabelByKey.get(key) ?? getPathLeaf(task.workspacePath),
+        (task, key) => workspaces.get(key)?.label ?? getPathLeaf(task.workspacePath),
       ),
-    [items, workspaceLabelByKey],
+    [items, workspaces],
   );
-  const showArchivedGroupHeaders = archivedGroups.length > 1;
+  const unarchiveLabel = intl.formatMessage({ id: "taskList.unarchive" });
+  const deleteLabel = intl.formatMessage({ id: "taskList.delete" });
+
+  async function changeArchive(task: (typeof items)[number], action: "restore" | "delete") {
+    const workspaceKey = buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity);
+    const workspace = workspaces.get(workspaceKey);
+    const service = workspace?.service;
+    if (!service || isGlobalTaskOffline(task, workspace.remoteSessionId)) return;
+    const taskKey = buildTaskEntityKey(task);
+    const target = {
+      taskId: task.taskId,
+      workspacePath: task.workspacePath,
+      workspaceIdentity: task.workspaceIdentity,
+    };
+    setPendingKeys((current) => new Set(current).add(taskKey));
+    try {
+      if (action === "delete") {
+        const confirmed = await confirmDialog({
+          title: intl.formatMessage({ id: "confirmDialog.archivedTaskDeleteTitle" }),
+          description: intl.formatMessage({ id: "confirmDialog.archivedTaskDeleteDescription" }),
+          confirmLabel: deleteLabel,
+        });
+        if (!confirmed) return;
+        if (!(await deleteArchivedTask(service, target, onDeleted))) {
+          toast(intl.formatMessage({ id: "taskList.archivedDeleteSkipped" }));
+        }
+      } else {
+        // 恢复可能回到置顶区，不能用旧归档快照猜测最新归属或覆盖新未读。
+        await service.unarchiveTask(target);
+      }
+      await refresh();
+    } catch (error) {
+      logger.error("[WorkspaceArchivedTasksFlatSection] 归档操作失败", error);
+      toast(intl.formatMessage({ id: "taskList.deleteAllArchivedError" }));
+    } finally {
+      setPendingKeys((current) => {
+        const next = new Set(current);
+        next.delete(taskKey);
+        return next;
+      });
+    }
+  }
 
   return (
     <div>
       <DeleteAllArchivedTasksButton
         actionsContainer={actionsContainer}
         count={total}
-        disabled={loading || total === 0}
-        workspaces={workspaceTabs.map((tab) => ({
-          workspacePath: tab.workspacePath,
-          workspaceIdentity: tab.workspaceIdentity,
-          label:
-            sharedSettings?.workspaceDisplayNames?.[
-              buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity)
-            ]?.trim() ||
-            tab.label ||
-            getPathLeaf(tab.workspacePath),
-          service: workspaceServiceLookup.get(
-            buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity),
-          )?.services.zcodeTaskService,
-        }))}
-        onDeleted={removeTaskFromTaskCaches}
+        disabled={
+          loading ||
+          failed ||
+          total === 0 ||
+          pendingKeys.size > 0 ||
+          archivedGroups.some(({ key, items }) => {
+            const workspace = workspaces.get(key);
+            return (
+              !workspace?.service ||
+              items.some((item) => isGlobalTaskOffline(item, workspace.remoteSessionId))
+            );
+          })
+        }
+        workspaces={Array.from(workspaces.values())}
+        onDeleted={onDeleted}
         onRefresh={refresh}
       />
-      {items.length === 0 ? (
+      {failed ? (
+        <Button type="button" variant="ghost" onClick={() => void refresh()}>
+          {intl.formatMessage({ id: "common.retry" })}
+        </Button>
+      ) : items.length === 0 ? (
         loading ? (
           <TaskListLoadingHint />
         ) : (
@@ -139,257 +206,136 @@ export function WorkspaceArchivedTasksFlatSection({
       ) : null}
       <ul className="space-y-1 pb-4">
         {archivedGroups.map((group) => {
-          const collapsed = collapsedWorkspaceKeys.has(group.key);
+          const limit = visibleLimits[group.key] ?? PAGE_SIZE;
+          const page = getArchivedTaskPage(group, expandedWorkspaceKeys, limit);
+          const workspace = workspaces.get(group.key);
           return (
             <Fragment key={group.key}>
-              {showArchivedGroupHeaders ? (
+              <li>
+                <WorkspaceArchivedGroupHeader
+                  label={group.label}
+                  count={group.items.length}
+                  collapsed={page.collapsed}
+                  onToggle={() => toggleWorkspaceCollapsed(group.key)}
+                />
+              </li>
+              {page.items.map((task) => {
+                const taskKey = buildTaskEntityKey(task);
+                const isRemote = Boolean(task.workspaceIdentity?.trim());
+                const isActive = group.key === activeWorkspaceKey && task.taskId === activeTaskId;
+                const unavailable =
+                  !workspace?.service || isGlobalTaskOffline(task, workspace.remoteSessionId);
+                const disabled = unavailable || pendingKeys.has(taskKey);
+                const title = task.title || intl.formatMessage({ id: "taskList.untitled" });
+                const summary = getTaskChangeSummary(task);
+                return (
+                  <li
+                    key={taskKey}
+                    className={cn(
+                      "flex items-center gap-1 rounded-lg px-2.5 py-2",
+                      isActive ? "bg-selected" : "hover:bg-surface-hover",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 text-left text-ui-base disabled:text-foreground-subtlest"
+                      disabled={disabled}
+                      onClick={() =>
+                        onSelectTask(
+                          task.workspacePath,
+                          task.taskId,
+                          task.workspaceIdentity,
+                          task.unreadAt,
+                        )
+                      }
+                    >
+                      <span className="block truncate" title={title}>
+                        {title}
+                      </span>
+                      <span
+                        className="mt-1 flex items-center gap-1.5 text-ui-sm text-foreground-subtle"
+                        title={task.workspacePath}
+                      >
+                        {isRemote ? (
+                          <Cloud className="size-3 shrink-0" />
+                        ) : (
+                          <Folder className="size-3 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {formatTaskRelativeTime(
+                            sortBy === "created" ? task.createdAt : task.updatedAt,
+                            intl,
+                          )}
+                        </span>
+                        {summary
+                          ? intl.formatMessage(
+                              { id: "taskList.changeStats" },
+                              {
+                                added: String(summary.added),
+                                removed: String(summary.removed),
+                              },
+                            )
+                          : null}
+                      </span>
+                    </button>
+                    <ControlHintTooltip title={unarchiveLabel} side="top">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={disabled}
+                        className="shrink-0 text-foreground-subtle hover:text-foreground"
+                        aria-label={unarchiveLabel}
+                        onClick={() => void changeArchive(task, "restore")}
+                      >
+                        {isRemote ? (
+                          <CloudDownload className="size-3.5" />
+                        ) : (
+                          <ArchiveX className="size-3.5" />
+                        )}
+                      </Button>
+                    </ControlHintTooltip>
+                    <ControlHintTooltip title={deleteLabel} side="top">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={disabled}
+                        className="shrink-0 text-destructive hover:text-destructive"
+                        aria-label={deleteLabel}
+                        onClick={() => void changeArchive(task, "delete")}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </ControlHintTooltip>
+                  </li>
+                );
+              })}
+              {!page.collapsed && group.items.length > PAGE_SIZE ? (
                 <li>
-                  <WorkspaceArchivedGroupHeader
-                    label={group.label}
-                    count={group.items.length}
-                    collapsed={collapsed}
-                    onToggle={() => toggleWorkspaceCollapsed(group.key)}
-                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="text-foreground-subtle"
+                    onClick={() =>
+                      setVisibleLimits((current) => ({
+                        ...current,
+                        [group.key]: page.hasMore ? limit + PAGE_SIZE : PAGE_SIZE,
+                      }))
+                    }
+                  >
+                    {intl.formatMessage({
+                      id: page.hasMore ? "taskList.showMore" : "taskList.showLess",
+                    })}
+                  </Button>
                 </li>
               ) : null}
-              {collapsed
-                ? null
-                : group.items.map((task) => {
-                    const workspaceServices = workspaceServiceLookup.get(
-                      buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity),
-                    );
-                    if (!workspaceServices) {
-                      return null;
-                    }
-                    const { services } = workspaceServices;
-                    const taskTitle = task.title || intl.formatMessage({ id: "taskList.untitled" });
-                    const taskTimeLabel = formatTaskRelativeTime(
-                      sortBy === "created" ? task.createdAt : task.updatedAt,
-                      intl,
-                    );
-                    const taskChangeSummary = getTaskChangeSummary(task);
-                    const workspaceKey = buildTaskWorkspaceKey(
-                      task.workspacePath,
-                      task.workspaceIdentity,
-                    );
-                    const workspaceLabel =
-                      workspaceLabelByKey.get(workspaceKey) ?? getPathLeaf(task.workspacePath);
-                    const isRemoteTask = Boolean(task.workspaceIdentity?.trim());
-                    const unarchiveLabel = intl.formatMessage({ id: "taskList.unarchive" });
-                    const deleteLabel = intl.formatMessage({ id: "taskList.delete" });
-                    // archived 平铺列表同样是跨 workspace 视图，选中态要按 workspaceKey 隔离。
-                    const isActive =
-                      workspaceKey === activeWorkspaceKey && task.taskId === activeTaskId;
-                    const isMobileActive = false;
-                    const taskKey = `${workspaceKey}:${task.taskId}`;
-                    const isDeleting = deletingTaskKeys.has(taskKey);
-
-                    return (
-                      <li
-                        key={taskKey}
-                        data-mobile-active-task={isMobileActive ? "true" : undefined}
-                        onClick={() => {
-                          onSelectTask(task.workspacePath, task.taskId, task.workspaceIdentity);
-                        }}
-                        className={cn(
-                          "cursor-pointer rounded-lg px-2.5 py-2 transition-[background-color,border-color,box-shadow]",
-                          isActive ? "bg-selected" : "hover:bg-surface-hover",
-                        )}
-                      >
-                        <div className="relative flex items-center gap-2">
-                          {isMobileActive ? (
-                            <ControlHintTooltip
-                              title={intl.formatMessage({ id: "taskList.mobileActive" })}
-                              side="right"
-                              align="center"
-                              triggerClassName="absolute -left-5 top-1/2 z-10 -translate-y-1/2"
-                            >
-                              <span
-                                data-mobile-active-task="true"
-                                className="inline-flex size-4 items-center justify-center rounded-sm text-success"
-                                aria-label={intl.formatMessage({
-                                  id: "taskList.mobileActive",
-                                })}
-                              >
-                                {/* 归档视图也可能保留手机端当前 task 的旧状态，展示同一标记避免列表间状态不一致。
-                        上一版把标记放进标题行 flex 流里，会让只有手机标记的 task 标题右移；
-                        这里用绝对定位放在标题左侧，让标题文本继续按原始位置对齐。 */}
-                                <Smartphone className="size-3.5" />
-                              </span>
-                            </ControlHintTooltip>
-                          ) : null}
-                          <p
-                            className="min-w-0 flex-1 truncate text-ui-base text-foreground"
-                            title={taskTitle}
-                          >
-                            {taskTitle}
-                          </p>
-                          <span className="shrink-0 text-ui-base text-foreground-subtle">
-                            {taskTimeLabel}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex items-center gap-2 text-ui-base text-foreground-subtle">
-                          <span
-                            className="flex min-w-0 flex-1 items-center gap-1.5"
-                            title={task.workspacePath}
-                          >
-                            {/* archived 列表以前本地和远端任务都显示 Folder，
-                    用户无法判断取消归档会作用在哪一侧。这里用 Cloud 区分远端来源。 */}
-                            {isRemoteTask ? (
-                              <Cloud className="size-3 shrink-0" />
-                            ) : (
-                              <Folder className="size-3 shrink-0" />
-                            )}
-                            <span className="min-w-0 truncate">{workspaceLabel}</span>
-                          </span>
-                          {taskChangeSummary ? (
-                            <span className="shrink-0">
-                              {intl.formatMessage(
-                                { id: "taskList.changeStats" },
-                                {
-                                  added: String(taskChangeSummary.added),
-                                  removed: String(taskChangeSummary.removed),
-                                },
-                              )}
-                            </span>
-                          ) : null}
-                          <ControlHintTooltip title={unarchiveLabel} side="top">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              className="shrink-0 text-foreground-subtle hover:text-foreground"
-                              aria-label={unarchiveLabel}
-                              onMouseDown={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                              }}
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                void services.zcodeTaskService
-                                  .unarchiveTask({
-                                    taskId: task.taskId,
-                                    workspacePath: task.workspacePath,
-                                    ...(task.workspaceIdentity
-                                      ? { workspaceIdentity: task.workspaceIdentity }
-                                      : {}),
-                                  })
-                                  .then((meta) => {
-                                    applyTaskQueryCacheMutation({
-                                      previousTask: task,
-                                      nextTask: meta,
-                                      previousState: { pinned: false, archived: true },
-                                      nextState: { pinned: false, archived: false },
-                                    });
-                                  })
-                                  .catch((error) => {
-                                    logger.error(
-                                      "[WorkspaceArchivedTasksFlatSection] 取消归档 task 失败:",
-                                      error,
-                                    );
-                                  });
-                              }}
-                            >
-                              {/* 取消归档按钮以前本地/远端都用 ArchiveX，
-                      在混合归档列表中看不出操作目标。远端用 CloudDownload 明确会作用到远端 task。 */}
-                              {isRemoteTask ? (
-                                <CloudDownload className="size-3.5" />
-                              ) : (
-                                <ArchiveX className="size-3.5" />
-                              )}
-                            </Button>
-                          </ControlHintTooltip>
-                          <ControlHintTooltip title={deleteLabel} side="top">
-                            {/* 删除请求期间 button 会 disabled，disabled 元素不产生 hover 事件；
-                    用真实 span 承接 tooltip trigger，保持处理中仍能解释该 action。 */}
-                            <span className="inline-flex shrink-0">
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                disabled={isDeleting}
-                                className="shrink-0 text-destructive hover:text-destructive"
-                                aria-label={deleteLabel}
-                                onMouseDown={(event) => {
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                }}
-                                onClick={(event) => {
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                  void (async () => {
-                                    const confirmed = await confirmDialog({
-                                      title: intl.formatMessage({
-                                        id: "confirmDialog.archivedTaskDeleteTitle",
-                                      }),
-                                      description: intl.formatMessage({
-                                        id: "confirmDialog.archivedTaskDeleteDescription",
-                                      }),
-                                      confirmLabel: deleteLabel,
-                                    });
-                                    if (!confirmed) {
-                                      return;
-                                    }
-
-                                    setDeletingTaskKeys((current) => new Set(current).add(taskKey));
-                                    try {
-                                      await services.zcodeTaskService.deleteTask({
-                                        taskId: task.taskId,
-                                        workspacePath: task.workspacePath,
-                                        ...(task.workspaceIdentity
-                                          ? { workspaceIdentity: task.workspaceIdentity }
-                                          : {}),
-                                      });
-                                      // 删除只发生在归档列表，不能把它当成“取消归档”写回普通列表。
-                                      // 这里直接从 task caches 移除目标项，避免失效整表 query cache 导致列表闪空。
-                                      removeTaskFromTaskCaches({
-                                        workspacePath: task.workspacePath,
-                                        workspaceIdentity: task.workspaceIdentity,
-                                        taskId: task.taskId,
-                                      });
-                                    } catch (error) {
-                                      logger.error(
-                                        "[WorkspaceArchivedTasksFlatSection] 删除归档 task 失败:",
-                                        error,
-                                      );
-                                    } finally {
-                                      setDeletingTaskKeys((current) => {
-                                        const next = new Set(current);
-                                        next.delete(taskKey);
-                                        return next;
-                                      });
-                                    }
-                                  })();
-                                }}
-                              >
-                                <Trash2 className="size-3.5" />
-                              </Button>
-                            </span>
-                          </ControlHintTooltip>
-                        </div>
-                      </li>
-                    );
-                  })}
             </Fragment>
           );
         })}
       </ul>
       {syncingRemoteWorkspaces ? <TaskListRemoteSyncHint /> : null}
-      {canToggleExpanded ? (
-        <div className="cursor-pointer pl-8.5 pb-4">
-          <span
-            className="text-ui-base text-foreground-subtlest hover:text-foreground-subtle"
-            onClick={() => {
-              setShowAllTasks((current) => !current);
-            }}
-          >
-            {intl.formatMessage({
-              id: showAllTasks ? "taskList.showLess" : "taskList.showMore",
-            })}
-          </span>
-        </div>
-      ) : null}
     </div>
   );
 }

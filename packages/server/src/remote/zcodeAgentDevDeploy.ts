@@ -1,4 +1,3 @@
-/* eslint-disable max-lines -- 开发态 agent 部署包含本地打包、远端 owner staging 与 wrapper 安装，后续独立拆分上传事务。 */
 import { ZCODE_AGENT_PROVIDER, resolveZCodeRuntimeEnv } from "@zcode/shared";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -32,13 +31,12 @@ import {
   REMOTE_AGENT_OFFICIAL_PLUGIN_PACKAGE_NAMES,
   REMOTE_AGENT_OFFICIAL_PLUGIN_REQUIRED_RELATIVE_PATHS,
   buildRemoteAgentOfficialPluginDir,
-  buildRemoteAgentOfficialPluginRequiredPaths,
+  findMissingRemoteOfficialPluginAssets,
 } from "@zcode/server/remote/zcodeAgentOfficialPluginAssets.js";
 import { repairLegacyRemoteOfficialPluginDirectoryPermissions } from "@zcode/server/remote/zcodeAgentOfficialPluginPermissionRepair.js";
 
 const DEV_AGENT_BUNDLE_RELATIVE_PATH = "apps/zcode-cli/packages/cli/dist/zcode.cjs";
 const DEV_AGENT_BUNDLE_ENV = "ZCODE_REMOTE_DEV_AGENT_BUNDLE";
-const REMOTE_DEV_AGENT_BUNDLE_NAME = REMOTE_AGENT_BUNDLE_NAME;
 const REMOTE_DEV_AGENT_VERSION_FILE_NAME = ".dev-version";
 
 interface DeployDevelopmentZCodeAgentRuntimeParams {
@@ -101,30 +99,12 @@ async function computeDevelopmentAgentAssetsSha256(params: {
   hash.update("bundle:zcode.cjs\n");
   hash.update(await readFile(params.localBundlePath));
   for (const packageName of REMOTE_AGENT_OFFICIAL_PLUGIN_PACKAGE_NAMES) {
-    const packageRoot = join(params.repoRoot, "apps", "zcode-cli", "packages", packageName);
     hash.update(`plugin:${packageName}\n`);
-    await hashDevelopmentOfficialPluginPackage(hash, packageRoot, packageName);
-  }
-  return hash.digest("hex");
-}
-
-async function hashDevelopmentOfficialPluginPackage(
-  hash: ReturnType<typeof createHash>,
-  packageRoot: string,
-  packageName: string,
-): Promise<void> {
-  const manifestPath = join(packageRoot, ".zcode-plugin", "plugin.json");
-  if (!existsSync(manifestPath)) {
-    throw new Error(`[zcode-agent-deploy] missing official plugin manifest: ${manifestPath}`);
-  }
-  assertDevelopmentOfficialPluginRequiredAssets(packageRoot, packageName);
-
-  for (const topLevelPath of REMOTE_AGENT_OFFICIAL_PLUGIN_INCLUDED_TOP_LEVEL_PATHS) {
-    const sourcePath = join(packageRoot, topLevelPath);
-    if (existsSync(sourcePath)) {
-      await hashLocalPath(hash, sourcePath, `${packageName}/${topLevelPath}`);
+    for (const entry of developmentPluginFiles(params.repoRoot, packageName)) {
+      await hashLocalPath(hash, entry.sourcePath, `${packageName}/${entry.name}`);
     }
   }
+  return hash.digest("hex");
 }
 
 async function hashLocalPath(
@@ -157,10 +137,9 @@ async function hashLocalPath(
   hash.update(await readFile(filePath));
 }
 
-function assertDevelopmentOfficialPluginRequiredAssets(
-  packageRoot: string,
-  packageName: string,
-): void {
+// 摘要和上传必须按同一白名单、同一顺序遍历；清单本身也在必需路径内。
+function* developmentPluginFiles(repoRoot: string, packageName: string) {
+  const packageRoot = join(repoRoot, "apps", "zcode-cli", "packages", packageName);
   const packagePrefix = `${packageName}/`;
   for (const requiredRelativePath of REMOTE_AGENT_OFFICIAL_PLUGIN_REQUIRED_RELATIVE_PATHS) {
     if (!requiredRelativePath.startsWith(packagePrefix)) continue;
@@ -172,19 +151,10 @@ function assertDevelopmentOfficialPluginRequiredAssets(
       );
     }
   }
-}
-
-async function findMissingRemoteOfficialPluginAssetPaths(params: {
-  backend: IRemoteBackend;
-  remoteProviderDir: string;
-}): Promise<string[]> {
-  const missingPaths: string[] = [];
-  for (const remotePath of buildRemoteAgentOfficialPluginRequiredPaths(params.remoteProviderDir)) {
-    if (!(await params.backend.exists(remotePath))) {
-      missingPaths.push(remotePath);
-    }
+  for (const name of REMOTE_AGENT_OFFICIAL_PLUGIN_INCLUDED_TOP_LEVEL_PATHS) {
+    const sourcePath = join(packageRoot, name);
+    if (existsSync(sourcePath)) yield { name, sourcePath };
   }
-  return missingPaths;
 }
 
 async function shouldSkipDevelopmentZCodeAgentDeploy(params: {
@@ -197,7 +167,7 @@ async function shouldSkipDevelopmentZCodeAgentDeploy(params: {
   runtimeVersion: string;
   devVersion: string;
   force: boolean;
-  missingOfficialPluginAssetPaths: string[];
+  remoteProviderDir: string;
   loggers: DeployLoggers;
 }): Promise<boolean> {
   if (params.force) {
@@ -236,7 +206,10 @@ async function shouldSkipDevelopmentZCodeAgentDeploy(params: {
     return false;
   }
 
-  if (params.missingOfficialPluginAssetPaths.length > 0) {
+  if (
+    (await findMissingRemoteOfficialPluginAssets(params.backend, params.remoteProviderDir)).length >
+    0
+  ) {
     return false;
   }
 
@@ -250,22 +223,10 @@ async function stageDevelopmentOfficialPluginPackages(params: {
 }): Promise<void> {
   await mkdir(params.packagesDir, { recursive: true });
   for (const packageName of REMOTE_AGENT_OFFICIAL_PLUGIN_PACKAGE_NAMES) {
-    const sourceRoot = join(params.repoRoot, "apps", "zcode-cli", "packages", packageName);
-    const manifestPath = join(sourceRoot, ".zcode-plugin", "plugin.json");
-    if (!existsSync(manifestPath)) {
-      throw new Error(`[zcode-agent-deploy] missing official plugin manifest: ${manifestPath}`);
-    }
-    assertDevelopmentOfficialPluginRequiredAssets(sourceRoot, packageName);
-
     const targetRoot = join(params.packagesDir, packageName);
     await mkdir(targetRoot, { recursive: true });
-    for (const topLevelPath of REMOTE_AGENT_OFFICIAL_PLUGIN_INCLUDED_TOP_LEVEL_PATHS) {
-      const sourcePath = join(sourceRoot, topLevelPath);
-      if (existsSync(sourcePath)) {
-        await cp(sourcePath, join(targetRoot, topLevelPath), {
-          recursive: true,
-        });
-      }
+    for (const entry of developmentPluginFiles(params.repoRoot, packageName)) {
+      await cp(entry.sourcePath, join(targetRoot, entry.name), { recursive: true });
     }
   }
 }
@@ -355,39 +316,23 @@ export async function deployDevelopmentZCodeAgentRuntime(
     return false;
   }
 
-  const remoteBundlePath = `${params.remoteProviderDir}/${REMOTE_DEV_AGENT_BUNDLE_NAME}`;
+  const remoteBundlePath = `${params.remoteProviderDir}/${REMOTE_AGENT_BUNDLE_NAME}`;
   const remoteDevVersionFile = `${params.remoteProviderDir}/${REMOTE_DEV_AGENT_VERSION_FILE_NAME}`;
-  const devVersion = await computeDevelopmentAgentAssetsSha256({
-    localBundlePath: developmentBundle.localBundlePath,
-    repoRoot: developmentBundle.repoRoot,
-  });
-  const missingOfficialPluginAssetPaths = await findMissingRemoteOfficialPluginAssetPaths({
-    backend,
-    remoteProviderDir: params.remoteProviderDir,
-  });
-
+  const devVersion = await computeDevelopmentAgentAssetsSha256(developmentBundle);
   if (
     await shouldSkipDevelopmentZCodeAgentDeploy({
+      ...params,
       backend,
-      remoteVersionFile: params.remoteVersionFile,
       remoteDevVersionFile,
-      remoteBinaryPath: params.remoteBinaryPath,
       remoteBundlePath,
-      runtimeResourceDir: params.runtimeResourceDir,
-      runtimeVersion: params.runtimeVersion,
       devVersion,
-      force: params.force,
-      missingOfficialPluginAssetPaths,
       loggers,
     })
   ) {
     return true;
   }
 
-  // 开发态 SSH 远端过去只会部署本地 zcode.cjs，不会携带 packages/*-plugin。
-  // builtin plugin seed 依赖 agent 包旁边的官方插件源资源，所以 dev 部署需要同步 bundle 与插件资源。
-  // 本地修改 apps/zcode-cli 后，远端测试仍运行滞后的发布包。这里改为上传 dev 启动时刚构建的
-  // dist/zcode.cjs，并用远端已部署的 node 包一层 wrapper 启动，保证 agent 仍运行在目标机器内。
+  // 远端 Agent 从入口旁的 packages/ 初始化插件，开发态需同步源码与本地构建的入口。
   loggers.log(
     `[zcode-agent-deploy] ${ZCODE_AGENT_PROVIDER}: 开发态上传本地 zcode.cjs ${devVersion.slice(0, 12)}`,
   );

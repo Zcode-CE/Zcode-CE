@@ -192,6 +192,7 @@ function buildSessionPlansModel(
   const items = rows
     .filter(
       (row) =>
+        !row.providerExecuted &&
         row.toolName === "ExitPlanMode" &&
         (row.status === "success" || row.status === "error" || row.status === "cancelled"),
     )

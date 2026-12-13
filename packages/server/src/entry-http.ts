@@ -77,12 +77,10 @@ async function main(): Promise<void> {
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean);
-  // CSP 模式与 HSTS 都默认关闭/观察期：CSP 需要先观察构建产物里的内联脚本，HSTS 一旦下发
-  // 就无法回退（用户会被浏览器强制跳 https）。两者都要用户显式开启。
+  // CSP 只控制 frame-ancestors；HSTS 还要求安全连接，TLS 反代应在代理层设置。
   const cspMode = resolveCspMode(process.env["ZCODE_SERVER_CSP"]);
   const hsts = isTruthyEnv(process.env["ZCODE_SERVER_HSTS"]);
-  // 可信代理：**默认空 = 不采信 X-Forwarded-For**（见 authThrottle.ts 的模块注释）。
-  // 这是为了让 A3 的按地址限流无法被伪造头绕过；反代后要拿真实客户端地址才需要显式配置。
+  // 未登记直连代理时不采信 X-Forwarded-For。
   const trustedProxies = parseTrustedProxies(process.env["ZCODE_SERVER_TRUSTED_PROXIES"]);
   // Host 白名单（G6）：**默认 = 回环 + 本机网卡 + 实际监听地址**，这里只追加运维显式登记的域名。
   // 与 TRUSTED_ORIGINS 是两道不同防线（Host 挡 DNS rebinding、Origin 挡跨站），不要互相替代；
@@ -143,16 +141,8 @@ async function main(): Promise<void> {
   // 审计日志（B1）由入口创建并注入：这样入口自己也能为「令牌重载」写审计事件 —— 重载发生在
   // http 服务之外，却是最需要留痕的动作之一（谁在什么时候撤销了哪把钥匙）。
   const audit = createAuditLog();
-  // IM 机器人入站面（/bot/**）的启动期判定：是否存在 enabled 的 webhook bot。
-  //
-  // 为什么在入口判定而不是在 createHttpServer 里：createHttpServer 是同步函数，
-  // 而 listBots() 是异步的；把它改成异步会波及全部调用点与既有测试。入口本来就是
-  // 「读环境 → 判定 → 传 options」的位置，加一个布尔量与既有形态同构。
-  //
-  // 注意 enabled 只是快速短路，不承担安全边界 —— 真正的边界是 gate 内逐请求的
-  // 「运行期判定 + 凭据校验 + 限流」（见 botIngress.ts 文件头）。因此这里的快照即使
-  // 陈旧也不会放行任何请求；而「配了 bot 却需要重启才生效」是有意的取舍（新增方向
-  // fail-safe，删除方向即时生效 = fail-closed），须在 UI 与文档里如实说明。
+  // 启动时没有已启用的 webhook 机器人或读取失败，开放入口需重启。
+  // 入口已开放时按请求读取机器人状态和密钥，新增、停用或换密钥不依赖启动快照。
   const botIngressEnabled = await resolveBotIngressEnabled(services);
   const server = createHttpServer(services, port, {
     botIngress: { enabled: botIngressEnabled },
@@ -161,9 +151,7 @@ async function main(): Promise<void> {
     ...(staticRoot ? { staticRoot, spaFallback: true } : {}),
     ...(authEnabled ? { authRequired: true } : {}),
     ...(tokenSource ? { tokenSource } : {}),
-    // 令牌轮换（spec §6.4 的 rotate-token）只在"令牌来自文件"时可用：
-    // 显式 env 令牌不随重载变化，那种部署下轮换会让旧令牌继续可用（安全错觉）。
-    // 判定与理由的唯一所有者在 http.ts 的 tokenRotation 构造处，这里只传路径。
+    // 轮换只替换文件令牌，独立的环境令牌仍然有效。
     ...(authTokensFilePath ? { tokenFilePath: authTokensFilePath } : {}),
     ...(trustedOrigins.length > 0 ? { trustedOrigins } : {}),
     ...(trustedProxies.length > 0 ? { trustedProxies } : {}),

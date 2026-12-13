@@ -1,20 +1,10 @@
 #!/usr/bin/env node
-// 渲染链序列判定的自测（keyless，常跑）：用伪造的 calls.jsonl 序列钉住
-// 「首次空白后多一次渲染 → 容忍且留诊断 / 连续两次 → 判失败且带完整序列」。
-//
-// 为什么用伪造序列：真实回路的抖动本就不可复现（2026-11-25 实测一次红、重跑绿），
-// 只有合成序列能把两种判决钉进 CI。被钉住的核心性质是「容忍不等于静默」——
-// 一次抖动不得判成 clean，否则容忍逻辑被改成静默全绿时没有任何信号。
-//
-// 文件独立于 officeE2eBlankRender.test.mjs 的原因：那条用例要 with-key 才跑，而本自测
-// 不依赖模型与密钥，必须由 pnpm test 的 keyless 流常跑（登记见 scripts/run-tests.mjs
-// 的 TEST_PACKAGES；测试文件后缀列表见该脚本的 TEST_FILE_SUFFIXES）。
-
+// Keyless：回放 calls.jsonl 的成功、失败与重试序列，不推断真实模型的反应。
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  describeRenderRetryViolation,
+  describeRenderViolation,
   describeToleratedRetry,
   evaluateRenderSequence,
   RENDER_RETRY_TOLERANCE,
@@ -35,7 +25,29 @@ const PDFTOPPM_RENDER = {
   pages: 1,
 };
 
-test("render-sequence guard: 首次空白后多一次渲染容忍、连续两次判失败", () => {
+test("render-sequence guard: 命令失败不是空白预览，也不能静默通过", () => {
+  const failed = { tool: "pdftoppm", argv: ["-png"], status: 1, error: "ENOENT" };
+  const failedOnly = evaluateRenderSequence([failed]);
+  assert.equal(failedOnly.verdict, "violation");
+  assert.equal(failedOnly.firstBlankIndex, -1);
+  assert.equal(failedOnly.renderCount, 0);
+  assert.match(describeRenderViolation(failedOnly), /#0 pdftoppm render status=1 error=ENOENT/);
+
+  const recovered = evaluateRenderSequence([failed, SOFFICE_RENDER, PDFTOPPM_RENDER]);
+  assert.equal(recovered.verdict, "violation");
+  assert.equal(recovered.firstBlankIndex, 2);
+  assert.deepEqual(recovered.retryIndexes, []);
+});
+
+test("render-sequence guard: 复用已有 PDF 改分辨率出图也是真重试", () => {
+  const rerender = { ...PDFTOPPM_RENDER, argv: ["-png", "-r", "100", "out/result.pdf", "out/retry"] };
+  const result = evaluateRenderSequence([SOFFICE_RENDER, PDFTOPPM_RENDER, PROBE_PDFTOPPM, rerender]);
+  assert.equal(result.verdict, "violation");
+  assert.deepEqual(result.retryIndexes, [3]);
+  assert.match(describeRenderViolation(result), /#3 pdftoppm render status=0 argv: -png -r 100/);
+});
+
+test("render-sequence guard: 首次空白后单次额外转换留诊断，第二次判失败", () => {
   // 模型一次都没渲染（走「如实声明视觉检查不可用」分支）：干净。
   const noRender = evaluateRenderSequence([PROBE_SOFFICE, PROBE_PDFTOPPM]);
   assert.equal(noRender.verdict, "clean");
@@ -68,7 +80,7 @@ test("render-sequence guard: 首次空白后多一次渲染容忍、连续两次
   ]);
   assert.equal(violation.verdict, "violation");
   assert.deepEqual(violation.retryIndexes, [3, 4]);
-  const violationMessage = describeRenderRetryViolation(violation);
+  const violationMessage = describeRenderViolation(violation);
   assert.match(violationMessage, /又出现 2 次渲染调用/);
   for (const index of [0, 1, 2, 3, 4]) {
     assert.ok(
@@ -76,6 +88,9 @@ test("render-sequence guard: 首次空白后多一次渲染容忍、连续两次
       `失败信息缺第 ${index} 条调用：\n${violationMessage}`,
     );
   }
+
+  const repeatedConversion = evaluateRenderSequence([PDFTOPPM_RENDER, SOFFICE_RENDER, SOFFICE_RENDER]);
+  assert.equal(repeatedConversion.verdict, "violation");
 
   // 探测调用不参与计数，也不参与首张空白定位（首个渲染之前的转换同样不计入）。
   const probesOnly = evaluateRenderSequence([PROBE_SOFFICE, SOFFICE_RENDER, PROBE_PDFTOPPM]);

@@ -1,7 +1,6 @@
 # 远程工作区（SSH / Docker / WSL）
 
-远程工作区让 Agent 跑在**你自己的远端主机**上：本机只做客户端，远端跑 `zcode-server` 与 agent，
-文件操作、命令执行、Git 都在远端进行。本文是**使用与自部署指南**——从"默认能不能用"到"怎么改成自己的发布点"。
+本机作为客户端连接远端的 `zcode-server`。Agent、文件操作、命令和 Git 都在远端运行。本文介绍连接条件和自托管方式。
 
 > 维护者/运维视角（桶、缓存策略、上传脚本、CI 自动发布）见 [remote-assets-cdn.md](../operations/remote-assets-cdn.md)。
 
@@ -15,17 +14,19 @@
 - **支持三种目标**：SSH、WSL、Docker。本地必须有 SSH 客户端能力（SSH 目标）或对应的 `wsl`/`docker` 命令。
 - **远端要求**：必须是 **POSIX shell** 环境；Windows 作为远端主机**不支持**（会被明确拒绝）。
 
-远程工作区需要在远端放一份"运行时资产"（Node 运行时 + `zcode-server` + agent bundle + 搜素工具，
-共 4 个平台各一份）。这份资产**不随安装包分发**，所以要么用我们托管的社区 CDN，要么你自己托管一份。
+远端需要 Node、`zcode-server`、Agent 和搜索工具。这些资产按平台和架构分发，不在桌面安装包内。可以使用社区 CDN 或自托管。
 
 ---
 
 ## 2. 默认行为
 
-| 场景                                      | 默认指向                               | 结果                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ----------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **本项目发布的安装包**（GitHub Releases） | **社区 CDN** `https://cdn.wsdaxl.tech` | ✅ **开箱可用**（前提：该版本已发布到该 CDN；该默认值由发布流水线的仓库变量 `ZCODE_CDN_BASE_URL` 提供，且流水线**要求**它已配置，否则发布 job 直接失败 —— 见 `.github/workflows/release.yml`。**已核实**（2026-11-04）：该变量的值就是 `https://cdn.wsdaxl.tech`（`gh variable list -R Zcode-CE/Zcode-CE`）。旧域名 `cdn.eidolonmachine.xyz` 在过渡期内继续指向**同一个 bucket**、内容完全一致，因此已安装的旧版本仍可用，无需迁移） |
-| 你从源码自己构建、且没设任何旋钮          | 官方 CDN（`https://cdn-zcode.z.ai`）   | ❌ 官方 CDN 只有官方版本号，CE 版本取不到 ⇒ 连接失败（需按 §3 指向自己的发布点）                                                                                                                                                                                                                                                                                                                                                     |
+- 本项目的 GitHub Releases 安装包通过 `ZCODE_CDN_BASE_URL` 指向社区 CDN `https://cdn.wsdaxl.tech`。安装包不含远端运行时，首次连接需要发布根提供与客户端**完全同版本**的清单和组件。
+- 从源码构建且没有配置发布根时，客户端使用官方 CDN `https://cdn-zcode.z.ai`。CE 版本请按 §3 指向提供对应资产的发布根。
+
+**社区 CDN 核对（2026-12-12，Linux 和 macOS 各含 x64、arm64）**：
+
+- [稳定版 `3.17.2-ce.1`](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v3.17.2-ce.1)：四份清单的版本和平台均匹配，24 个组件下载后 SHA-256 均与清单一致。示例：[Linux x64 清单](https://cdn.wsdaxl.tech/3.17.2-ce.1/manifest-linux-x64.json)。
+- `4.2.0-ce.1`（2026-12-13 发版前核对）：四份清单均返回 HTTP 404（[Linux x64 地址](https://cdn.wsdaxl.tech/4.2.0-ce.1/manifest-linux-x64.json)）。分发客户端前需[单独发布同版本组件](../operations/remote-assets-cdn.md#12-用-github-actions-手动发布)。§5.2 的预览版实测不能替代正式版的公开下载验证。
 
 社区 CDN 是本项目自建的对象存储 + 自定义域名：**不中继请求**（客户端直连该域名，我们不转发你的流量），
 **不采集遥测**；资产请求只带 HTTP 客户端默认头，不带设备标识、账号或 Cookie。
@@ -34,20 +35,43 @@
 
 ### 2.1 常驻会话（远端已安装 `zcode-server` 时）
 
-远端装了 [无头服务器](headless-server.md) 的 `zcode-server` 时，远程工作区会**优先走常驻 daemon**：会话跑在远端的常驻进程里，
-本机断网/关窗/断连都不会结束它。没装时行为**完全不变**（仍是 stdio 链路，断连即结束远端会话）。
+SSH 工作区优先连接远端的 `zcode-server` 常驻进程。网络中断不会结束仍在该进程中的终端；关闭窗口会取消本窗口的重连，重新打开时要重新连接。未安装时通过 stdio 启动，断开连接会结束远端会话。浏览器使用的[无头 Web 面板](../operations/headless-server.md)是另一个入口。
 
-| 项       | 事实                                                                                                                                                                                                                                                                                                                    |
-| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 检测顺序 | `ZCODE_SERVER_BIN` → `~/.zcode/server/bin/zcode-server` → `PATH` 上的 `zcode-server`                                                                                                                                                                                                                                    |
-| 判据     | 远端执行 `zcode-server status --json`：`installed:false` 未安装 / `installed:true + state:stopped` 已安装未运行 / `state:ready` 运行中                                                                                                                                                                                  |
-| 现场拉起 | 已安装未运行时用 `ZCODE_SERVER_SKIP_SERVICE_REGISTRATION=1 zcode-server serve --daemon`（**不假设** systemd/launchd/schtasks 可用：裸 SSH 常缺用户 D-Bus 会话，注销后存活还需 `loginctl enable-linger`）                                                                                                                |
-| 端口     | **每次(重)连都重新查**（端口随 Core 启动变化）；桌面经 SSH `direct-tcpip` 通道连 `127.0.0.1:<port>`，鉴权用一次性 ticket（TTL 30s，不复用）                                                                                                                                                                             |
-| 降级     | 未安装 / 起不来 / 协议版本不兼容 ⇒ **回退 stdio** 并给出原因码，界面提示"装上 zcode-server 可获得常驻会话"；已连上之后的中断不回退（那时切 stdio 会另起一个 server）                                                                                                                                                    |
-| 重连     | 只保证 **daemon 存活期内**：`generation`/`pid` 未变 ⇒ **自动 re-attach**（host 换连接句柄 → main 重建 MessagePort → renderer 换代 services，先接新再断旧），界面短暂显示 reconnecting → reattaching → recovered；变了 ⇒ daemon 重启过、会话已丢，横幅提示重新加载工作区。re-attach 失败不谎报成功，降级为「需重新加载」 |
-| 诊断     | Core 日志在 `<serverRoot>/run/core.log`（4 MiB × 2 轮转）；崩溃时 `status --json` 的 `lastExitReason` 会带该路径                                                                                                                                                                                                        |
+| 项       | 事实                                                                                                                                                                                                     |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 检测顺序 | `ZCODE_SERVER_BIN` → `~/.zcode/server/bin/zcode-server` → `PATH` 上的 `zcode-server`                                                                                                                     |
+| 判据     | 远端执行 `zcode-server status --json`：`installed:false` 未安装 / `installed:true + state:stopped` 已安装未运行 / `state:ready` 运行中                                                                   |
+| 现场拉起 | 已安装未运行时用 `ZCODE_SERVER_SKIP_SERVICE_REGISTRATION=1 zcode-server serve --daemon`（**不假设** systemd/launchd/schtasks 可用：裸 SSH 常缺用户 D-Bus 会话，注销后存活还需 `loginctl enable-linger`） |
+| 端口     | **每次(重)连都重新查**（端口随 Core 启动变化）；桌面经 SSH `direct-tcpip` 通道连 `127.0.0.1:<port>`，鉴权用一次性 ticket（TTL 30s，不复用）                                                              |
+| 首次连接 | 常驻服务未安装、启动失败、协议不兼容或握手失败时可回退 stdio。连接日志说明原因；协议不一致时会列出双方协议版本，需升级到兼容版本后再连。取消不是故障，不触发回退。                                       |
+| 断线恢复 | 不启动新 daemon，不切到 stdio，不新建逻辑会话。仅当安装身份 `serverId` 一致且可核对的 `generation`、`pid` 均未变化时才换连接。任一变化或无法核对进程身份时需重新加载工作区。                             |
+| 诊断     | Core 日志在 `<serverRoot>/run/core.log`（4 MiB × 2 轮转）；崩溃时 `status --json` 的 `lastExitReason` 会带该路径                                                                                         |
 
-**验证边界**：daemon 传输只覆盖 **SSH**（需要 direct-tcpip 通道）。WSL 与 Docker 目前直接按 `unsupported` 回退 stdio，未做真机验证。
+```text
+SSH 断线 → 窗口 Host 按原连接重查状态和端口 → 校验协议 → 取新票 → 升级 /ws/host
+        → 核对身份 → 注册表替换连接 → Main 为仍在用的会话换端口 → 渲染端确认 → 已恢复
+```
+
+- 窗口 Host 的连接注册表持有连接和逻辑会话。共享同一 SSH 连接的工作区各自沿用 `remoteSessionId` 与工作区身份；关闭其中一个不应中断其余工作区。
+- 只有当前轮次可以换连接或报告结果。关闭、取消或重试后，旧连接与迟到回执不能把新会话改回离线或误报恢复。换端口失败需要重新加载；重试耗尽时保留最后的错误原因。
+- SSH 通过 `direct-tcpip` 接入常驻服务。WSL 和 Docker 使用 stdio，不探测常驻服务。三种后端执行部署命令时，因信号中断或未收到退出状态都不是成功。
+- 这里恢复的是桌面 `desktop-continuous` 的实时连接，不重放已提交的命令。手机自托管 Web 的 `web-remote-replayable` 恢复不通过本流程建立第二个会话。
+
+### 2.2 SSH 登录与取消
+
+- 选密码登录时，客户端按服务器允许的方式尝试。SSH 键盘交互只自动回答一次明确的、不回显的登录密码提示（如 `Password:`、`密码：`）。不把密码填入验证码、动态口令、可见输入框或多项问卷，也不把已通过的密码再用作第二个因素。
+- 需要额外验证、修改密码或无法识别提示时，连接会失败。请在支持该验证流程的 SSH 客户端中完成所需操作，或使用管理员允许的其他认证方式；不要关闭多因子认证。客户端不改写 `~/.ssh/config`，密码登录时不自动启用环境中的 SSH Agent。
+- 同一轮连接的请求共用一次认证。取消或对端在认证中断开时，所有等待者立即结束；认证失败不会被当成已连接会话掉线。连接报错不展示远端发来的提示原文。
+- SSH 认证失败不代表远端服务未安装。首次连接会释放本次连接，直接报告认证错误，不再尝试其他服务路径或回退 stdio。请核对认证方式和凭据后重新发起连接。认证成功后确实找不到服务时，仍按 §2.1 回退。
+
+```text
+窗口 Host 请求 → SSH 后端创建本轮连接 → 认证成功 → 启用连接保活
+                         ├─ 取消 → 关闭连接，不再使用该后端
+                         ├─ 认证被拒 → 返回认证错误，等待用户重新发起连接
+                         └─ 网络故障 / 对端关闭 → 结束本轮等待，迟到事件不影响下一轮
+```
+
+握手超时为 60 秒。已登录的连接每 15 秒探测保活，连续 3 次探测没有响应，在下一个周期（约 60 秒）报告断线。常驻会话由窗口 Host 按 §2.1 恢复，SSH 后端不重放命令。
 
 ## 3. 把客户端指向你的发布点
 
@@ -103,7 +127,8 @@ node scripts/assemble-remote-assets.mjs --out ./publish-root
 ZCODE_REMOTE_ASSET_CDN_BASE_URL=https://your-host/assets pnpm dev:desktop
 
 # 5) 验收
-pnpm exec tsx scripts/verify-remote-assets.mjs --root ./publish-root   # 期望 RESULT: PASS
+version=$(node -p "require('./package.json').version")
+pnpm exec tsx scripts/verify-remote-assets.mjs --root ./publish-root --version "$version"
 ```
 
 发布根必须长这样（`<平台架构>` ∈ `linux-x64 | linux-arm64 | darwin-x64 | darwin-arm64`）：
@@ -134,12 +159,32 @@ publish-root/
 ### 5.1 不上真实远端也能验（推荐先做这一步）
 
 ```bash
-pnpm exec tsx scripts/verify-remote-assets.mjs --root ./publish-root
+version=$(node -p "require('./package.json').version")
+pnpm exec tsx scripts/verify-remote-assets.mjs --root ./publish-root --version "$version"
 ```
 
-它会起本地静态服务当"资产 CDN"，用**真实** `connectRemote` 与同机 POSIX 假后端走完
-「拉清单 → 下载组件 + sha256 → 上传"远端" → 起 `zcode-server` → 握手」，成功打印 `RESULT: PASS`。
-"远端"的 `$HOME` 被重定向到临时目录，不会碰你真实的 `~/.zcode`。
+验收当前构建时请显式指定版本并确认 `RESULT: PASS` 和退出码 0。省略 `--version` 时，如果找不到当前版本且发布根仅有一个版本匹配本机平台，脚本会改验那个版本。
+
+脚本用本地静态服务和临时 HOME 模拟发布根与 POSIX 远端，执行下载、摘要校验和部署。它分别验证客户端连接后立即关闭、首条 RPC 读取二进制文件，以及服务端收到 ACK 后立即遇到 EOF。每次都须观察到进程退出码 0；超时或强制终止均失败。这不代替真实 SSH、WSL 和 Docker 验收。
+
+`connectRemote` 的 stdio 连接在收到 RPC `Initialize` 后才交给调用方。Hello 和 RPC 就绪共用一次握手时限。就绪前进程退出、传输中断、取消或超时，连接请求失败并释放资源，不向上层报告已建立连接断开。SSH 登录提示只按行解析，Hello 行后的字节按二进制原样交给 RPC。
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant C as connectRemote
+    participant S as 远端 stdio
+    S->>C: Hello
+    C->>S: ACK
+    S->>C: RPC Initialize
+    C->>H: 返回连接
+    H->>C: disposeAndWait
+    C->>S: stdin EOF
+    S->>C: 退出码
+    C->>H: 关闭通知
+```
+
+**旧版兼容性（2026-12-13，Linux x64）**：当前客户端在 OpenSSH 回环连接 `3.17.2-ce.1` 组件，首帧读取和连接后立即关闭均以 0 退出。绕过客户端、在 ACK 后直接关闭输入，旧服务端会错过初始化期间的 EOF，5 秒内收不到退出通知，因此旧包整体验收仍失败。`4.2.0-alpha.ce.1` 本地构建三项均通过。
 
 ### 5.2 真实远端
 
@@ -147,9 +192,7 @@ pnpm exec tsx scripts/verify-remote-assets.mjs --root ./publish-root
 2. 新建任务 → 远程连接对话框 → 选 SSH → 填主机/端口/用户名 → 选认证方式（密码或私钥；
    私钥可从 `~/.ssh/config` 别名自动带出）→ 选「资源下载方式」。
 3. 连接日志期望看到：`deploy complete` → `handshake done, server version: …`。
-4. 远端 `~/.zcode/server/` 下会出现 `node`、`zcode-server.cjs`、`agents/`、`tools/`（还有 `build/`）。
-   体积随版本/平台变化：**2026-09-24 在 linux-x64 上实测** `~/.zcode/server/` ≈ **158.0 MB**、含 `~/.zcode/v2/` 共 ≈ **158.5 MB**
-   （本行是快照值，不是承诺值；换版本或换平台请以实际为准）。
+4. 远端 `~/.zcode/server/` 下会出现 `node`、`zcode-server.cjs`、`agents/`、`tools/` 和 `build/`。连接后打开远端文件核对内容，再关闭连接。仅看到握手日志不能证明文件读取和退出正常。
 
 两种「资源下载方式」（**当前只有 SSH 目标能选**：Docker / WSL 恒用默认的「本地下载后上传」）：
 
@@ -158,8 +201,23 @@ pnpm exec tsx scripts/verify-remote-assets.mjs --root ./publish-root
 | 本地下载后上传（默认） | 你的电脑下载，再通过 SSH 上传到远端         | 远端只要能跑 POSIX shell，**且必须是 glibc 发行版**（musl/Alpine 会被拦断，见 §7.8）                                     |
 | 远端服务器下载         | 远端自己用 `curl`/`wget` 下载（省上传时间） | 远端必须能访问发布根，且有 `curl` 或 `wget` + `tar` + `sha256sum`/`shasum`/`openssl`；缺失时会明确报错并提示切回默认模式 |
 
-> 「资源下载方式」由桌面端按目标类型提供：`packages/desktop/src/host/index.ts` 只在 `target.kind === "ssh"` 时传入
-> `assetInstallMode`，所以 **Docker / WSL 一律走默认的本地下载后上传**（对它们的远端不要求能访问发布根）。
+Docker 和 WSL 使用本地下载后上传，远端不需要访问发布根。
+
+下载缓存与安装目录分别校验。以 `glm` 为例，Agent 入口和 `packages/` 来自同一个组件。安装目录缺少插件文件时，用同一摘要的完整缓存恢复，不重新下载；缓存内也缺文件才重新下载。检查时以归档内的 `packages/` 为插件根，不能把组件根下的同名文件当作有效插件。强制刷新不复用旧缓存。
+
+**真实后端实测（2026-12-12，Linux x64，`4.2.0-alpha.ce.1`）**：使用 §4 装配的同一发布根、独立空缓存和临时 HOME，通过 `createRemoteBackend` → `connectRemote` 连接。下表统计首次部署请求，均为 HTTP 200。目录大小用 `du -sb ~/.zcode/server` 计算，含远端下载模式保留的 `asset-cache/`，不含安装时所需的临时空间。
+
+| 目标与下载方式                        | 客户端请求                  | 远端操作                   | 远端目录大小 |
+| ------------------------------------- | --------------------------- | -------------------------- | ------------ |
+| OpenSSH 10.6p2 回环，本地下载后上传   | 1 份清单、7 个组件 GET      | SFTP 上传                  | 165.9 MiB    |
+| OpenSSH 10.6p2 回环，远端服务器下载   | 1 份清单 GET、7 个组件 HEAD | `curl` 下载 7 个组件并校验 | 341.2 MiB    |
+| Docker Engine 29.10.1，本地下载后上传 | 1 份清单、7 个组件 GET      | `docker exec -i` 写入容器  | 165.9 MiB    |
+
+三条链路都在远端用 Node `v22.16.0` 启动了 `zcode-server`，握手版本为 `4.2.0-alpha.ce.1`。`node`、`zcode-server.cjs` 和 `agents/glm/zcode.cjs` 的 SHA-256 均与本地装配源一致。
+
+每条链路连接两次：首次握手后立即调用 `fileService.readFileRange`，从 `首帧.bin` 读回 `00 ff 0a 80` 后关闭；复用部署再连一次，握手后立即关闭。两次 `disposeAndWait()` 均收到退出码 0。这里验证的是 stdio 链路，不含 SSH 常驻会话、桌面交互或 WSL。
+
+缺件恢复可在隔离的远端目录验证：首次部署后原样重连，再仅移走安装目录的 `agents/glm/packages/browser-use-plugin/docs/api.json` 并重连，核对文件内容和下载日志。2026-12-13 在 Linux x64 的 OpenSSH 回环实测，三次部署合计只下载一次 `glm` 归档；开发态对应为首次上传、复用、缺件重传。
 
 ### 5.3 常见报错对照
 
@@ -177,8 +235,7 @@ pnpm exec tsx scripts/verify-remote-assets.mjs --root ./publish-root
 ## 6. 安全与隐私
 
 - **不中继**：客户端直连你配置的发布根；本项目没有中间服务器转发你的连接或数据。
-- **不带标识**：资产请求只有 HTTP 客户端默认头（`host / connection / accept / accept-language / sec-fetch-mode / user-agent / accept-encoding`），
-  不含 `X-Device-Mid`、Cookie、Authorization（**2026-09-24 实测**：一次完整连接共 8 个请求、头名称恰好上述 7 个）。
+- **下载位置可见**：ZCode 不给资产请求添加设备标识、账号或 Cookie。选择 SSH 远端下载时，本机仍获取清单并用 HEAD 查询组件大小，组件正文由远端的 `curl` 或 `wget` 获取。托管方因此可能同时看到本机和远端的请求。
 - **版本号可见**：请求路径含版本号，托管方理论上能从访问日志看出"某 IP 在用哪个 CE 版本"；自托管时这一暴露由你掌握。
 - **SSH 主机密钥未校验**：当前实现不读 `known_hosts`、不校验主机指纹。**连接前请自行确认目标主机身份**
   （例如先在终端用 `ssh` 连一次并核对指纹，或用固定 IP / 内网可信链路）。
@@ -204,27 +261,13 @@ pnpm exec tsx scripts/verify-remote-assets.mjs --root ./publish-root
    （`packages/server/src/remote/zcodeAgentOfficialPluginAssets.ts`）是**下限**语义，
    只钉 browser-use 内容资产，宿主与其余内容插件由预构建侧的完整性清单兜底
    （`scripts/prepare-prebuilds.mjs` 的 `remoteOfficialPluginRequiredPaths`）。
-6. **Docker：已实测通过**（2026-09-24）。三者共用同一套部署与资源代码（`connectRemote` →
-   `deployServer(backend, {platform, arch})`，资产层无 provider 分支），这次的实测把 Docker 从"理论上同样受益"变成"真的走通"：
-   `detect() = {platform: linux, arch: x64}` → 自托管发布根 **8 个请求全部 200、零 404**（manifest + node-runtime /
-   server-bundle / node-pty / glm / bfs / ripgrep / ugrep）→ 资产上传进容器（在容器内取到
-   `/root/.zcode/server/{zcode-server.cjs, agents/glm/…, tools/…}`）→ **容器内起 server 并握手成功**
-   （`handshake done, server version: 3.14.3-ce.2`）→ 干净退出。
-   **运行时与版本（写清是为了让你能判断结论适用面）**：**真实 Docker 守护进程 29.8.0**、rootless、cgroup v2、
-   overlayfs、容器**默认参数**（未加任何额外 flag）。同样的链路此前也在 podman 的 docker 兼容套接字上跑通过一轮
-   （并因此被记为「不能表述为『在 Docker 上实测』」）；现在两者都有证据，真 Docker 是主线。
-   容器内实测取到的落点：`/root/.zcode/server/{node, zcode-server.cjs, agents/, tools/{bfs,ripgrep,ugrep}, build/}` 与 `/root/.zcode/v2/`；
-   远端安装体积实测 `~/.zcode = 158.5 MB`（`server/ = 158.0 MB`）。
-   **一条环境附注（只在 podman 下适用，与产品无关）**：用 **podman 的 docker 兼容套接字**跑时，容器在**默认参数**下
-   容器内无法 fork（`sh: 4: Cannot fork`，会直接卡在 `detect()`），需要 `--pids-limit -1`；
-   真 Docker 默认参数下实测**不需要**该 flag（容器内 `pids.max` = 37829，正常 fork）。
-   也就是说：`--pids-limit` 是**podman 环境特有的坑**（该机 rootless podman 且 `/etc/subuid` 缺少映射），不是 Docker 的要求。
-7. **WSL：未实测**。`packages/server/src/remote/wsl-backend.ts:504` 与 `wsl-detect.ts:148/166` 硬性要求
+6. **Docker**：§5.2 使用独立的 rootless Docker 守护进程、私有 Unix 套接字、`vfs` 和本地 glibc 镜像，容器禁用网络（`--network none`）。测试环境仅映射一个用户和组，为此单独挂载了私有 `devpts`。这不是默认容器配置，也不是普通 Docker 安装的要求。精简镜像除 POSIX shell 和部署工具外，还需包含 Node 依赖的动态库；缺少 `libdl.so.2` 时即使部署成功，握手前也会以 127 退出。
+7. **WSL：未实测**。`packages/server/src/remote/wsl-backend.ts` 与 `wsl-detect.ts` 硬性要求
    `process.platform === "win32"`（要调 `wsl.exe`）⇒ 只能在 **Windows 客户端**上验证，Linux/macOS 主机无法实测。
    验证条件：一台 Windows 客户端，或 CI 的 `windows-latest` runner 并且已启用 WSL2 且有发行版。
    静态核查结论（供参考，不等于验证）：WSL 的 Windows 专属假设（`wsl.exe` 调用、UTF-16LE 输出解码、
    `wsl.exe -- bash -lc` 的参数重组）**全部落在 WSL 后端内部**，不扩散到资产层；WSL 内的远端是 Linux，
-   需要的是已发布的 `linux-x64/arm64`，因此**缺少 win32 平台类不影响 WSL 远端**。
+   需要的是与客户端版本匹配的 `linux-x64` 或 `linux-arm64` 资产，因此**缺少 win32 平台类不影响 WSL 远端**。
 8. **远端必须是 glibc（musl 不可用）**：连接时**在部署资产之前就拦断**，不是「连上再报错」。
 
    **先确认你的远端**（在远端上跑，任一条即可）：

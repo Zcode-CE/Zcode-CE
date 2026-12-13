@@ -21,6 +21,11 @@ export {
   type CredentialKeyFailureStage,
 } from "./credentialFailure.js";
 export {
+  inspectCredentialStore,
+  recoverCredentialStore,
+  type CredentialInspection,
+} from "./credentialRecovery.js";
+export {
   CREDENTIAL_SOURCE_FILE,
   ENV_CIPHERTEXT_PREFIX,
   LEGACY_PREFIX,
@@ -72,6 +77,7 @@ export {
   type DeleteUnreadableCredentialOptions,
   type RecoverUnreadableResult,
   type SaveIfAbsentResult,
+  type UnreadableCredential,
   type UpdateCredentialValuesOptions,
 } from "./credentialBatchStore.js";
 export {

@@ -1,5 +1,5 @@
-// 完成卡上那两个壳级落点（docs/dynamic-workflow/transcript-and-notifications.md
-// 「Saving the run, and running it again」）：
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
+// 完成卡上那两个壳级落点：
 //
 //   openWorkflow  ── 「已保存」芯片 → 工作流中枢里那一页；
 //   navigateToRun ── 「再次运行」启动成功 → 切到新建的那个会话。

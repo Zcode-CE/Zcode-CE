@@ -122,6 +122,56 @@ test("令牌只从 connectionInfo 出来（对照：那里必须有令牌）", a
   assert.ok(broadcasts.every((item) => !JSON.stringify(item.payload).includes(TOKEN)));
 });
 
+test("断开、轮换成功即使状态不变也通知所有窗口；失败不发送成功通知", async () => {
+  const { fake, handlers } = createFakeIpcMain();
+  const status: WebServiceStatus = { state: "running", adopted: false, loopback: true };
+  const broadcasts: WebServiceStatus[] = [];
+  let failed = false;
+  registerWebServiceIpc({
+    ipcMain: fake,
+    controller: createFakeController(status),
+    connectionPlane: {
+      list: async () => null,
+      revoke: async () => ({ revoked: 1 }),
+      rotateToken: async () => {
+        if (failed) throw new Error("failed");
+        return { rotatedAt: 123 };
+      },
+    },
+    broadcast(channel, payload) {
+      assert.equal(channel, WEB_SERVICE_CHANNELS.changed);
+      broadcasts.push(payload);
+    },
+  });
+  await handlers.get(WEB_SERVICE_CHANNELS.status)!({});
+  await handlers.get(WEB_SERVICE_CHANNELS.revokeConnection)!({}, { id: "c1" });
+  await handlers.get(WEB_SERVICE_CHANNELS.rotateToken)!({});
+  failed = true;
+  await assert.rejects(async () => handlers.get(WEB_SERVICE_CHANNELS.rotateToken)!({}));
+  await handlers.get(WEB_SERVICE_CHANNELS.status)!({});
+  assert.deepEqual(broadcasts, [status, status, status]);
+});
+
+test("停服后迟到的旧探活不会向其他窗口重发 running", async () => {
+  const { handlers, controller, broadcasts } = setup({
+    state: "running",
+    adopted: true,
+    loopback: true,
+  });
+  const slow = Promise.withResolvers<WebServiceStatus>();
+  const status = controller.status;
+  controller.status = () => slow.promise;
+  const pending = handlers.get(WEB_SERVICE_CHANNELS.status)!({});
+  controller.status = status;
+  await handlers.get(WEB_SERVICE_CHANNELS.stop)!({});
+  slow.resolve({ state: "running", adopted: true, loopback: true });
+  await pending;
+  assert.deepEqual(
+    broadcasts.map(({ payload }) => payload.state),
+    ["stopped"],
+  );
+});
+
 test("探活结论变化才广播：同样的 status 读两次只推一次，状态变了再推", async () => {
   const { handlers, controller, broadcasts } = setup({
     state: "stopped",

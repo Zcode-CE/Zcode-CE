@@ -36,7 +36,7 @@ import {
   restoreSessionShellEnvironmentSelectionForResume,
 } from "./session-shell-environment.js";
 import { loadPromptSnapshot } from "../helpers/prompt-snapshot.js";
-import { repairPersistedRemoteSessionPaths } from "../helpers/persisted-remote-session-path-repair.js";
+import { readRuntimeSession } from "../helpers/session-ownership.js";
 import {
   restoreWorkspaceCheckpointEntries,
   restoreWorkspaceFileRewindEntries,
@@ -71,24 +71,22 @@ export async function resumeFromStore(
   }
 
   const traceContext = options?.traceContext ?? this.rootTraceContext;
-  const persistedSession = await this.sessionStore.getSession(this.sessionId);
-  if (!persistedSession || persistedSession.time.archived !== undefined) {
+  // 归档只是列表过滤；软删、删除凭据和错误归属必须在读取正文之前阻断。
+  const session = await readRuntimeSession(this, (error) => {
+    this.logger?.warn("Session path repair persistence failed; using in-memory repair", {
+      ...traceContextToLogContext(traceContext),
+      errorMessage: error instanceof Error ? error.message : String(error),
+      event: "session.path_repair.persist_failed",
+      module: "core.runtime",
+      sessionId: this.sessionId,
+    });
+  });
+  if (!session) {
     throw createCoreError(CoreErrorType.SessionNotFound, `Session not found: ${this.sessionId}`, {
       context: { sessionId: this.sessionId },
       recoverable: true,
     });
   }
-  const session = await repairPersistedRemoteSessionPaths(this.sessionStore, persistedSession, {
-    onPersistenceFailure: (error) => {
-      this.logger?.warn("Session path repair persistence failed; using in-memory repair", {
-        ...traceContextToLogContext(traceContext),
-        errorMessage: error instanceof Error ? error.message : String(error),
-        event: "session.path_repair.persist_failed",
-        module: "core.runtime",
-        sessionId: this.sessionId,
-      });
-    },
-  });
 
   const messages =
     options?.persistedMessages ??

@@ -18,6 +18,9 @@ const BASE = { turnNumber: 1, input: "hello" };
 test("automation 归因：与 CLI 写入形状一致时原样保留", () => {
   const parsed = zcodeTurnStartedEventPayloadSchema.parse({
     ...BASE,
+    executionStartedAt: 1_767_000_000_000.25,
+    inputId: "run-1",
+    intent: { sourceCommandId: "run-1", automationId: "automation_fixture" },
     automationId: "automation_fixture",
   });
   assert.equal(parsed.automationId, "automation_fixture");

@@ -331,6 +331,8 @@ export async function applyGoalCommand(
     objective: string;
     foregroundPromotionLeaseId?: string;
     intent?: SteerTurnOptions["intent"];
+    /** 编辑和重试已在切换会话分支前检查过同一个目标输入。 */
+    modelPreflighted?: true;
   },
 ): Promise<void> {
   // held choice 裁决（同 sendText；sendGoalCommand）。
@@ -363,6 +365,7 @@ export async function applyGoalCommand(
     foregroundPromotionLeaseId: params.foregroundPromotionLeaseId,
     inputId: params.inputId,
     intent: params.intent,
+    modelPreflighted: params.modelPreflighted,
     reason: replacesExistingGoal ? "goal_replaced" : "goal_set",
   });
 }
@@ -455,6 +458,7 @@ async function continueGoalAfterChange(
     foregroundPromotionLeaseId?: string;
     inputId: string;
     intent?: SteerTurnOptions["intent"];
+    modelPreflighted?: true;
     reason: string;
   },
 ): Promise<void> {
@@ -462,7 +466,7 @@ async function continueGoalAfterChange(
   // continueActiveTarget 是 App 的必选能力；能否继续只取决于当前模式和是否已有活跃 turn。
   const canContinue = !isPlanMode && !record.activeAbortController;
   if (canContinue) {
-    await host.ensureModelReady?.(record);
+    if (!params.modelPreflighted) await host.ensureModelReady?.(record);
     const abortController = new AbortController();
     record.activeAbortController = abortController;
     void runWithSessionResidencyFinalization(record, () =>

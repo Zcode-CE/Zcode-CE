@@ -183,8 +183,6 @@ export interface WorkspaceZCodeUIState {
   taskUiByTaskId: Record<string, TaskUiState>;
   taskConfigOptionsByTaskId: Record<string, ZCodeConfigOption[]>;
   taskConfigOptionsStatusByTaskId: Record<string, ConfigOptionsStatus>;
-  /** task 未读状态的兼容缓存；真实未读状态以 task meta.unreadAt 为准 */
-  taskUnreadByTaskId: Record<string, boolean>;
   /** 任务列表的乐观元数据，解决新 task 落盘前左侧列表显示慢半拍的问题 */
   optimisticTaskListByTaskId: Record<string, ZCodeTaskMeta>;
   /** grouped mode 下点击 New task 后的 UI-only 草稿锚点，不进入真实 task index。 */
@@ -445,13 +443,6 @@ export interface ZCodeSessionStoreState {
     tasks: ZCodeTaskMeta[],
     workspaceIdentity?: string,
   ) => void;
-  /** 更新 task 的未读提示，控制左侧蓝点显示 */
-  setTaskUnreadIndicator: (
-    workspacePath: string,
-    taskId: string,
-    hasUnread: boolean,
-    workspaceIdentity?: string,
-  ) => void;
 
   /** workspace 导航历史（全局、跨 workspace，包含 task 与 Automations） */
   taskNavHistory: TaskNavigationHistory;
@@ -469,7 +460,11 @@ export interface ZCodeSessionStoreState {
   /** 前进，返回目标 entry；到头了返回 null */
   taskNavGoForward: () => WorkspaceNavEntry | null;
   /** task 被删除时清理导航历史中的对应 task 条目 */
-  removeTaskFromNavHistory: (taskId: string) => void;
+  removeTaskFromNavHistory: (
+    workspacePath: string,
+    taskId: string,
+    workspaceIdentity?: string,
+  ) => void;
 }
 
 // ────────────────────────────────────────────
@@ -531,7 +526,6 @@ export function createDefaultWorkspaceState(
     taskUiByTaskId: {},
     taskConfigOptionsByTaskId: {},
     taskConfigOptionsStatusByTaskId: {},
-    taskUnreadByTaskId: {},
     optimisticTaskListByTaskId: {},
     groupedDraftTask: null,
     draftCreateSource: "session",

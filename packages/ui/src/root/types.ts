@@ -1,13 +1,16 @@
-import type { IPlatformService, UserInfo } from "@zcode/shared";
+import type { IPlatformService } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import type { ReactNode } from "react";
-import type { CreateTaskRequest } from "@/app-shell/types.js";
 
 export interface RootProps {
   services: IServiceAccessor;
   platform: IPlatformService;
   /** 如果从 main 进程传入则跳过项目选择页 */
   initialWorkspaceAbsPath?: string;
+  /** Web 注册表推导的首屏候选；已保存的空窗口也不得被它重新填满。 */
+  initialWorkspaceViewOnly?: boolean;
+  /** 浏览器页面的会话键；不同自托管服务端不能复用同一份打开集合。 */
+  workspaceSessionServerId?: string;
   /** app-owned workspace 展示分类；缺省为真实项目。 */
   initialWorkspacePurpose?: import("@zcode/shared").WorkspacePurpose;
   /** 桌面启动时精确 active 的本地 workspace 不可用；仅用于本次 renderer 生命周期。 */
@@ -38,20 +41,4 @@ export interface RootProps {
   initialWorkspaceLoadingFallback?: ReactNode;
   /** Assistant code-comment 卡片灰度；默认关闭，关闭时保留原始 directive。 */
   assistantCodeCommentCardsEnabled?: boolean;
-}
-
-export interface WorkspaceSettingsLayerProps {
-  workspaceScopedServices?: IServiceAccessor;
-  isDesktop?: boolean;
-  isMacDesktop?: boolean;
-  isWindowsDesktop?: boolean;
-  windowsWindowControlsRightPaddingPx?: number;
-  captionWorkspacePath?: string | null;
-  onBack?: () => void;
-  onCreateTask?: (request?: CreateTaskRequest) => void;
-  onOpenWorkspace?: () => void;
-  allowOpenWorkspace?: RootProps["allowOpenWorkspace"];
-  onLogin?: () => void;
-  onLogout?: () => void;
-  user?: UserInfo | null;
 }

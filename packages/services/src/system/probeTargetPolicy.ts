@@ -11,7 +11,6 @@ import {
   resolveAllowedAttachmentAddresses,
 } from "../bots/attachmentUrlGuard.js";
 import {
-  intranetProbeConsentKey,
   intranetProbeConsentRequiredError,
   type IntranetProbeTcpConsentStore,
 } from "./intranetProbeConsent.js";

@@ -3,13 +3,14 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { convertToZCodeAgentMcpServer } from "@zcode/shared";
+import { convertToZCodeAgentMcpServer, zcodeProtocolMcpServerSchema } from "@zcode/shared";
 import enUS from "../src/i18n/locales/en-US.js";
 import zhCN from "../src/i18n/locales/zh-CN.js";
 import { buildWorkspaceMcpTrustDecision } from "../src/settings/mcpWorkspaceTrust.js";
 import {
   EMPTY_FORM,
   formToConfig,
+  formToJsonDraft,
   jsonDraftToForm,
   parseDisabledToolsText,
   serverToForm,
@@ -57,6 +58,58 @@ test("serverToForm → formToConfig 往返保住 disabledTools（http）", () =>
   );
   assert.equal(form.disabledTools, "write\ndelete");
   assert.deepEqual(formToConfig(form).disabledTools, ["write", "delete"]);
+});
+
+test("共享连接经过编辑、JSON 切换和协议投影，不改变作用域或工具禁用项", () => {
+  for (const transport of [
+    { type: "stdio", command: "node" },
+    { type: "http", url: "https://mcp.example/mcp" },
+    { type: "sse", url: "https://mcp.example/sse" },
+  ]) {
+    const config = { ...transport, isolation: "workspace", disabledTools: ["repo/write"] };
+    const form = serverToForm(server(config));
+    assert.equal(form.isolation, "workspace");
+    const draft = formToJsonDraft({ ...form, timeoutMs: "5000" });
+    const parsed = jsonDraftToForm(draft, EMPTY_FORM);
+    const saved = formToConfig(parsed);
+    const dto = zcodeProtocolMcpServerSchema.parse(
+      convertToZCodeAgentMcpServer("github", saved, "user"),
+    );
+    assert.equal(dto.isolation, "workspace");
+    assert.equal(dto.scope, "user");
+    assert.equal(dto.timeoutMs, 5000);
+    assert.deepEqual(dto.disabledTools, ["repo/write"]);
+
+    const off = formToConfig({ ...parsed, isolation: "" });
+    assert.equal("isolation" in off, false);
+    assert.deepEqual(off.disabledTools, ["repo/write"]);
+  }
+});
+
+test("JSON 只认显式 workspace；删键、session 和非法值均不继承原来的共享", () => {
+  const fallback: FormState = { ...EMPTY_FORM, name: "demo", storageLevel: "workspace" };
+  const shared = jsonDraftToForm(
+    JSON.stringify({
+      mcpServers: {
+        demo: { command: "node", isolation: "workspace", scope: "user", source: { kind: "user" } },
+      },
+    }),
+    fallback,
+  );
+  assert.equal(shared.isolation, "workspace");
+  assert.equal(shared.storageLevel, "workspace");
+  const config = formToConfig(shared);
+  assert.equal("source" in config, false);
+  assert.equal("scope" in config, false);
+  assert.equal("isolation" in formToConfig(EMPTY_FORM), false);
+
+  for (const isolation of [undefined, "session", "WORKSPACE", "workspace ", true, null]) {
+    const raw = { command: "node", isolation };
+    for (const form of [serverToForm(server(raw)), jsonDraftToForm(JSON.stringify(raw), shared)]) {
+      assert.equal(form.isolation, "");
+      assert.equal("isolation" in formToConfig(form), false);
+    }
+  }
 });
 
 test("空文本 ⇒ 不落该字段（不写空数组）", () => {

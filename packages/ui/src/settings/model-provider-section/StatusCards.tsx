@@ -420,10 +420,8 @@ export function CodingPlanStatusPanel({
   const inlineDisconnectVisible = canDisconnectProvider && !isPurchased;
   const planTitle = resolveCodingPlanStatusCardTitle({
     isPurchased,
-    isUnavailable,
     isStartPlanProvider,
     inactivePlanTitle,
-    rawPlanLevel,
     displayPlanLevel,
     // 结构标识优先于展示名：start-plan 类型段是唯一判据（名称无关）。
     planProductId: subscriptionDetails?.[0]?.productId?.trim() ?? "",
@@ -672,20 +670,16 @@ function hasStartPlanEntitlementQuota(
 
 function resolveCodingPlanStatusCardTitle({
   isPurchased,
-  isUnavailable = false,
   isStartPlanProvider,
   inactivePlanTitle,
-  rawPlanLevel,
   displayPlanLevel,
   planProductId,
   startPlanTitle,
   codingPlanTitle,
 }: {
   isPurchased: boolean;
-  isUnavailable?: boolean;
   isStartPlanProvider: boolean;
   inactivePlanTitle?: string | null;
-  rawPlanLevel: string;
   displayPlanLevel: string;
   /** 订阅详情里的结构标识（plan_id），用于按类型段识别 Start Plan 权益。 */
   planProductId: string;

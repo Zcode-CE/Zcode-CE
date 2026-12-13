@@ -1,141 +1,93 @@
-# Bot 管理面（桌面端 UI 接线）与 botDeliveryTarget 消费链
+# IM 机器人：管理、群回复与定时任务
 
-> 状态：**已实现**。本文覆盖同一条链的两端：桌面端 bot UI 接线让用户能「同意」，
-> `botDeliveryTarget` 消费链让「回推地址」能落库。只做一端会给出「看起来能用、实际不生效」的形态。
+## 打开与启用
 
-## 1. 产品规则（bot 管理面）
+在远程控制面板切到「IM 机器人」，选择「启用」并确认，进入机器人管理。确认只打开管理窗口。添加机器人、配置渠道和工作区授权后，还需保存并打开对应机器人的开关。至少一个机器人处于启用状态时，面板显示「已启用」。
 
-1. **默认关闭是状态，不是缺失入口**：远控面板「IM 机器人」标签页在宿主注入通道后渲染（`botsService` 是必填访问器，Web 与手机客户端同样注入）。只有旧 host / 测试 double 不注入通道时才按 `canRenderRemoteControlImBotTab` 整块不渲染（不渲染点了没结果的按钮）。
-2. **「同意后即可使用」是可验收动作**：用户在标签页点「启用」→ 确认弹窗（三条事实 + 重启生效提示）→ `onEnable` 结算后**打开 BotsDialog**（bot 管理面）。BotsDialog 提供：建 bot、配渠道（telegram/飞书/Lark/微信/webhook）、扫码绑定（飞书/Lark/微信）、Telegram token、webhook secret、工作区授权、回复粒度、启停、删除。**同意动作的落点必须是真实能力**，不得停在「已请求」。
-3. **Webhook 渠道受入站面约束**：webhook bot 的 secret 保存后，入站回调需服务重启才生效（入站面只在启动时读 secret）。该提示已在 `REMOTE_CONTROL_IM_BOT_RESTART_NOTICE_MESSAGE_ID` 常显，BotsDialog 内不重复。
-4. **不搬 `WebRemoteControlDialog`**：上游把 BotsDialog 挂在该弹窗下；CE 的远控面板（RemoteControlPanel 标签页共存）是既定入口，BotsDialog 从宿主层挂载（§4.2）。这是**有意偏离上游形态**，理由：CE 的伞名/命名纪律（「Web 控制」/「IM 机器人」两页共存）已由 `RemoteControlPanel.tsx` 落地，再搬上游弹窗会出现两个重叠入口。
-5. **能力范围不变**：`BOT_PROVIDERS` 中 dingding/discord/wecom 为 `implemented: false`（上游同样只留位），渲染为「即将支持」禁用态。
+已启用机器人时，选择「管理机器人」可以直接修改配置、停用或删除机器人。首次确认后即使未保存，关闭管理窗口也能从当前标签页重新进入。取消确认不打开管理窗口。
 
-## 2. 状态所有者
+- 新建机器人可选 Telegram、飞书、Lark 和微信。Telegram 使用令牌，其余支持扫码绑定。Webhook 只管理已有配置，使用凭据服务保存的独立密钥。
+- 若 Web 服务启动时没有启用的 Webhook 机器人，首次启用后请重启 Web 服务。入口已开启时，每次回调都会重新检查机器人状态和密钥，停用、删除或换密钥无需重启。
+- 钉钉、Discord、企业微信暂不可选。入站路径和鉴权见 [Web 远程控制](web-remote-control.md)。
+- 会话中可查看群来源、话题准备状态和投递回执，必要时重发。
 
-| 状态                                         | 唯一所有者                                                                                                                              | 读取方                                                                    |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| bot 配置（启停、渠道、授权、命令白名单）     | `BotsRepo` → `getAppConfigDir()/bot-config.v3.json`（`bots/config.ts:15`），写者收口在 `IBotsService.saveBot/deleteBot/removeBotSecret` | BotsDialog 轮询 `getConfig/getStatus`；入站 gate 运行期读 `listBots`      |
-| bot 运行态（连接/轮询/投递错误）             | `botsService` 的 channel runtime（`handleProviderCallbackResponse` 等回写）                                                             | `getStatus()`（`BotServiceStatus.botRuntime`）；入站 404/401 判定不依赖它 |
-| 「IM 机器人」标签页 channel                  | 宿主层（`useRemoteControlWiring` 产出，`RemoteControlPanelHost` 注入），面板不自己宣布已启用                                            | `resolveRemoteControlImBotView`（model 唯一解析者）                       |
-| BotsDialog 开闭 + 入口渠道                   | 宿主层（`RemoteControlPanelHost` 同层），**不是组件局部**——组件局部 state 会在 `TabsContent`/`DialogContent` 卸载时归零                 | `entryProvider` prop                                                      |
-| `activeBotDeliveryTarget`（turn 级回推地址） | v4 session record（`prompt-turn.ts:91-104` 已在位：turn 开始写、结束恢复）                                                              | `automation-port` 的 CronCreate（turn 内读）                              |
-| `bot_delivery_target`（持久化）              | `automationRepo`（sqlite，列已存在于 `schema-v1.ts:95`）                                                                                | scheduler 终态回推经 `getBotDeliveryTarget`                               |
+## 状态与接口
 
-## 3. 「同意 → 可用」链（事件顺序）
+桌面和 Web 通过 `IBotsService` 访问同一管理接口。宿主未注入服务时不显示标签页。
 
-```
-用户切到「IM 机器人」页
-→ canRenderRemoteControlImBotTab(imBot) 为真（宿主已注入）→ 渲染「启用」
-用户点「启用」→ 确认弹窗（三条事实）→ 点「继续启用」
-→ confirmEnable: requested=true, inFlight=true（组件局部，本次挂载内有效）
-→ await channel.onEnable()
-→ 宿主层：打开 BotsDialog（状态提升到宿主，切页/关面板不丢）
-→ BotsDialog: refresh() → getConfig/getStatus/listWorkspaceRefs/getBotStates
-用户在 BotsDialog 建 bot / 配渠道 / 扫码 / 授权 / 启停
-→ botsService.saveBot(...) → BotsRepo 落盘 → runtime 状态回写
-宿主通道 status 判定（轮询或打开时读一次）
-→ enabledBotsCount > 0 ⇒ status="enabled" ⇒ 标签页徽标「已启用」
-```
+| 状态             | 所有者与读取方式                                                                                                                 |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 管理窗口         | 宿主的 `useImBotChannel` 维护开关，切换标签不重置。`onOpenManagement` 只打开窗口。确认记录只在当前标签挂载期间有效，不写入配置。 |
+| 面板徽标         | 面板打开时立即读取 `getStatus().enabledBotsCount`。进入管理窗口后暂停，关窗后立即重读。                                          |
+| 窗口运行状态     | 窗口打开时立即读取状态。状态请求结束 2 秒后才发下一次，面板也遵守这一间隔。界面关闭即停止刷新，不使用迟到的结果。                |
+| 渠道与工作区授权 | `BotsService` 通过 `BotsRepo` 保存到配置目录的 `bot-config.v3.json`。连接、轮询和投递错误来自运行时。                            |
 
-**幂等/时序边界**：`onEnable` 只负责打开管理面，不负责把 bot 变 enabled；bot 的启停唯一写者是 `saveBot`。`requested` 档只在同一次挂载内有效（组件局部 state 卸载即归零），跨挂载真相源是宿主 `status`。
+### 绑定与权限审批
 
-## 4. 接口
+绑定码只能在对应机器人的私聊中使用，同一码并发提交至多成功一次。绑定码默认沿用已保存的工作区范围，也可指定更小的范围。Host 在兑换时再次检查机器人、有效期和当前授权；管理员收窄授权后，旧码不能重新放开权限。换绑后，旧用户的回执不能改变新会话。
 
-### 4.1 服务访问（`IServiceAccessor` + 客户端访问器）
+序号按钮、`/approve` 和 `/deny` 共用权限请求的处理结果。一次选择生效后，同一请求的其他选项也已处理。请求失败可重试；若已在桌面或手机处理，聊天端不显示本次提交成功。迟到的回执不能还原已结束的请求、改写新任务或覆盖新选项。
 
-```ts
-// packages/services/src/accessor.ts —— 新增（必填；与上游一致）
-readonly botsService: IBotsService;
-
-// packages/client/src/remoteServiceAccess.ts —— 新增（channel 由 exposeOnChannelServer 自动暴露）
-readonly botsService: IBotsService; // constructor: ProxyChannel.toService(channelClient.getChannel(IBotsService.channelName))
+```mermaid
+sequenceDiagram
+    participant B as 机器人 Host
+    participant C as 会话运行时
+    participant R as 机器人状态
+    B->>R: 核对绑定、活动任务与权限请求
+    B->>C: 提交选择
+    C-->>B: 返回本次提交结果
+    alt 提交生效且请求仍属于当前任务
+        B->>R: 只更新同一请求的处理状态
+    else 已由其他端处理、失效或提交失败
+        B->>B: 不写入本次成功状态
+    end
 ```
 
-判据（防回退）：`IBotsService.channelName === ServiceChannels.Bots`，桌面 host 经 `createLocalServices` 注册（`node.ts:2496`）且 `exposeOnChannelServer` 遍历全部已注册服务 ⇒ **channel 层无需新增代码**（`exposeOnChannelServer` 遍历全部已注册服务，实测复核成立）。
+### 飞书与 Lark 长连接
 
-### 4.2 IM Bot 通道（既有契约，新增产出者）
+启用渠道后，运行机器人的 Host 才加载 `@larksuiteoapi/node-sdk`。桌面安装包和 HTTP 服务构建包含该组件，独立 `server-cli` 从部署环境解析。组件加载失败时，请检查 ZCode 安装或服务部署是否完整，修复后重启对应宿主。加载失败不代表绑定失效，也不能据此断定缺少某个包。
 
-```ts
-// remoteControlPanelModel.ts（既有，不改）
-export interface RemoteControlImBotChannel {
-  status: "disabled" | "enabled";
-  onEnable: () => void | Promise<void>;
-}
+```text
+Host 按渠道和应用 ID 取锁 → 加载组件 → 等待 SDK 首次就绪 → 运行
+                              ↓ 失败                    ↓ 断线
+                         释放锁，停止            SDK 重连 → 恢复运行
+首连失败、20 秒未就绪或 SDK 报告终止 → 关闭连接 → 释放锁 → 5 秒后重新取锁
+停用或换配置 → 取消当前连接并释放锁 → 停止或按新配置启动
 ```
 
-宿主层（`useRemoteControlWiring`）产出该通道：
-`status`：`enabledBotsCount > 0`（从 `botsService.getStatus()`，打开面板时读一次 + 每 2s 与 BotsDialog 同节奏轮询——**复用既有轮询纪律，不新增事件通道**）。
-`onEnable`：打开 BotsDialog（宿主持有 `botsDialogOpen` state，不放进组件局部：卸载会归零）。
+只有 SDK 确认就绪才显示运行中。断线重连时，Host 保留锁并作废旧连接的历史快照；套接字正在关闭不等于重连耗尽。停止后，迟到的就绪或错误不能恢复旧连接、覆盖新状态或再次重试。管理窗口通过运行状态查看结果，不发起第二条连接。
 
-### 4.3 BotsDialog（搬运上游，props 契约不变）
+## 群回复
 
-```tsx
-BotsDialog({ open, onOpenChange, workspacePath, workspaceIdentity, entryProvider? })
+Host 的 `IBotsService.replyToChannel` 按 `channelReplyHostRequestSchema` 校验会话来源和工作区。提及对象必须由 Host 从已验证的消息引用或名称候选中解析，不能由模型提供平台 ID。找不到对象或存在歧义时需要澄清，授权失效时不能继续发送。解析后的正文必须含非空白内容，最多 2,000 个字符。
+
+这不是 CLI 命令。共享请求和结果类型由 `@zcode/shared` 导出，不能据此向 CLI 发送 `bot/channel/reply`。
+
+## 机器人会话创建定时任务
+
+**定时运行和「立即运行」的结果只在工作台查看。** 在聊天里创建任务仍可收到普通对话回复，但这不是同意把后续执行结果发到私聊、群或话题。需要查看结果时，打开工作台的定时任务记录。
+
+- 新任务不保存聊天投递地址。旧地址留在原库，不用作授权、不回放、不从历史任务恢复投递。
+- 调度器派发运行，Host 和机器人按这次输入的实际来源区分自动化与普通聊天。即使同一会话已有常驻同步，也不转发自动化的正文、进度、文件、卡片、交互和完成或失败提示；下一条普通聊天仍按绑定和权限回复。
+- 暂停不撤回已接纳的输入。派发的迟到回执不能重新启用暂停的任务；达到次数或结束时间的任务按实际结果结束。已删除任务不能因重试或回执复活。
+
+```text
+定时 / 立即运行 → Host（runId = commandId，automationId）→ CLI 接纳或排队
+普通聊天        → Host（独立 commandId）               → CLI 接纳或排队
+                                                       ↓
+                      CLI 按原命令开始一轮 → 工作台显示本轮事件和结果
+                                         → 机器人只同步已识别的普通轮
 ```
 
-子组件 `BotSummaryCard`/`ProviderSettingsCard`/`WorkspaceAccessCard`/`BoundGroupsCard`/`PrivateDeliveryRetry`/`shared` + `botsUi.ts` 一并搬运（后两者是 F8 群/话题与私聊重试的卡片）。**会话面**另接 BotGroupSourceLabel（群来源标签）、BotGroupDeliveryAction（投递回执：已收到/未收到/重发）、BotTopicPreparation（话题准备态）与 botGroupDeliveryContext（任务级一次订阅 + 被群消息中断判定）；`useServices()` 取 `botsService`（服务经 hooks 访问，符合「UI 与平台边界」纪律）。
+CLI 是已接纳输入的唯一所有者。自动化与普通输入不互相插入正在生成的回答。提升排队项时沿用原命令和自动化归属，不用提升操作的命令号。Host 按这轮的 `turnId` 关联输入、权限请求与终态；不能用会话所属定时任务、最近派发或会话列表状态代替本轮来源。
 
-## 5. 验收场景
+机器人只消费连续实时事件。重连不补发历史，手机 Web 的回放也不能触发聊天投递。未见普通轮开始、无法确认归属或已经结束的事件不进入回复、重试或进度缓存。`/status` 不从历史消息补进度，文件摘要只取同一轮；缺少对应轮次时省略摘要。定时执行失败时在工作台查看错误，机器人不生成可重发的失败记录。
 
-| #   | 场景                                   | 判据                                                                                                                                                                                                                                                                                                       |
-| --- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A1  | 通道未注入（旧 host / 测试 double）    | 「IM 机器人」标签触发器与内容整块不渲染（`canRenderRemoteControlImBotTab` 护栏，remoteControlPanel.test.ts 覆盖）。Web 客户端会注入必填的 `botsService`，因此正常渲染                                                                                                                                      |
-| A2  | 注入后点「启用」→ 确认 → `onEnable`    | BotsDialog 出现（标题 `bots.title`、侧栏「添加机器人」）；面板落到 `requested` 档                                                                                                                                                                                                                          |
-| A3  | 建 bot                                 | 选渠道 → 保存 → 侧栏出现该 bot（`formatBotDisplayName` + 渠道名）；`saveBot` 落盘后 `getConfig()` 可见                                                                                                                                                                                                     |
-| A4  | 扫码绑定（飞书/Lark/微信）             | 二维码区域出现；轮询 `poll*Registration` 成功后收起并 toast                                                                                                                                                                                                                                                |
-| A5  | 工作区授权                             | `WorkspaceAccessCard` all/selected 切换 + 逐工作区勾选 → `allowedWorkspaces` 落盘                                                                                                                                                                                                                          |
-| A6  | 启停                                   | `Switch` 翻 `enabled` → `saveBot` 落盘；侧栏圆点 `runtimeDot` 随之变化                                                                                                                                                                                                                                     |
-| A7  | i18n                                   | 组件引用的字面量键 ⊆ 两份字典（`i18nKeyCoverage.test.ts` 全仓护栏，含三元 id）；真渲染不出现键名回退                                                                                                                                                                                                       |
-| A8  | 通道 status                            | 有已启用 bot ⇒ 徽标「已启用」、无「启用」按钮；无 bot ⇒ 反之                                                                                                                                                                                                                                               |
-| B1  | 回推地址落库（**必须打到最终消费点**） | 从 `botsService` 发起带 `botDeliveryTarget` 的 prompt → 值活着穿过 adapter（`sendPrompt`/`sendPromptToAgent`）→ v4 `prompt-turn` 写 `record.activeBotDeliveryTarget` → `automation-port` 注入 → CronCreate → `automationRepo.getBotDeliveryTarget(id)` 返回该值（即 INSERT 已落 `bot_delivery_target` 列） |
-| B2  | 终态回推                               | scheduler 读 `getBotDeliveryTarget` 得到的目标，其 `provider/botId/providerUserId/chatType` 与发起时一致                                                                                                                                                                                                   |
-| B3  | 键被删不会静默绿                       | 反向验证：去掉任一环（adapter 转发 / repo 写列 / schema 声明）⇒ B1 断言变红（zod `.strict()` 会**拒绝**未声明键，不是剥离——IMPL-BOT-DELIVERY-TARGET §4.1 的教训）                                                                                                                                          |
+## 验收
 
-## 6. botDeliveryTarget 消费链
-
-分 5 层，顺序即实现顺序（`#N` 是 IMPL-BOT-DELIVERY-TARGET 的断链编号）：
-
-1. **类型面**：`automation-types.ts` create 入参字段（#6）+ `zcodeAgent.ts` turn 参数字段（#11）+ `zcodeAgentService.ts` compat-field 清单两处（#9，`:368`/`:399`）与降级重试白名单透传（`:726-728`）——**纯 additive**。
-2. **服务面**：`zcodeTaskServiceAdapter.ts` `sendPromptToAgent` 入参声明 + 两处转发（#10，`:385`/`:436`/`:458`）与 `sendPrompt` 转发（`:1934`）；`zcodeAgentService.ts` CronCreate 取 `parsed.data.botDeliveryTarget` → `automationService.create({...})`（#8）。
-3. **持久化面**：`automationRepo.ts` 行类型 `bot_delivery_target` + INSERT 列/值/参数 + `getBotDeliveryTarget` 方法 + SELECT 列（#7）。**schema 已有列，无 migration**（`schema-v1.ts:95` + `migrations.ts:22` 复核在位）。
-4. **bootstrap 面**：`automation-port.ts` 读 `activeSession.activeBotDeliveryTarget` 注入 `requestClient(automationCreate)` 参数（#5）；`server-operations.ts` v1 `sendPrompt`/`runPromptTurnInBackground` 透传与 record 写/恢复（#13，`:2004`/`:2376`/`:2390`/`:2408`/`:2473-2475`）；`server-types.ts` record 字段声明（#13）。
-5. **协议面（#12）**：见 §6.1。
-
-### 6.1 #12 不是「可选」——与 #5 强耦合
-
-**#12（`packages/shared/src/zcode-protocol/index.ts:1746,3381`）不能留到以后做**：它是 #5 的前置。
-
-**证据（实测，非推理）**：
-
-- v1 `zcodeAutomationCreateParamsSchema` 被 `zcodeAgentService.ts:2769`（`automationCreate` 方法）**仍在此消费** ⇒ **v1 协议面仍在维护**（裁决问题的答案是「是」）。
-- 该 schema 是 `.strict()`（`:3402-3421`）。zod strict 对未声明键是**拒绝**（-32602），不是剥离。
-- #5 的落点 `automation-port.ts` 的 CronCreate **唯一出口**是 `context.requestClient(zcodeProtocolMethods.automationCreate, {...})`——即走该 v1 schema。
-- ⇒ 若只做 #5 不做 #12：bot 会话里每次 CronCreate 都会带上 `botDeliveryTarget`，被 strict schema 判为 `Invalid automation create params` ⇒ **把「建定时任务能用但无回推」降级成「建定时任务直接失败」——制造回归**。
-
-**落地方式**：按上游逐字节补两处 schema 声明（`:1746` 的 `zcodeSessionSendParamsSchema` 与 `:3381` 的 `zcodeAutomationCreateParamsSchema`，均 `botDeliveryTarget: zcodeAutomationBotDeliveryTargetSchema.optional()`）。这是让 #5 安全落地的最小必要项；若将来 v1 面整体废弃，#5 需改为直调服务（另一条改动单元）。
-
-## 7. 有意偏离登记（上游形态 vs CE）
-
-| 项              | 上游                                                         | CE（本 spec）                                            | 理由                                                                                                                                |
-| --------------- | ------------------------------------------------------------ | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| 挂载点          | `WebRemoteControlDialog`（独立弹窗，上游唯一的远控入口形态） | 远控面板「IM 机器人」标签页 → 宿主层打开 `BotsDialog`    | CE 的 `RemoteControlPanel` 标签页共存是既定产品形态；不引入第二个伞名入口                                                           |
-| `onEnable` 语义 | （上游无此通道）                                             | 打开 BotsDialog + `status` 由 `enabledBotsCount` 承载    | 「同意后即可使用」要求同意动作落点是真实能力（建 bot/配渠道），不是空操作                                                           |
-| 弹窗状态位置    | 上游 `WebRemoteControlDialog` 顶层                           | `RemoteControlPanelHost` 同层（宿主）                    | 组件局部 state 会因 `TabsContent`/`DialogContent` 卸载而归零，形成「回到确认界面」闭环                                              |
-| `useServices`   | 上游组件直接用                                               | **沿用不改**（CE 既有 10+ 处同款）                       | 实测 `GitActionMenu`/`GitPane`/`command-center` 等 10+ 处直接 `const { xService } = useServices()`——这就是 CE 的 hooks 访问服务纪律 |
-| 遥测/验证码差异 | —                                                            | 搬运 `botDeliveryTarget` 时不携带 CE 的 captcha/遥测改动 | 两边 diff 只取 `botDeliveryTarget` 相关闭 hunks（见 §6）                                                                            |
-
-## 8. 不做（防范围溢出）
-
-- 不动入站面 `/bot/**`（BOT-INGRESS-SPEC 已落地，默认关闭 + 逐请求判定不变）。
-- 不搬 `WebRemoteControlDialog`（§4 决策 4）。
-- 不实现 dingding/discord/wecom 渠道（上游也只留位）。
-- 不新增令牌/凭据环境变量；secret 仍走 `ICredentialService`（`bot:<botId>:webhook-secret`）。
-- 不做 bot 命令白名单的 UI 编辑入口（上游注释明确暂不暴露，避免用户在 bot 可用前关掉关键命令）。
-
-## 9. 测试落点
-
-- B1/B2/B3：`packages/services/test/`（`automationRepo` 真实 sqlite + adapter 真实转发，不停在 safeParse 层——§5 B3 判据）。
-- 会话面：`packages/ui/test/botGroupConversationWiring.test.ts`（来源标签 SSR 姓名优先级、投递回执三态、准备态投影、结构接线）。
-- A1/A2：`packages/ui/test/remoteControlPanel.test.ts`（既有，通道注入后断言不回退）+ 新增 `botsDialogWiring.test.ts`（宿主注入通道 ⇒ 标签页出现 + onEnable 打开 BotsDialog）。
-- 搬运源码的逐字节核对：`cmp` 与上游（允许 oxfmt 差异与 §7 登记的本地适配）。
+- 在窄屏和桌面确认：没有机器人时只显示一个「新建机器人」，选择渠道不依赖左右位置。取消首次确认或关闭管理窗口后，焦点回到原操作按钮。
+- 管理：确认后能打开管理窗口；保存后可重新读取渠道、授权范围和启停状态。关闭最后一个机器人后徽标随刷新复原。扫码成功后收起二维码。
+- 微信：激活后收到指向本机回环地址的附件，机器人应拒绝下载，仍能回复用户。关闭服务后再清理隔离数据目录，不应有迟到的状态写入。
+- 飞书和 Lark：离线模拟组件加载失败、首连拒绝、断线恢复、重连耗尽和启动中停用。检查加载失败的提示不要求重新绑定，连接错误保留实际原因，退避前其他窗口能接管，取消后的迟到事件不改变状态。
+- 群回复：区分已验证引用、重名、失效授权和超长正文。投递回执与话题准备状态按会话隔离。
+- 定时任务：用隔离 SQLite 核实新任务无目标、旧地址不启用；在已绑定聊天中交错运行定时、立即运行和普通输入，验证排队、重连、失败、取消和重复终态均不导致自动外发或吞掉普通回复。派发期间暂停，再次到期不运行。

@@ -1,4 +1,4 @@
-// Modified by ZCode: 逐字节搬运自上游 aac47556；上游 import 路径别名 #src/bots/groupReply.js 按布局重写为 ./groupReply.js（local modification，仅路径重写）。
+// Modified by ZCode: 适配 zai-org/ZCode aac47556 的投递模块路径并声明投递与回执投影契约（Apache-2.0）。
 import { getUnavailableReplyFallback } from "./groupReply.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { BotGroupDelivery } from "@zcode/shared";
@@ -12,8 +12,14 @@ interface GroupDeliveryDependencies {
   delay?(milliseconds: number): Promise<void>;
 }
 
+export interface GroupResultDelivery {
+  (result: BotGroupDelivery, retry?: boolean): Promise<void>;
+  isInFlight(id: string): boolean;
+  project(result: BotGroupDelivery): BotGroupDelivery;
+}
+
 /** 只保存和发送已生成结果；不持有任务执行或输入队列。 */
-export function createGroupResultDelivery(deps: GroupDeliveryDependencies) {
+export function createGroupResultDelivery(deps: GroupDeliveryDependencies): GroupResultDelivery {
   const inFlight = new Map<string, Promise<void>>();
   const deliver = (result: BotGroupDelivery, retry = false): Promise<void> => {
     const existing = inFlight.get(result.id);

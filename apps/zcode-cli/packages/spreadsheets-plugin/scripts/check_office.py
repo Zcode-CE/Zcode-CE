@@ -6,20 +6,8 @@
 #            (deepseek-harness 0.1.7-alpha.2；0.1.6 起该文件未变)
 # Modified:  ZCode-CE —— 已与上游分叉；三份同名副本（documents/presentations/spreadsheets）
 #            必须逐字节相同，改一处就要同步三处
-# Local changes（追加式：只新增常量/类/函数，未改上游函数签名与语义，故上游更新可手工合并）:
-#   1) 成员白名单 XML_MEMBER_SUFFIXES + is_xml_member()：只把 .xml / .rels 当作结构成员
-#   2) 资源预算 MAX_MEMBER_BYTES(64MiB) / MAX_TOTAL_BYTES(256MiB) /
-#      MAX_MEMBER_ELEMENTS(2000000) / MAX_TOTAL_ELEMENTS(4000000) + class PackageBudget
-#      —— 修复无界解压（实测 2.09MB 的 ZIP 可解出 2GiB、子进程峰值 RSS 4116MiB）
-#   3) PARSE_CHUNK_BYTES(1MiB) 分块解析；失败也给出结构化错误而不是空 stdout
-#   4) 2026-09-23：except 列表补 LookupError（含子类 IndexError）。未知 encoding 的成员会让
-#      ET 抛 LookupError，而它不属于上面任何一类 → 逃逸成「退出码 1 + 空 stdout + 裸
-#      traceback」，正是第 3 条要消灭的形态（OFFICE-CHECKER-JS.md §5.4 记录了该缺陷）
-# 状态:      本文件是 **Node 主路径之外的保留实现**（技能正文只引用 check_office.mjs）。
-#            保留理由：① 作为 JS 重写的**行为基准**（对比测试与 fuzz 都以它为准）；
-#            ② docs/development/office-plugins.md §12 把 Python 定位为「用系统已装能力、缺则如实声明、不引导安装」。
-#            因此它必须与 .mjs **保持契约一致**：改一边要同时核对另一边。
-# 回归测试: apps/zcode-cli/packages/documents-plugin/test/checkOffice.test.mjs
+# Local changes: XML 部件过滤、解压和元素预算、分块解析、异常归一化、报告写入前核对文件身份。
+# Python 是 Node 校验器的可选对照实现，行为约定见 docs/development/office-plugins.md。
 # ---------------------------------------------------------------------------
 """Read-only OOXML checks and structural summaries; no rendering or formula evaluation.
 
@@ -39,7 +27,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import posixpath
+import stat
 import sys
 import zipfile
 import zlib
@@ -375,8 +365,9 @@ def main() -> int:
         parser.error("input must be .docx, .pptx, or .xlsx; converting the filename does not convert its contents")
     if args.count is not None and (args.count < 0 or args.input.suffix.lower() == ".docx"):
         parser.error("--count must be non-negative and applies only to slides or sheets")
-    if args.out is not None and args.out.resolve() == args.input.resolve():
-        parser.error("--out must differ from the input document")
+    alias_error = "--out must differ from the input document"
+    if args.out is not None and args.out.absolute() == args.input.absolute():
+        parser.error(alias_error)
     checks = []
     summary = {}
     try:
@@ -403,8 +394,19 @@ def main() -> int:
     output = json.dumps(report, ensure_ascii=True, indent=2) + "\n"
     if args.out is not None:
         try:
+            if args.input.exists() and args.out.exists() and args.input.samefile(args.out):
+                parser.error(alias_error)
             args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(output, encoding="utf-8")
+            # open("w") 会先截断硬链接指向的原件。打开后再次比较同一个描述符再写。
+            flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(args.out, flags), "w", encoding="utf-8") as report_file:
+                target = os.fstat(report_file.fileno())
+                if not stat.S_ISREG(target.st_mode):
+                    raise OSError("Report destination must be a regular file")
+                if args.input.exists() and os.path.samestat(args.input.stat(), target):
+                    parser.error(alias_error)
+                report_file.truncate(0)
+                report_file.write(output)
         except OSError as error:
             failed = True
             report["verdict"] = "fail"

@@ -1,7 +1,7 @@
 /* eslint-disable max-lines -- desktop runtime/env 解析需要集中维护 main/host/remote assets 的启动边界，拆分会扩大远程连接回归面。 */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve, win32 } from "node:path";
+import { join, resolve } from "node:path";
 import type { ConnectOptions } from "@zcode/server/remote";
 import { listSSHConfigAliasesFromLocalConfig } from "@zcode/services/node";
 import { DEV_HELPER_APP_NAME, HELPER_APP_NAME } from "@zcode/zcode-cua/broker/helperConstants";
@@ -25,12 +25,7 @@ import {
   type ZCodeRuntimeEnv,
 } from "@zcode/shared";
 import { resolvePlatformKeyForPackagedApp } from "../../scripts/target-platform.mjs";
-import {
-  getAppConfigDir,
-  getDataBaseDir,
-  ZCODE_CUA_BUNDLED_HELPER_APP_PATH_ENV,
-  ZCODE_WINDOWS_APP_INSTALL_DIR_ENV,
-} from "@zcode/services/node";
+import { getDataBaseDir, ZCODE_CUA_BUNDLED_HELPER_APP_PATH_ENV } from "@zcode/services/node";
 import { normalizeRemoteAssetCdnBaseUrl } from "@zcode/shared";
 import type { ResolveRemoteCdnOptions } from "./remoteCdn.js";
 import { resolveRemoteCdnBaseUrlsWithOverrides } from "./remoteCdnOverrides.js";
@@ -89,9 +84,6 @@ export const runtimeSessionDataPath =
 // 导致 Electron 已启动但 WebDriver session 一直创建失败。测试态打开该开关后保留 Chromedriver 的目录。
 export const hostModulePath = join(import.meta.dirname, "../host/index.js");
 export const schedulerModulePath = join(import.meta.dirname, "../scheduler/index.js");
-export function getCredentialsDir() {
-  return getAppConfigDir();
-}
 
 export type RemoteAssetDirs = Pick<
   ConnectOptions,
@@ -457,28 +449,6 @@ function resolveHostProcessBinaryEnv(
   return undefined;
 }
 
-function resolveWindowsAppInstallDirForDataBaseDirGuard(
-  options: {
-    platform?: NodeJS.Platform | string;
-    isPackaged?: boolean;
-    resourcesPath?: string;
-  } = {},
-): string | undefined {
-  const platform = options.platform ?? process.platform;
-  const packaged = options.isPackaged ?? isElectronAppPackaged();
-  const resourcesPath = options.resourcesPath ?? process.resourcesPath;
-  if (platform !== "win32" || !packaged) {
-    return undefined;
-  }
-
-  const trimmedResourcesPath = resourcesPath?.trim();
-  if (!trimmedResourcesPath) {
-    return undefined;
-  }
-
-  return win32.dirname(trimmedResourcesPath);
-}
-
 /**
  * Dynamic Workflow 灰度的本地覆盖按构建档位分三层
  *
@@ -542,7 +512,6 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
               DEV_HELPER_APP_NAME,
             )
           : undefined;
-  const windowsAppInstallDir = resolveWindowsAppInstallDirForDataBaseDirGuard();
   // 遥测移除（P1）：这里原有 readZCodeAgentTelemetryEnv(rawInheritedEnv) 采集 OTLP 端点/鉴权
   // 与身份变量，再剔除可伪造的 ZCODE_TELEMETRY_* 字段后定向传给 Host（见下方 return）。
   // 该链路已整体删除；这些变量现在由 sanitizeZCodeRuntimeEnv 直接拒绝进入子进程 env。
@@ -582,7 +551,6 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
     // 这里从 main 进程显式下发，agent 子进程继承 host env 后即可稳定写入请求 header。
     [ZCODE_APP_VERSION_ENV]: ZCODE_VERSION,
     ...(dataBaseDir !== homedir() ? { ZCODE_DATA_BASE_DIR: dataBaseDir } : {}),
-    ...(windowsAppInstallDir ? { [ZCODE_WINDOWS_APP_INSTALL_DIR_ENV]: windowsAppInstallDir } : {}),
     ...(bundledCuaHelperAppPath
       ? { [ZCODE_CUA_BUNDLED_HELPER_APP_PATH_ENV]: bundledCuaHelperAppPath }
       : {}),

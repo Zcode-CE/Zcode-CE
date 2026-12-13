@@ -2,12 +2,8 @@ node_modules/
 dist/
 # 私有工作区（.local/README.md 有目录契约）：过程记录、证据、原始产物，不入库
 /.local/
-# zcode-server-cli 发行包 staging 输出，本地组装产物不入库。
+# 发行包暂存目录与生成的类型声明。
 dist-release/
-# node-repl-host 的 tsc 声明产物目录（tsconfig outDir + emitDeclarationOnly），不是源码：
-# 该包 package.json 无 types/files 字段、exports 全指 ./src/*.ts，没有任何消费方读它。
-# 此前漏了这条，16 个 d.ts 被跟踪，每次构建后都产生噪声 diff（见提交 28ab20e）。
-# 与 dist/ 同样写成无斜杠 pattern，任意层级都生效。
 dist-types/
 # macOS CI 按架构隔离 electron-builder 输出目录，这些仍是构建产物。
 packages/desktop/dist-*/
@@ -15,16 +11,16 @@ out/
 prebuilds/
 bundled-resources/
 mock-cdn/
-packages/desktop/bundled-resources/
 packages/desktop/bundled-agents/
 packages/desktop/bundled-tools/
-packages/desktop/mock-cdn/
 *.tsbuildinfo
 .DS_Store
 coverage/
 .env.local
 .env.*.local
 .env
+/.zcode-docker/
+/tokens.txt
 .VSCodeCounter
 .idea/
 .zed/
@@ -43,9 +39,8 @@ packages/stream-animate/dist-server/
 packages/stream-animate/.stream-animate-data/
 .codegraph
 .mimosa/
-# 集成分支曾混入 node-gyp 构建产物与 .playwright-mcp 临时快照；
-# 入库由 scripts/ci/ci-repo-hygiene.mjs 在 CI 第一站拒绝，这里让本地 git add 也忽略它们。
 .playwright-mcp/
+# node-gyp 产物，包含嵌套包的 build 目录。
 *.o
 .deps/
 obj.target/
@@ -53,11 +48,6 @@ config.gypi
 gyp-mac-tool
 *.target.mk
 binding.Makefile
-# 这两条原来写成 build/Makefile、build/Release/*.node，含中间斜杠的 pattern
-# 只相对 .gitignore 所在目录（仓库根）生效，匹配不到 packages/ax-macos/build/ 下的产物；
-# 而 ci-repo-hygiene.mjs 的 denylist 用的是 (^|/)build/... 任意层级匹配。
-# 宽严不一致时无斜杠 pattern 能拦住的产物会被 git add -A 重新扫进索引。
-# 加 **/ 让忽略范围与门禁范围对齐。
 **/build/Makefile
 **/build/Release/*.node
 

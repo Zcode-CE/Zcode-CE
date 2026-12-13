@@ -36,6 +36,7 @@ import {
   TEST_SAFE_FLAGS,
   TPUT_SAFE_FLAGS,
   TREE_SAFE_FLAGS,
+  UNIQ_SAFE_FLAGS,
   WC_SAFE_FLAGS,
   XARGS_SAFE_FLAGS,
 } from "./bash-readonly-policy-flags.js";
@@ -141,7 +142,8 @@ export const READONLY_COMMAND_POLICIES = new Map<string, BashReadonlyCommandPoli
   ["tr", { allowAnyArgs: true }],
   ["tree", { safeFlags: TREE_SAFE_FLAGS }],
   ["true", { commandOnly: true }],
-  ["uniq", { allowAnyArgs: true }],
+  // Modified by ZCode: 按上游 82a618d4 收紧 uniq；输出操作数由写入检查识别。
+  ["uniq", { safeFlags: UNIQ_SAFE_FLAGS }],
   ["uname", { allowAnyArgs: true }],
   ["wc", { safeFlags: WC_SAFE_FLAGS }],
   ["which", { allowAnyArgs: true }],

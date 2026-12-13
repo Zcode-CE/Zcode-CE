@@ -7,7 +7,7 @@ import {
   isPotentialVerticalScrollContainer,
   scrollGroupedTaskVirtualizerToOffset,
 } from "@/workspace-grouped-tasks/virtualized-scroll.js";
-import type { TaskGroupMenuItem } from "@/workspace-grouped-tasks/types.js";
+import type { SelectGroupedTask, TaskGroupMenuItem } from "@/workspace-grouped-tasks/types.js";
 
 const GROUPED_TASK_ROW_ESTIMATE_PX = 32;
 const GROUPED_TASK_VIRTUALIZATION_THRESHOLD = 80;
@@ -67,7 +67,7 @@ export function VirtualizedGroupedTaskList({
   activeTaskId: string | null;
   getTaskRemoteSessionId: (task: ZCodeTaskMeta) => string | undefined;
   getTaskWorkspaceLabel: (task: ZCodeTaskMeta) => string;
-  onSelectTask: (workspacePath: string, taskId: string, workspaceIdentity?: string) => void;
+  onSelectTask: SelectGroupedTask;
   onCloseTask: (task: ZCodeTaskMeta) => void;
   onOpenFileTree?: (task: ZCodeTaskMeta) => void;
   onMoveTaskToGroup: (task: ZCodeTaskMeta, groupId: string | null) => void;

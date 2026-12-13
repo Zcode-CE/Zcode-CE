@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import { useState } from "react";
 import { Settings, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button.js";
@@ -5,8 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 
 /**
- * 地址栏左侧的站点设置入口（spec：docs/browser-use/2026-10-08-embedded-browser-permission-governance-spec.md
- * 「站点权限设置标签页」）。恒为滑杆图标、不随权限请求变化；点击弹出站点信息气泡，
+ * 地址栏左侧的站点设置入口。恒为滑杆图标、不随权限请求变化；点击弹出站点信息气泡，
  * 唯一操作「权限设置」进入独立设置标签页。URL 聚焦编辑时由地址栏隐藏本入口，
  * 不结算任何待处理权限申请。
  */

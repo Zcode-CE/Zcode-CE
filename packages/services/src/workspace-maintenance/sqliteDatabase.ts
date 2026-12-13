@@ -1,4 +1,6 @@
 import { createRequire } from "node:module";
+import { isZCodeFileLockTimeoutError } from "@zcode/shared";
+import { acquireFileLock } from "@zcode/shared/node";
 import { getTasksIndexDatabasePath } from "#src/paths.js";
 import type {
   WorkspaceDatabaseCategoryId,
@@ -74,6 +76,15 @@ export function createSqliteWorkspaceMaintenancePort(params?: {
     ).map((row) => row.groupId);
 
   return {
+    async acquirePurgeLock() {
+      // 桌面窗口分属不同 Host 进程；互斥范围必须跟随库，而不是某个 service 实例。
+      try {
+        return await acquireFileLock(`${path}.purge`, [], 100, 8_000);
+      } catch (error) {
+        if (isZCodeFileLockTimeoutError(error)) throw new Error("workspace_purge_in_progress");
+        throw error;
+      }
+    },
     async measure(category, workspaceKey) {
       return count(
         `SELECT COUNT(*) AS count FROM ${TABLE_BY_CATEGORY[category]} WHERE workspace_key = ?`,
@@ -81,9 +92,21 @@ export function createSqliteWorkspaceMaintenancePort(params?: {
       );
     },
     async purge(category, workspaceKey) {
-      return transaction(() =>
-        run(`DELETE FROM ${TABLE_BY_CATEGORY[category]} WHERE workspace_key = ?`, workspaceKey),
-      );
+      return transaction(() => {
+        if (category === "tasks") {
+          // 与 TaskIndexRepo 的任务排序键一致。先清引用再删行，否则失去任务 ID 映射。
+          db.prepare(
+            `DELETE FROM task_group_view_node_orders WHERE node_type = 'task' AND
+              (node_key = ? OR node_key IN (
+                SELECT json_array(workspace_key, task_id) FROM tasks WHERE workspace_key = ?
+              ))`,
+          ).run(workspaceKey, workspaceKey);
+        }
+        return run(
+          `DELETE FROM ${TABLE_BY_CATEGORY[category]} WHERE workspace_key = ?`,
+          workspaceKey,
+        );
+      });
     },
     async measureEmptyTaskGroups(workspaceKey) {
       const members = count(
@@ -102,12 +125,11 @@ export function createSqliteWorkspaceMaintenancePort(params?: {
         );
         for (const groupId of groupIds) {
           changes += run("DELETE FROM task_groups WHERE group_id = ?", groupId);
-          // 组的排序记录按 (node_type, node_key) 存；节点键与组 id 不一定同形，两种形状都清。
-          for (const nodeKey of [groupId, `group:${groupId}`]) {
-            changes += db
-              .prepare("DELETE FROM task_group_view_node_orders WHERE node_key = ?")
-              .run(nodeKey).changes as number;
-          }
+          // 分组排序键就是 group_id，不能误删同名的其它类型节点。
+          run(
+            "DELETE FROM task_group_view_node_orders WHERE node_type = 'group' AND node_key = ?",
+            groupId,
+          );
         }
         return changes;
       });

@@ -15,32 +15,22 @@ import { installScriptSource } from "../zcode-distribution/installer.mjs";
 const REAL = "https://cdn.example.com/zcode/";
 const PLACEHOLDER = "https://zcode-dist.invalid/zcode/";
 
-test("未传占位基址时，install.sh 不含任何占位内容", () => {
-  const source = installScriptSource(REAL);
-  assert.ok(source.includes(`BASE_URL="\${ZCODE_DIST_BASE_URL:-${REAL}}"`));
-  assert.ok(!source.includes("PLACEHOLDER_BASE_URL"), "占位变量泄漏进正常 install.sh");
-  assert.ok(!source.includes("zcode-dist.invalid"));
-  assert.ok(!source.includes("was generated without a real download base URL"));
+test("使用真实基址时，无论是否配置占位基址，install.sh 都不含占位内容", () => {
+  for (const options of [undefined, { placeholderBaseUrl: PLACEHOLDER }]) {
+    const source = installScriptSource(REAL, options);
+    assert.ok(source.includes(`BASE_URL="\${ZCODE_DIST_BASE_URL:-${REAL}}"`));
+    assert.ok(!source.includes("PLACEHOLDER_BASE_URL"), "占位变量泄漏进正常 install.sh");
+    assert.ok(!source.includes("zcode-dist.invalid"));
+    assert.ok(!source.includes("was generated without a real download base URL"));
+  }
 });
 
-test("传了占位基址但实际用的是真实基址时，不产出占位内容", () => {
-  const source = installScriptSource(REAL, { placeholderBaseUrl: PLACEHOLDER });
-  assert.ok(!source.includes("PLACEHOLDER_BASE_URL"));
-  assert.ok(!source.includes("zcode-dist.invalid"));
-});
-
-test("使用占位基址时，install.sh 显式告警且基址就是占位值", () => {
+test("使用占位基址时，install.sh 显式告警且允许运行期覆盖基址", () => {
   const source = installScriptSource(PLACEHOLDER, { placeholderBaseUrl: PLACEHOLDER });
+  // 占位地址必须是环境变量的默认值，不能硬编码成不可覆盖的地址。
   assert.ok(source.includes(`BASE_URL="\${ZCODE_DIST_BASE_URL:-${PLACEHOLDER}}"`));
   assert.ok(source.includes(`PLACEHOLDER_BASE_URL="${PLACEHOLDER}"`));
   assert.ok(source.includes("was generated without a real download base URL"));
   // 告警必须打到 stderr（>&2），否则会被脚本正常输出吞掉。
   assert.ok(source.includes('Set ZCODE_DIST_BASE_URL to your hosting URL." >&2'));
-});
-
-test("运行期仍可用 ZCODE_DIST_BASE_URL 覆盖占位基址", () => {
-  const source = installScriptSource(PLACEHOLDER, { placeholderBaseUrl: PLACEHOLDER });
-  // 第一行赋值必须保留 ${ZCODE_DIST_BASE_URL:-...} 形态：
-  // 去掉它等于把占位地址变成硬编码，用户无法覆盖。
-  assert.ok(source.includes('BASE_URL="${ZCODE_DIST_BASE_URL:-'));
 });

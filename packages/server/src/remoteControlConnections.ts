@@ -4,12 +4,7 @@ import type { RemoteControlConnection, RemoteControlConnectionRole } from "@zcod
 /**
  * 连接登记表 —— 「谁连着」的唯一真相源（spec §3.4 / §6.4）。
  *
- * 为什么需要它：修改前本服务没有任何连接面事实源。`/ws` 用 `@hono/node-ws` 的
- * `upgradeWebSocket` 注册，升级成功后不登记对端，于是「已连设备清单 / 断开某人」
- * 这两件事在服务端没有数据可依。当时 http.ts 里唯一的 Map 只服务于并发上限计数，
- * 而且它存的 role/peer/authenticated/startedAt 四个字段没有任何读取点（只读 `.size`）。
- *
- * 唯一所有者与三条写入路径（这是本模块存在的核心理由，不要在别处再建第二份状态）：
+ * 连接清单和并发上限共用这份登记：
  * - 建立：`setupChannelServer` 在 WS 升级成功后调用 `register`，拿回 id；
  * - 断开：连接自身的 close 事件调用 `unregister`（幂等）；
  * - 撤销：`revoke` / `revokeAll` 先摘除条目、再关闭底层通道。
@@ -22,14 +17,6 @@ import type { RemoteControlConnection, RemoteControlConnectionRole } from "@zcod
  * 不外泄凭据：`snapshot()` 只投影 spec §6.4 列出的字段，不含令牌，
  * 也不含任何可反推令牌的信息 —— 本模块从头到尾不接触令牌。
  */
-
-/**
- * 撤销连接时用的关闭码。
- *
- * 取 RFC 6455 的私有区间（4000-4999），让客户端能把「被操作者撤销」与
- * 「网络断开 / 服务重启」区分开：前者不该触发无限重连。
- */
-export const REMOTE_CONTROL_REVOKED_CLOSE_CODE = 4001;
 
 export interface RemoteControlConnectionInput {
   /** 解析后的对端地址（可信代理口径，与限流和审计同一口径）。 */

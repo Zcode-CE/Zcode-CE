@@ -8,11 +8,77 @@
  * 运行:cd packages/desktop && node --import tsx --test test/startupWorkspaceWarmup.test.ts
  */
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { appSettingsSchema, appSettingsPatchSchema } from "@zcode/shared";
 import test from "node:test";
 import {
   STARTUP_AGENT_WARMUP_LIMIT,
   resolveStartupAgentWarmupTargets,
+  resolveStartupWindowBootstrap,
 } from "../src/main/startupWorkspace.js";
+
+const remote = {
+  kind: "remote",
+  workspacePath: "/project",
+  target: { kind: "docker", container: "test" },
+  lastOpenedAt: 2,
+  lastConnectionStatus: "connected",
+};
+
+test("显式空标签不重开旧目录；关闭的远端仅可手动重连，损坏条目单独剔除", () => {
+  const bad = { ...remote, target: { kind: "docker" } };
+  const settings = appSettingsSchema.parse({
+    lastOpenTabs: ["/stale"],
+    lastWorkspaceSession: [],
+    closedRemoteWorkspaceSessions: [bad, remote],
+  });
+  assert.deepEqual(settings.lastWorkspaceSession, []);
+  assert.deepEqual(settings.closedRemoteWorkspaceSessions, [remote]);
+  assert.deepEqual(
+    appSettingsSchema
+      .parse({ lastOpenTabs: ["/old"] })
+      .lastWorkspaceSession.map((e) => e.workspacePath),
+    ["/old"],
+  );
+  assert.deepEqual(
+    appSettingsSchema.parse({ lastWorkspaceSession: [bad] }).lastWorkspaceSession,
+    [],
+  );
+  const shifted = appSettingsSchema.parse({
+    lastWorkspaceSession: [bad, remote, { kind: "local", workspacePath: "/active" }],
+    lastActiveTabIndex: 2,
+    closedRemoteWorkspaceSessions: null,
+  });
+  assert.equal(shifted.lastActiveTabIndex, 1);
+  assert.equal(shifted.lastWorkspaceSession[shifted.lastActiveTabIndex]?.workspacePath, "/active");
+  assert.equal(
+    appSettingsPatchSchema.safeParse({ closedRemoteWorkspaceSessions: [bad] }).success,
+    false,
+  );
+});
+
+test("远端处于焦点时也检查真正要预热的本地主目录，不改为附加目录", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "warmup-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const settingsFile = join(home, "settings.json");
+  const workspacePath = join(home, "missing");
+  await writeFile(
+    settingsFile,
+    JSON.stringify({
+      lastWorkspaceSession: [remote, { kind: "local", workspacePath }],
+      lastActiveTabIndex: 0,
+      recentProjects: [home],
+    }),
+  );
+  const startup = await resolveStartupWindowBootstrap({
+    settingsFile,
+    conversationWorkspaceDir: join(home, "conversations"),
+  });
+  assert.equal(startup.unavailableWorkspacePath, workspacePath);
+  assert.deepEqual(startup.agentWarmupTargets, [{ workspacePath }]);
+});
 
 test("STARTUP_AGENT_WARMUP_LIMIT 收敛为 1(只预热 active workspace)", () => {
   assert.equal(STARTUP_AGENT_WARMUP_LIMIT, 1);

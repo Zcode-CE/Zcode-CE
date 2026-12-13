@@ -11,23 +11,35 @@ export async function readThirdPartyNotices(root = repositoryRoot) {
   return readFile(resolve(root, noticesFileName));
 }
 
-export async function readVerifiedNotices(root = repositoryRoot, { requireComplete = false } = {}) {
+export async function verifyThirdPartyInventory(
+  root = repositoryRoot,
+  { requireComplete = false } = {},
+) {
   const manifest = JSON.parse(await readFile(resolve(root, "third-party/inventory.json"), "utf8"));
   if (manifest.schemaVersion !== 1) throw new Error("Unsupported third-party inventory");
   const bytes = await readThirdPartyNotices(root);
   if (hash(bytes) !== manifest.noticesSha256)
     throw new Error("Third-party notices changed; regenerate the inventory");
+  const drifted = [];
   for (const [file, expected] of Object.entries(manifest.inputs)) {
-    // 工作区文本允许 Windows checkout 的 CRLF；原始许可和发行声明另用字节哈希校验。
-    if (hash((await readFile(resolve(root, file), "utf8")).replaceAll("\r\n", "\n")) !== expected) {
-      throw new Error(`Third-party input changed: ${file}. Run node scripts/licenses.mjs notices`);
+    // 工作区文本允许 Windows checkout 的 CRLF；发行声明按原始字节校验。
+    try {
+      const text = await readFile(resolve(root, file), "utf8");
+      if (hash(text.replaceAll("\r\n", "\n")) !== expected) drifted.push(file);
+    } catch (error) {
+      // 删除或移动已登记文件也会让清单失效，不能只比较仍在磁盘上的输入。
+      if (error.code !== "ENOENT") throw error;
+      drifted.push(file);
     }
+  }
+  if (drifted.length) {
+    throw new Error(
+      `Third-party inputs changed or missing:\n${drifted.join("\n")}\nRun pnpm licenses:notices`,
+    );
   }
   if (requireComplete && !Array.isArray(manifest.reviewRequired))
     throw new Error("Missing material review inventory; regenerate third-party notices");
   if (requireComplete && manifest.reviewRequired.length) {
-    // 非阻断的书面限制要一并报出来：门禁变绿只说明"发布者已发布的声明不再被当作缺失"，
-    // 不说明材料齐全。详见 third-party/README.md。
     const documented = manifest.documentedLimitations?.length
       ? `\n\nNon-blocking documented limitations: ${manifest.documentedLimitations.length} item(s) recorded as "publisher-declared SPDX identifier + standard licence text + recorded provenance". They are not blocking, but they do not mean the material is complete; see third-party/README.md.`
       : "";
@@ -35,7 +47,7 @@ export async function readVerifiedNotices(root = repositoryRoot, { requireComple
       `Unresolved third-party material obligations:\n${manifest.reviewRequired.map((item) => `${item.id}: ${item.reason}`).join("\n")}${documented}`,
     );
   }
-  return bytes;
+  return manifest;
 }
 
 export async function stageThirdPartyNotices(directory, root = repositoryRoot) {

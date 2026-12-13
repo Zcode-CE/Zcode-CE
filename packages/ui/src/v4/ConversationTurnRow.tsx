@@ -1,8 +1,9 @@
-import type {
-  AttachmentRef,
-  CommandAck,
-  ConversationRow,
-  ConversationRowTarget,
+import {
+  isLocalToolCallRow,
+  type AttachmentRef,
+  type CommandAck,
+  type ConversationRow,
+  type ConversationRowTarget,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { AssistantPreviewCard } from "@/lib/assistantPreviewCards.js";
 import type { AssistantCodeCommentCard } from "@/lib/assistantCodeComment.js";
@@ -91,7 +92,7 @@ export function resolveAssistantCopyText(unit: ConversationTurnRenderUnit): stri
       : [unit.latestAssistantTextRow.text];
   const includedSegments = new Set(segments);
   for (const row of unit.assistantWorkRows) {
-    if (row.kind !== "toolCall" || row.toolName !== "ExitPlanMode") continue;
+    if (!isLocalToolCallRow(row) || row.toolName !== "ExitPlanMode") continue;
     const markdown = extractPlanToolCallContent(toolCallRowToLegacyNode(row).toolCall, "").markdown;
     if (!markdown || includedSegments.has(markdown)) continue;
     // 产品边界：assistant 复制代表本轮完整可见回答。计划正文来自原位结构化 tool row，

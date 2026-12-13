@@ -33,6 +33,7 @@ import { formatGroupedTaskHoverChangeParts } from "@/workspace-grouped-tasks/tas
 import {
   TASK_GROUP_ROW_CLASS,
   TASK_GROUP_ROW_LINE_CLASS,
+  type SelectGroupedTask,
   type TaskGroupMenuItem,
 } from "@/workspace-grouped-tasks/types.js";
 import { TaskWorkflowRunLines } from "@/components/workflow-run-line/TaskWorkflowRunLines.js";
@@ -71,7 +72,7 @@ function GroupedTaskRowComponent({
   activeWorkspaceIdentity?: string;
   activeTaskId: string | null;
   workspaceLabel: string;
-  onSelectTask: (workspacePath: string, taskId: string, workspaceIdentity?: string) => void;
+  onSelectTask: SelectGroupedTask;
   onCloseTask: (task: ZCodeTaskMeta) => void;
   onOpenFileTree?: (task: ZCodeTaskMeta) => void;
   onMoveTaskToGroup: (task: ZCodeTaskMeta, groupId: string | null) => void;
@@ -263,7 +264,7 @@ function GroupedTaskRowComponent({
     loadTaskPaths: contextMenuOpen,
   });
   const handleSelect = () => {
-    onSelectTask(task.workspacePath, task.taskId, task.workspaceIdentity);
+    onSelectTask(task.workspacePath, task.taskId, task.workspaceIdentity, task.unreadAt);
   };
   const handleCloseTask = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();

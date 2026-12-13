@@ -145,7 +145,7 @@ export function GeneralSectionContent({
   zcodeInteractionBehavior: ZCodeInteractionBehavior;
   askUserQuestionAutoResolutionEnabled?: boolean;
   modelIoFullRetentionEnabled?: boolean;
-  onDataBaseDirChange: (dir: string) => Promise<void>;
+  onDataBaseDirChange?: (dir: string) => Promise<void>;
   onSelectDataBaseDir: () => Promise<string | null>;
   onTerminalInheritSystemProfileChange: (enabled: boolean) => Promise<void>;
   onTerminalFontFamilyChange: (fontFamily: string) => Promise<void>;
@@ -854,22 +854,25 @@ export function GeneralSectionContent({
         />
       </SettingsGroupCard>
 
-      <SettingsGroupCard>
-        <SettingsRow
-          label={intl.formatMessage({ id: "settings.dataBaseDir" })}
-          description={intl.formatMessage({
-            id: "settings.dataBaseDirDescription",
-          })}
-          control={
-            <DataBaseDirControl
-              dataBaseDir={dataBaseDir}
-              defaultHomeDir={defaultHomeDir}
-              onDataBaseDirChange={onDataBaseDirChange}
-              onSelectDataBaseDir={onSelectDataBaseDir}
-            />
-          }
-        />
-      </SettingsGroupCard>
+      {isDesktop && onDataBaseDirChange ? (
+        <SettingsGroupCard>
+          <SettingsRow
+            label={intl.formatMessage({ id: "settings.dataBaseDir" })}
+            controlLayout="wide"
+            description={intl.formatMessage({
+              id: "settings.dataBaseDirDescription",
+            })}
+            control={
+              <DataBaseDirControl
+                dataBaseDir={dataBaseDir}
+                defaultHomeDir={defaultHomeDir}
+                onDataBaseDirChange={onDataBaseDirChange}
+                onSelectDataBaseDir={onSelectDataBaseDir}
+              />
+            }
+          />
+        </SettingsGroupCard>
+      ) : null}
 
       <SettingsGroupCard>
         <SettingsRow

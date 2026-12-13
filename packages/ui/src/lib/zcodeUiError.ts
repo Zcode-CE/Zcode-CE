@@ -1,6 +1,5 @@
 import type { ZCodeError, ZCodeTaskMeta, TraceId } from "@zcode/shared";
 import { errorAttributionSchema, type ErrorAttribution } from "@zcode/shared/zcode-protocol-v4";
-import { resolveRequestVerificationBusinessCode } from "@/lib/providerBusinessError.js";
 
 export interface ZCodeUiError extends ZCodeError {
   attribution?: ErrorAttribution;
@@ -234,10 +233,6 @@ export function normalizeZCodeUiError(
     ["data", "zcode", "error", "underlyingErrorDetail"],
   ]);
   const providerCodeFromDetail = detailFromError?.match(/provider_code=([0-9]+)/)?.[1];
-  const verificationRejectedCode = resolveRequestVerificationBusinessCode(
-    codeFromError ?? providerCodeFromDetail,
-    primaryMessage,
-  );
   const traceIdFromError = readFirstStringFromPaths(error, [
     ["traceId"],
     ["data", "traceId"],
@@ -253,15 +248,11 @@ export function normalizeZCodeUiError(
   const attribution = readFirstAttributionFromPaths(error);
 
   return {
-    // 部分上游错误外层 code 只是 PROVIDER_BUSINESS_ERROR，
-    // 真实 GLM / zcode-plan 业务码只保存在 detail 的 provider_code=xxxx。
-    // 业务码需要进入统一错误分类层，否则 ChatView quota 横幅无法命中。
+    // 明确的验证码拒绝不能被旧详情覆盖；其他包装错误优先还原 detail 里的供应商业务码。
     code:
-      verificationRejectedCode ??
-      providerCodeFromDetail ??
-      codeFromError ??
-      options.fallbackCode ??
-      "UNKNOWN",
+      codeFromError === "3007"
+        ? codeFromError
+        : (providerCodeFromDetail ?? codeFromError ?? options.fallbackCode ?? "UNKNOWN"),
     message: primaryMessage,
     detail: detailMessage,
     ...(underlyingErrorMessage ? { underlyingErrorMessage } : {}),

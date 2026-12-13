@@ -1,4 +1,4 @@
-# Maintainer contract: docs/skills/feature-boundary-graph.md
+# Maintenance: ../SKILL.md, "Maintain The Seed Graph".
 # Search aliases and IDs first; read only the relevant nodes and one-hop relationships.
 schemaVersion: 1
 graphId: zcode-feature-relationships
@@ -205,8 +205,8 @@ nodes:
     codeSeeds:
       - file: packages/ui/src/lib/remoteWorkspaceHistory.ts
         symbol: buildRemoteWorkspaceIdentity
-      - file: packages/services/src/zcode-agent/zcodeAgentConnectionScope.ts
-        symbol: workspaceKey
+      - file: packages/shared/src/task-realtime-core.ts
+        symbol: resolveWorkspaceKey
   - id: service.workspace-identity-builder
     kind: service
     label: Remote workspace identity builder
@@ -219,8 +219,8 @@ nodes:
     codeSeeds:
       - file: packages/ui/src/lib/remoteWorkspaceHistory.ts
         symbol: buildWorkspaceSessionKey
-      - file: packages/services/src/session/taskIndexRepo.ts
-        symbol: workspaceKey
+      - file: packages/shared/src/task-realtime-core.ts
+        symbol: resolveWorkspaceKey
     invariants:
       - Use workspaceIdentity?.trim() || workspacePath for isolation; workspacePath remains the execution
         and display path.
@@ -242,7 +242,7 @@ nodes:
     codeSeeds:
       - file: packages/shared/src/zcode-protocol-v4/core.ts
         symbol: DELIVERY_PROFILES
-      - file: packages/services/src/zcode-agent/zcodeAgentConnectionScope.ts
+      - file: packages/services/src/zcode-agent/zcodeAgentConnectionRoutes.ts
         symbol: ZCodeAgentV4ClientMode
   - id: boundary.web-remote-replayable
     kind: delivery-boundary
@@ -250,7 +250,7 @@ nodes:
     codeSeeds:
       - file: packages/shared/src/zcode-protocol-v4/core.ts
         symbol: DELIVERY_PROFILES
-      - file: packages/services/src/zcode-agent/zcodeAgentConnectionScope.ts
+      - file: packages/services/src/zcode-agent/zcodeAgentConnectionRoutes.ts
         symbol: ZCodeAgentV4ClientMode
   - id: capability.composer-trigger-routing
     kind: capability

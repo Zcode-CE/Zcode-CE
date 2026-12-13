@@ -51,6 +51,32 @@ ZCode-CE 移除了官方发行版中的遥测与监控组件。判断方式不�
 文件内**只保留 `deviceMid`**；官方版曾写入的 `lastDailyActiveDate` 等日活上报字段已随
 `telemetryCore.ts` 一并删除，本版不再读写。
 
+### 协议 CLI 异常如何排查
+
+桌面端查应用数据目录下 `logs/YYYY-MM-DD.log` 的 `ZCode agent process exited unexpectedly`。
+按进程号和运行实例关联启动记录。它和 Electron 的 `crash/archive` 是两条独立路径：前者沿用
+[应用日志目录](../operations/data-layout.md)与清理策略，不额外写崩溃文件，也不自动提交反馈。
+
+```text
+CLI 首次致命异常 → stderr 单行 v1 诊断 + 旧 Host 可读尾部 → CLI 有界关闭
+Host 中的进程管理器 → 等该子进程的 stderr 收尾 → 非预期退出写一次 error
+                    → Host 普通日志 → Main 日志中继 → 当天应用日志
+进程注册独立于诊断：spawn 登记资源管理器，exit 按 PID 注销
+```
+
+- `--unhandled-rejections=strict` 触发的两次通知只记一次拒绝。诊断出口损坏不能阻止关闭。
+  stderr 不依赖 stdout 握手；不改变桌面或手机的会话投递、恢复与重启。
+- 进程管理器按启动时的子进程归属诊断，不按当前工作区重新匹配。日志保留异常种类、错误 ID、
+  可用的错误类型和首个源码位置（文件名、行列），不复制原始 JSON、异常正文或调用栈。
+  损坏、超限或未知版本的诊断行不作为普通文本输出。没有有效帧时仍可用旧版可读标记、
+  脱敏且有界的 stderr 尾部、退出码或信号定位。强杀前未写入管道的内容不保证可见。
+- 主动关闭与看门狗回收只记录退出原因，不输出异常尾部。启动失败记录错误码，不把命令参数
+  和异常栈送入日志。Host 不为就绪、启动失败或异常另发专用 IPC，也不在退出通知中附带诊断。
+  Main 优先采用结构化日志，不重复落盘 Host 的标准流副本。
+
+验收：用真实子进程触发未捕获异常、strict 拒绝和主动 EOF 关闭；从隔离的当天日志核对
+异常只出现一次、保留定位信息、无原始栈和测试凭据，且主动关闭没有崩溃记录。
+
 ## 验证
 
 分四层，任一层命中都说明移除不完整。以下命令均从仓库根目录执行。
@@ -62,13 +88,7 @@ grep -rn 'ZCODE_TELEMETRY_ENABLED\|ZCODE_TELEMETRY_REPORT_ENDPOINT\|ZCODE_ARMS_R
   --include='*.ts' --include='*.tsx' packages/*/src apps/*/packages/*/src
 ```
 
-**预期结果**：只在注释里命中 3 行，无任何可执行引用。
-
-```
-packages/desktop/src/main/index.ts:2145:  // 「ZCODE_TELEMETRY_ENABLED && ZCODE_ARMS_RUM_ENDPOINT」下的 stability / resource / network
-packages/shared/src/env.ts:45:// 遥测已全部移除（P1）：ZCODE_TELEMETRY_ENABLED / ZCODE_TELEMETRY_REPORT_ENDPOINT /
-packages/shared/src/env.ts:46:// ZCODE_ARMS_RUM_ENDPOINT / mapZCodeEnvToArmsRumEnv / ArmsRumEnv 均已删除。
-```
+**预期结果**：只在注释里命中，无任何可执行引用。
 
 这三个常量本身已不存在于 `packages/shared/src/env.ts`，该文件现在只导出产品身份与环境判定。
 
@@ -185,7 +205,7 @@ zcode.z.ai
 | 位置                                                                  | 说明                                                                                                    |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | `packages/shared/src/processResourceTelemetry.ts`                     | 仍导出事件名与属性键表。其中 `PROCESS_RESOURCE_CLI_LANES` 被 `validation.ts` 消费，其余常量仅模块内自用 |
-| `packages/shared/src/validation.ts` 的 `armsCustomEventPayloadSchema` | 定义仍在，但未从 `index.ts` 再导出，也无消费方                                                          |
+| `packages/shared/src/validation.ts` 的 `armsCustomEventPayloadSchema` | 随校验模块从 `index.ts` 导出，校验定义本身不发送事件                                                    |
 | 多处源码注释                                                          | 形如「遥测移除（P1）：…」，记录删除原因与保留理由，是刻意的                                             |
 
 ## 反馈渠道

@@ -345,8 +345,7 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
       data-workflow-run-id={tab.runId}
       data-workflow-run-status={run?.status ?? "absent"}
     >
-      {/* 「保存 / 再次运行」（docs/dynamic-workflow/transcript-and-notifications.md「Saving the run,
-          and running it again」）：与完成卡同一个控制器，因此同一个 run 在两处说同一句话。 */}
+      {/* 「保存 / 再次运行」：与完成卡同一个控制器，因此同一个 run 在两处说同一句话。 */}
       <WorkflowRunPaneSaveSlots rows={snapshot?.rows.window} run={run} tab={tab}>
         {(slots) => (
           <WorkflowRunStatusHeader

@@ -4,33 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { zcodeProviderRuntimeHeadersResponseSchema } from "@zcode/shared";
 import { collectServiceMemoryDiagnostics } from "../src/memoryDiagnostics.js";
+import type { IZCodeAgentService, ZCodeAgentServiceEvent } from "../src/zcode-agent/zcodeAgent.js";
 import { createZCodeAgentService } from "../src/zcode-agent/zcodeAgentService.js";
 
 /**
  * start-plan 验证码挑战链路：host 转发守卫 + 渲染层应答入口 + 头合并
  * （docs/development/start-plan-captcha.md §4.2/§4.3，验收场景 A/B/F）。
  *
- * ## 为什么走真实链路，而不是只测合并函数
- *
- * 本批缺陷（126 报告 §2.3 / 129 报告 D1）是分支被简化：CE 把官方
- * `if (mr && Ze && Ze.mode !== "start-plan")` 写成了 `if (mr && Ze)`。
- * 这类缺陷的共同形态是「接线断了」——守卫、转发、应答入口、头合并四者缺一不可，
- * 而只测纯函数会全绿：
- *   · 只测 `mergeProviderRuntimeHeaders` ⇒ 测不到守卫写反（渲染层永远收不到请求）；
- *   · 只测守卫 ⇒ 测不到「应答入口不存在」（start-plan 变成必然立即失败，比 3007 更差）。
- *
- * 所以这里让 host 真的 spawn 一个假 app-server（LF 分帧 stdio，与
- * zcodeStdioTransport 同口径），走完
- *   host 收到反向请求 → 入 pending map → 广播给渲染层 → 渲染层应答 → 合并 → 回传 agent
- * 的完整路径，并从最终消费点（假 agent 收到的 result）断言。
- *
- * ## 假 agent 的能力边界（如实声明）
- *
- * 它只实现 `session/subscribe` 与主动发起 provider-runtime-headers 请求，
- * 其余方法回 -32601（host 有既有降级路径）。它不模拟真实模型请求，
- * 因此本测试证明的是「host 侧链路正确」，不证明「真实网关不再回 3007」。
- *
+ * 让 Host spawn 本地 stdio 夹具，断言 Agent 收到的真实响应；不访问模型网关。
  * 运行：cd packages/services && node --import tsx --test test/providerRuntimeHeadersForwarding.test.ts
  */
 
@@ -44,16 +27,16 @@ const START_PLAN_HEADERS = {
 };
 
 interface Harness {
-  service: ReturnType<typeof createZCodeAgentService>;
+  service: IZCodeAgentService;
   workspacePath: string;
   outPath: string;
   sessionId: string;
   requestId: string;
   /**
-   * 写触发文件让假 agent 发一个请求（第二行可覆盖 accountAccess.mode）。
+   * 写触发文件让假 agent 发请求或取消通知。
    * 用于需要精确控制「何时发」的用例（无订阅者 / 订阅者已 dispose）。
    */
-  trigger(requestId: string, mode?: "start-plan" | "individual"): Promise<void>;
+  trigger(requestId: string, action?: "start-plan" | "individual" | "cancel"): Promise<void>;
   /**
    * 启动 agent runtime 但不建立任何会话事件订阅。
    *
@@ -146,21 +129,6 @@ async function withService(
         FAKE_AGENT_TRIGGER_FILE: triggerPath,
       },
     }),
-    // 模型执行门禁：必须 ready，否则 getClient 抛 provider_not_ready，走不到订阅。
-    modelSelectionReadinessSource: {
-      getView: async () => ({
-        revision: 1,
-        providers: [
-          {
-            providerId: "zai-start-plan",
-            providerName: "Z.ai Start Plan",
-            templateId: "zai-start-plan",
-            config: {},
-            models: [{ modelId: "glm-5", config: {} }],
-          },
-        ],
-      }),
-    },
     accountRequestAuthService: {
       resolveAccessCurrent: async () => null,
       assertCurrent: async () => undefined,
@@ -185,14 +153,13 @@ async function withService(
     outPath,
     sessionId,
     requestId,
-    async trigger(nextRequestId, mode) {
-      // 内容变化才会触发（假 agent 按 token 去重），故带上 requestId 本身。
-      const payload = mode ? `${nextRequestId}\n${mode}` : nextRequestId;
+    async trigger(nextRequestId, action) {
+      const payload = action ? `${nextRequestId}\n${action}` : nextRequestId;
       await writeFile(triggerPath, `${payload}\n`, "utf8");
     },
     async startRuntimeWithoutSubscription() {
-      // initialize 会经 getClient 拉起并 wire runtime，但不建立 session 订阅。
-      await service.initialize({ workspacePath });
+      // 只启动并接线，不配置模型执行能力，也不创建会话订阅。
+      await service.prepareStorage({ workspacePath });
     },
     declareCaptchaCapability() {
       // 事件形态：订阅即声明，退订即撤销（返回值是客户端本地构造的 disposable）。
@@ -220,44 +187,34 @@ function subscribe(harness: Harness) {
  * 只订阅而不声明能力（Bot 链路正是这种形态）会命中 spec §4.4 的第二道判据并被
  * 快速失败，因此「期望正常转发」的用例必须用本函数，而不是裸 subscribe。
  */
-function subscribeAsCaptchaCapableRenderer(harness: Harness, events: unknown[]) {
+function subscribeAsCaptchaCapableRenderer(harness: Harness, events: ZCodeAgentServiceEvent[]) {
   const subscription = subscribe(harness)((event) => events.push(event));
   const capability = harness.declareCaptchaCapability();
   return {
     dispose() {
-      // 先撤能力再断订阅：顺序不影响判定（两个条件都是「缺失即失败」），
-      // 但先撤能力更贴近真实卸载时序（组件先注销能力，再释放订阅）。
-      capability.dispose();
+      // 与 ProviderRuntimeHeadersCaptchaAttachment 卸载顺序一致。
       subscription.dispose();
+      capability.dispose();
     },
   };
 }
 
 /** 从订阅事件流里等一个 providerRuntimeHeaders.request。 */
-function waitForForwardedRequest(
-  harness: Harness,
-  events: unknown[],
-): Promise<{ requestId: string; sessionId: string; workspace: { workspacePath: string } }> {
-  return waitFor(() => {
-    const hit = events.find(
-      (event): event is { type: string; request: never } =>
-        typeof event === "object" &&
-        event !== null &&
-        (event as { type?: unknown }).type === "providerRuntimeHeaders.request",
-    );
-    return hit?.request;
-  });
+function waitForForwardedRequest(events: ZCodeAgentServiceEvent[]) {
+  return waitFor(
+    () => events.find((event) => event.type === "providerRuntimeHeaders.request")?.request,
+  );
 }
 
 // ── 验收场景 A1 / A2：start-plan 转发渲染层（不再短路自答） ──
 
 test("start-plan：请求被转发到渲染层，而不是被 host 短路自答", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    const request = await waitForForwardedRequest(harness, events);
+    const request = await waitForForwardedRequest(events);
 
     // 关键断言：渲染层真的收到了请求（守卫收紧前这里永远是空的）。
     assert.equal(request.sessionId, harness.sessionId);
@@ -276,11 +233,11 @@ test("start-plan：请求被转发到渲染层，而不是被 host 短路自答"
 
 test("start-plan：渲染层应答后，白名单头被合并进 requestAuth.headers 回传 agent", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
     await harness.service.respondProviderRuntimeHeaders({
       requestId: harness.requestId,
       sessionId: harness.sessionId,
@@ -311,7 +268,7 @@ test("start-plan：渲染层应答后，白名单头被合并进 requestAuth.hea
 
 test("非 start-plan（individual）：仍由 host 自答，渲染层收不到请求", async (t) => {
   await withService(t, { mode: "individual" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
@@ -323,12 +280,7 @@ test("非 start-plan（individual）：仍由 host 自答，渲染层收不到�
 
     assert.deepEqual(result, { headersApplied: true, requestAuth: { apiKey: "acct-jwt" } });
     assert.equal(
-      events.some(
-        (event) =>
-          typeof event === "object" &&
-          event !== null &&
-          (event as { type?: unknown }).type === "providerRuntimeHeaders.request",
-      ),
+      events.some((event) => event.type === "providerRuntimeHeaders.request"),
       false,
       "非 start-plan 必须保持「host 自答、零 UI」快路径，不得转发渲染层",
     );
@@ -339,11 +291,11 @@ test("非 start-plan（individual）：仍由 host 自答，渲染层收不到�
 
 test("应答合并：白名单外的头被忽略，不得注入任意请求头", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
     await harness.service.respondProviderRuntimeHeaders({
       requestId: harness.requestId,
       sessionId: harness.sessionId,
@@ -381,11 +333,11 @@ test("应答合并：白名单外的头被忽略，不得注入任意请求头",
 
 test("应答合并：大小写不敏感匹配，且写入时归一为白名单规范大小写", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
     await harness.service.respondProviderRuntimeHeaders({
       requestId: harness.requestId,
       sessionId: harness.sessionId,
@@ -423,11 +375,11 @@ test("应答合并：大小写不敏感匹配，且写入时归一为白名单�
 
 test("应答入口：重复应答同一 requestId 幂等，不抛错且不产生第二个响应", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
     const respondParams = {
       requestId: harness.requestId,
       sessionId: harness.sessionId,
@@ -472,30 +424,18 @@ test("应答入口：对已取消（不存在）的 requestId 安静返回，不
   });
 });
 
-// ── 等待态护栏：转发后请求必须真的在 pending map 里（后续加「快速失败」时的回归护栏） ──
-
-/**
- * 读 host 侧只读计数器 `agent.pendingProviderRuntimeHeaders`。
- *
- * 用既有的内存诊断 provider（services 的 registerMemoryDiagnosticsProvider，
- * 与 pendingPermissions/pendingUserInputs 同族）而不是新增测试专用接口：
- * 它是既有的纯读取观测面，且该计数本身此前就是漏记的。
- */
 function pendingRuntimeHeadersCount(): number {
   return collectServiceMemoryDiagnostics()["agent.pendingProviderRuntimeHeaders"] ?? 0;
 }
 
 test("等待态：start-plan 转发后请求进入 pending（非被误删），应答后归零", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
 
-    // ★ 本用例是「无能力声明则快速失败」改动的回归护栏：
-    // 正常路径（有渲染层、等待应答）必须保持在等待态。若快速失败判定写得太宽，
-    // 把正常路径也一起拒掉，这里会先变红。
     assert.equal(
       pendingRuntimeHeadersCount(),
       1,
@@ -520,7 +460,7 @@ test("等待态：非 start-plan 自答路径不残留 pending", async (t) => {
   await withService(t, { mode: "individual" }, async (harness) => {
     // 必须先建立订阅：假 agent 只在收到 session/subscribe 后才发起取头请求
     // （与真实 agent 的时序一致——请求发生在会话订阅之后的模型请求前）。
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
@@ -535,19 +475,25 @@ test("等待态：非 start-plan 自答路径不残留 pending", async (t) => {
 
 // ── spec §4.4：无渲染层 ⇒ 快速失败（本组是「不得悬挂到 180s」的验收） ──
 
-/**
- * 改写说明：本组用例的前身是「§4.4 现状：转发后无任何应答方时不会快速失败」，
- * 记录的是实现前的行为（无订阅者 ⇒ 悬挂）。§4.4 落地后它按预期变红，
- * 此处按「记录行为变更」的方式改写为断言快速失败，而不是删掉。
- */
-
-/** 从假 agent 记录里等一个 protocol 响应。 */
-function waitForAgentResponse(harness: Harness) {
+function waitForAgentResponse(harness: Harness, index = 0) {
   return waitFor(async () => {
     const records = await readRecords(harness.outPath);
-    const hit = records.find((record) => record.kind === "result" || record.kind === "error");
-    return hit;
+    return records.filter((record) => record.kind === "result" || record.kind === "error")[index];
   });
+}
+
+async function assertCaptchaUnavailable(
+  harness: Harness,
+  index: number,
+  reason: "UNAVAILABLE" | "CAPABILITY_MISSING",
+) {
+  const record = await waitForAgentResponse(harness, index);
+  assert.equal(record.kind, "result");
+  const result = zcodeProviderRuntimeHeadersResponseSchema.parse(record.result);
+  assert.equal(result.headersApplied, false);
+  assert.ok(result.errorMessage);
+  assert.ok(result.errorMessage.startsWith(`ZCODE_PROVIDER_RUNTIME_HEADERS_${reason}: `));
+  assert.match(result.errorMessage, /captcha/i);
 }
 
 test("§4.4：无会话事件订阅者 ⇒ 立即快速失败，不悬挂", async (t) => {
@@ -557,39 +503,18 @@ test("§4.4：无会话事件订阅者 ⇒ 立即快速失败，不悬挂", asyn
     await harness.startRuntimeWithoutSubscription();
     await harness.trigger(harness.requestId);
 
-    // 关键判据：必须很快拿到响应。若仍走旧的「emit 出去等应答」，这里会等到
-    // waitFor 超时（15s）—— 远小于 CLI 侧 180s，足以区分两种行为。
-    const record = await waitForAgentResponse(harness);
-    assert.equal(record?.kind, "result", "应回 result 而不是 error");
-
-    const result = (record as { kind: "result"; result: unknown }).result as {
-      headersApplied: boolean;
-      errorMessage?: string;
-    };
-    assert.equal(result.headersApplied, false);
-    // 稳定码用于分支判定，文案用于人看：两者都必须出现。
-    assert.ok(
-      result.errorMessage?.startsWith("ZCODE_PROVIDER_RUNTIME_HEADERS_UNAVAILABLE"),
-      `errorMessage 必须带稳定码前缀，实际：${result.errorMessage}`,
-    );
-    assert.match(result.errorMessage ?? "", /captcha/i, "文案要能让人看懂是验证码无法完成");
-
-    // 且不得把请求留在 pending map 里（否则就是换了个地方泄漏）。
+    await assertCaptchaUnavailable(harness, 0, "UNAVAILABLE");
     assert.equal(pendingRuntimeHeadersCount(), 0, "快速失败后不得残留 pending");
   });
 });
 
 test("§4.4 反向护栏：有订阅者时正常转发、进 pending，不被误快速失败", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    // 等订阅真正生效（onWillAddFirstListener 之后）再发请求。
-    await waitFor(() => (pendingRuntimeHeadersCount() === 0 ? true : undefined));
-    await harness.trigger(harness.requestId);
-
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
     assert.equal(
       pendingRuntimeHeadersCount(),
       1,
@@ -608,30 +533,16 @@ test("§4.4 反向护栏：有订阅者时正常转发、进 pending，不被误
 
 test("§4.4：订阅者 dispose 之后 ⇒ 再次请求快速失败（验证 last-listener 回调生效）", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
-    // 用完整渲染层（订阅 + 能力声明），这样撤销后两个条件同时缺失；
-    // 断言落在「无订阅者」那个码上，证明 last-listener 回调确实把订阅计数清掉了，
-    // 而不是只被能力判据兜住（那样这条用例就测不到 last-listener）。
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
-
-    await harness.trigger("request-before-dispose");
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
 
     renderer.dispose();
-    // last-listener 回调是同步的，但给它一个让步点避免依赖调用栈细节。
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(pendingRuntimeHeadersCount(), 0);
+    await assertCaptchaUnavailable(harness, 0, "UNAVAILABLE");
 
     await harness.trigger("request-after-dispose");
-
-    const record = await waitForAgentResponse(harness);
-    const result = (
-      record as { kind: "result"; result: { headersApplied: boolean; errorMessage?: string } }
-    ).result;
-    assert.equal(result.headersApplied, false, "订阅者离开后必须快速失败");
-    assert.ok(
-      result.errorMessage?.startsWith("ZCODE_PROVIDER_RUNTIME_HEADERS_UNAVAILABLE"),
-      `撤销订阅后应命中「无订阅者」码（证明 last-listener 生效），实际：${result.errorMessage}`,
-    );
+    await assertCaptchaUnavailable(harness, 1, "UNAVAILABLE");
   });
 });
 
@@ -664,100 +575,170 @@ test("§4.4 防回归：非 start-plan 不受「无订阅者」判定影响（�
 
 test("§4.4 能力判据：有订阅者但无能力声明 ⇒ 快速失败（Bot 场景回归护栏）", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     // 只订阅、不声明能力：逐字复刻 Bot 链路的形态。
     const subscription = subscribe(harness)((event) => events.push(event));
     t.after(() => subscription.dispose());
 
-    await harness.trigger(harness.requestId);
-
-    const record = await waitForAgentResponse(harness);
-    const result = (
-      record as { kind: "result"; result: { headersApplied: boolean; errorMessage?: string } }
-    ).result;
-    assert.equal(result.headersApplied, false, "不能求解验证码的订阅者不得让请求悬挂");
-    // 必须命中「能力缺失」码，而不是「无订阅者」码 —— 运维定位时这是两回事。
-    assert.ok(
-      result.errorMessage?.startsWith("ZCODE_PROVIDER_RUNTIME_HEADERS_CAPABILITY_MISSING"),
-      `应命中能力缺失码，实际：${result.errorMessage}`,
-    );
+    await assertCaptchaUnavailable(harness, 0, "CAPABILITY_MISSING");
     assert.equal(pendingRuntimeHeadersCount(), 0, "快速失败后不得残留 pending");
   });
 });
 
 test("§4.4 能力判据：有订阅者且有能力声明 ⇒ 正常转发进 pending", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    await harness.trigger(harness.requestId);
-
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
     assert.equal(pendingRuntimeHeadersCount(), 1, "有能力的渲染层必须正常进入等待态");
   });
 });
 
 test("§4.4 能力判据：能力声明 dispose 后 ⇒ 快速失败", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const subscription = subscribe(harness)((event) => events.push(event));
     t.after(() => subscription.dispose());
     const capability = harness.declareCaptchaCapability();
 
-    await harness.trigger("request-with-capability");
-    await waitForForwardedRequest(harness, events);
-
+    await waitForForwardedRequest(events);
     capability.dispose();
-    await harness.trigger("request-after-capability-disposed");
+    assert.equal(pendingRuntimeHeadersCount(), 0);
+    await assertCaptchaUnavailable(harness, 0, "CAPABILITY_MISSING");
 
-    const record = await waitForAgentResponse(harness);
-    const result = (
-      record as { kind: "result"; result: { headersApplied: boolean; errorMessage?: string } }
-    ).result;
-    assert.equal(result.headersApplied, false, "能力撤销后必须快速失败");
-    assert.ok(
-      result.errorMessage?.startsWith("ZCODE_PROVIDER_RUNTIME_HEADERS_CAPABILITY_MISSING"),
-      "订阅者仍在，因此应命中能力缺失码（证明是能力判据而非订阅判据生效）",
-    );
+    await harness.trigger("request-after-capability-disposed");
+    await assertCaptchaUnavailable(harness, 1, "CAPABILITY_MISSING");
   });
 });
 
 test("§4.4 计数语义：两个声明者只 dispose 一个 ⇒ 仍正常转发（防误撤）", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const subscription = subscribe(harness)((event) => events.push(event));
     t.after(() => subscription.dispose());
     // 两个组件同时声明同一会话（例如会话面板与弹窗各持一份）。
     const first = harness.declareCaptchaCapability();
     const second = harness.declareCaptchaCapability();
 
+    await waitForForwardedRequest(events);
+    const { workspacePath, sessionId, service } = harness;
+    for (const other of [
+      { workspacePath, sessionId: `${sessionId}-other` },
+      { workspacePath, sessionId, workspaceIdentity: "other-workspace" },
+    ]) {
+      service
+        .onDynamicSessionCaptchaCapability(other)(() => {})
+        .dispose();
+      assert.equal(pendingRuntimeHeadersCount(), 1, "不能结束同路径其他工作区或会话的请求");
+    }
     first.dispose();
-    await harness.trigger(harness.requestId);
+    assert.equal(pendingRuntimeHeadersCount(), 1, "仍有声明者时不得撤销待应答请求");
 
-    // 若用 Set 而非计数，first.dispose() 会误撤，把仍在运行的 second 一起打掉，
-    // 这里就会变成快速失败 —— 该断言正是钉住这个取舍。
-    await waitForForwardedRequest(harness, events);
-    assert.equal(pendingRuntimeHeadersCount(), 1, "仍有声明者时不得误撤能力");
+    events.length = 0;
+    await harness.trigger("second-challenge");
+    const next = await waitForForwardedRequest(events);
+    assert.equal(next.requestId, "second-challenge");
+    assert.equal(pendingRuntimeHeadersCount(), 2);
 
-    // 最后一个声明者撤销后才真正失效。
     second.dispose();
-    await harness.trigger("request-after-both-disposed");
-    const record = await waitForAgentResponse(harness);
-    const result = (record as { kind: "result"; result: { headersApplied: boolean } }).result;
-    assert.equal(result.headersApplied, false, "最后一个声明者撤销后必须快速失败");
+    assert.equal(pendingRuntimeHeadersCount(), 0, "最后一个声明者离开时结束全部待验证请求");
+    await assertCaptchaUnavailable(harness, 0, "CAPABILITY_MISSING");
+    await assertCaptchaUnavailable(harness, 1, "CAPABILITY_MISSING");
+
+    // 新声明者不能复活已结束的请求。用普通账号请求作为同一 stdio 通道上的顺序屏障。
+    const replacement = harness.declareCaptchaCapability();
+    t.after(() => replacement.dispose());
+    await service.respondProviderRuntimeHeaders({
+      requestId: next.requestId,
+      sessionId,
+      workspace: { workspacePath, workspaceKey: workspacePath },
+      response: { headersApplied: true, runtimeProviderHeaders: START_PLAN_HEADERS },
+    });
+    await harness.trigger("next-account-request", "individual");
+    assert.deepEqual(await waitForAgentResponse(harness, 2), {
+      kind: "result",
+      result: { headersApplied: true, requestAuth: { apiKey: "acct-jwt" } },
+    });
   });
 });
+
+test("§4.4：CLI 已取消的请求在最后一位退订时不再应答", async (t) => {
+  await withService(t, { mode: "start-plan" }, async (harness) => {
+    const events: ZCodeAgentServiceEvent[] = [];
+    const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
+    const request = await waitForForwardedRequest(events);
+    await harness.trigger(request.requestId, "cancel");
+    await waitFor(() => (pendingRuntimeHeadersCount() === 0 ? true : undefined));
+
+    renderer.dispose();
+    await harness.trigger("uncancelled", "individual");
+    assert.deepEqual(await waitForAgentResponse(harness), {
+      kind: "result",
+      result: { headersApplied: true, requestAuth: { apiKey: "acct-jwt" } },
+    });
+  });
+});
+
+for (const mode of ["start-plan", "individual"] as const) {
+  test(`§4.4：${mode} 已进入账号解析时，撤销能力不打断应答`, async (t) => {
+    const auth = Promise.withResolvers<{ apiKey: string }>();
+    let resolving = false;
+    await withService(
+      t,
+      {
+        mode,
+        resolveAuth: () => {
+          resolving = true;
+          return auth.promise;
+        },
+      },
+      async (harness) => {
+        const events: ZCodeAgentServiceEvent[] = [];
+        const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
+        let response: Promise<void> | undefined;
+        if (mode === "start-plan") {
+          await waitForForwardedRequest(events);
+          response = harness.service.respondProviderRuntimeHeaders({
+            requestId: harness.requestId,
+            sessionId: harness.sessionId,
+            workspace: {
+              workspacePath: harness.workspacePath,
+              workspaceKey: harness.workspacePath,
+            },
+            response: { headersApplied: true, runtimeProviderHeaders: START_PLAN_HEADERS },
+          });
+        }
+        await waitFor(() => (resolving ? true : undefined));
+        renderer.dispose();
+        auth.resolve({ apiKey: "resolved" });
+        await response;
+        assert.deepEqual(await waitForAgentResponse(harness), {
+          kind: "result",
+          result: {
+            headersApplied: true,
+            requestAuth: {
+              apiKey: "resolved",
+              ...(mode === "start-plan" ? { headers: START_PLAN_HEADERS } : {}),
+            },
+          },
+        });
+        assert.equal(pendingRuntimeHeadersCount(), 0);
+      },
+    );
+  });
+}
 
 // ── 失败语义：渲染层报告求解失败时如实回传，不谎报 headersApplied ──
 
 test("应答入口：渲染层报告失败时回传 headersApplied:false 与原因", async (t) => {
   await withService(t, { mode: "start-plan" }, async (harness) => {
-    const events: unknown[] = [];
+    const events: ZCodeAgentServiceEvent[] = [];
     const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
     t.after(() => renderer.dispose());
 
-    await waitForForwardedRequest(harness, events);
+    await waitForForwardedRequest(events);
     await harness.service.respondProviderRuntimeHeaders({
       requestId: harness.requestId,
       sessionId: harness.sessionId,
@@ -788,11 +769,11 @@ test("应答入口：账号材料解析失败时回 headersApplied:false，不�
       },
     },
     async (harness) => {
-      const events: unknown[] = [];
+      const events: ZCodeAgentServiceEvent[] = [];
       const renderer = subscribeAsCaptchaCapableRenderer(harness, events);
       t.after(() => renderer.dispose());
 
-      await waitForForwardedRequest(harness, events);
+      await waitForForwardedRequest(events);
       await harness.service.respondProviderRuntimeHeaders({
         requestId: harness.requestId,
         sessionId: harness.sessionId,

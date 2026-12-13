@@ -1,4 +1,5 @@
 import { beginLocalTurnPreparation } from "@zcode/contracts";
+import { attachProviderResult, pairProviderToolResults } from "./provider-tool-results.js";
 import { runWithModelInvocationContext, traceContextToLogContext } from "../deps.js";
 import type {
   ModelReasoningContentBlock,
@@ -165,7 +166,7 @@ export async function runModelTextRequest(
     return {
       ...result,
       ...(contextUsageBreakdown.length > 0 ? { contextUsageBreakdown } : {}),
-      toolCalls: normalizedToolCalls,
+      toolCalls: pairProviderToolResults(normalizedToolCalls, result.toolResults),
     };
   }
 
@@ -174,7 +175,7 @@ export async function runModelTextRequest(
   let nextBlockIndex = 0;
   const allocateBlockIndex = () => nextBlockIndex++;
   const lastAllocatedBlockIndex = () => (nextBlockIndex > 0 ? nextBlockIndex - 1 : undefined);
-  const toolBlockIndexById = new Map<string, number>();
+  const toolStarts = new Map<string, { blockIndex: number; providerExecuted?: boolean }>();
   let text = "";
   let textBlocks: ModelTextContentBlock[] = [];
   const textById = new Map<string, ModelTextContentBlock>();
@@ -186,10 +187,9 @@ export async function runModelTextRequest(
   const reasoning: ModelReasoningContentBlock[] = [];
   const reasoningById = new Map<string, ModelReasoningContentBlock>();
   const toolCalls: ModelToolCall[] = [];
-  const toolCallIds = new Set<string>();
+  const callsById = new Map<string, ModelToolCall>();
   const toolInputDeltaBuffers = new Map<ToolCallId, string>();
-  const publishStreamSnapshot = () =>
-    options.onStreamSnapshot?.({ reasoning, text, textBlocks });
+  const publishStreamSnapshot = () => options.onStreamSnapshot?.({ reasoning, text, textBlocks });
   const streamingEventQueue = createModelStreamingEventQueue({
     events: options.events,
     runtime: this,
@@ -380,8 +380,11 @@ export async function runModelTextRequest(
         case "tool_input_start": {
           const toolCallId = event.id as ToolCallId;
           toolInputDeltaBuffers.delete(toolCallId);
-          if (!toolBlockIndexById.has(event.id)) {
-            toolBlockIndexById.set(event.id, allocateBlockIndex());
+          if (!toolStarts.has(event.id)) {
+            toolStarts.set(event.id, {
+              blockIndex: allocateBlockIndex(),
+              providerExecuted: event.providerExecuted,
+            });
           }
           this.logger?.debug("Model streaming tool input started", {
             ...traceContextToLogContext(options.traceContext),
@@ -428,25 +431,32 @@ export async function runModelTextRequest(
 
         case "tool_call": {
           const [toolCall] =
-            normalizeModelToolCallsForRuntime([event.toolCall], {
-              logger: this.logger,
-              model: executionModelSelection,
-              source: "streamText",
-              traceContext: options.traceContext,
-            }) ?? [];
+            normalizeModelToolCallsForRuntime(
+              [
+                toolStarts.get(event.toolCall.id)?.providerExecuted
+                  ? { ...event.toolCall, providerExecuted: true }
+                  : event.toolCall,
+              ],
+              {
+                logger: this.logger,
+                model: executionModelSelection,
+                source: "streamText",
+                traceContext: options.traceContext,
+              },
+            ) ?? [];
           if (!toolCall) {
             break;
           }
           await flushToolInputDelta(toolCall.id as ToolCallId);
-          if (toolCallIds.has(toolCall.id)) {
+          if (callsById.has(toolCall.id)) {
             // 防御原因：协议兼容或自定义 adapter 路径可能重复投递同 id 的 final tool_call；
             // runtime 按 id 去重，避免同一次响应内重复执行。
             break;
           }
-          toolCallIds.add(toolCall.id);
+          callsById.set(toolCall.id, toolCall);
           // 没有 tool_input_start 的调用（例如 mcp_tool_use）在这里分配；必须早于 push 与
           // onStreamToolCall：两者都会把这个对象继续往下传。
-          toolCall.blockIndex = toolBlockIndexById.get(toolCall.id) ?? allocateBlockIndex();
+          toolCall.blockIndex = toolStarts.get(toolCall.id)?.blockIndex ?? allocateBlockIndex();
           toolCalls.push(toolCall);
           this.logger?.debug("Model streaming tool call completed", {
             ...traceContextToLogContext(options.traceContext),
@@ -467,10 +477,20 @@ export async function runModelTextRequest(
             done: false,
             input: toolCall.input,
             kind: "tool_call",
+            ...(toolCall.providerExecuted ? { providerExecuted: true } : {}),
             toolCallId: toolCall.id as ToolCallId,
             toolName: toolCall.name,
           });
-          options.onStreamToolCall?.(toolCall);
+          if (!toolCall.providerExecuted) options.onStreamToolCall?.(toolCall);
+          break;
+        }
+
+        case "tool_result": {
+          attachProviderResult(
+            callsById.get(event.toolResult.id),
+            event.toolResult,
+            allocateBlockIndex,
+          );
           break;
         }
 

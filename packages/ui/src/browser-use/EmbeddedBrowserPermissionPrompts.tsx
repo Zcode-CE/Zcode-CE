@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import { useEffect, useMemo, useState } from "react";
 import { MonitorUp, Paperclip, ShieldAlert, Usb, X } from "lucide-react";
 import {
@@ -25,7 +26,7 @@ import { logger } from "@/logger.js";
 import { useEmbeddedBrowserPermissionStore } from "@/store/embeddedBrowserPermissionStore.js";
 
 /**
- * 内置浏览器权限弹窗层（spec：docs/browser-use/2026-10-08-embedded-browser-permission-governance-spec.md）。
+ * 内置浏览器权限弹窗层。
  * permission → Chrome 式锚定气泡（地址栏下方左侧，自动弹出；卡片为 origin 标题 + ✕ 关闭 +
  * 能力图标列表 + 竖排三胶囊：访问此网站时允许（持久）/ 仅本次允许 / 不允许（本次拒绝不记忆）；
  * 不做「永久阻止」——误点后站点异常难以自愈，持久 deny 只保留在站点权限设置里管理）；

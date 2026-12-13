@@ -340,6 +340,31 @@ export const FILE_SAFE_FLAGS = {
   "--version": "none",
 } as const satisfies Readonly<Record<string, SafeFlagValue>>;
 
+// Modified by ZCode: 采用上游 82a618d4 的 uniq 选项表。可选值必须内联，不能吞掉后面的输入文件。
+export const UNIQ_SAFE_FLAGS: Readonly<Record<string, SafeFlagValue>> = {
+  "-D": "none",
+  "-c": "none",
+  "-d": "none",
+  "-f": "number",
+  "-i": "none",
+  "-s": "number",
+  "-u": "none",
+  "-w": "number",
+  "-z": "none",
+  "--all-repeated": "optionalString",
+  "--check-chars": "number",
+  "--count": "none",
+  "--group": "optionalString",
+  "--help": "none",
+  "--ignore-case": "none",
+  "--repeated": "none",
+  "--skip-chars": "number",
+  "--skip-fields": "number",
+  "--unique": "none",
+  "--version": "none",
+  "--zero-terminated": "none",
+};
+
 export const JQ_SAFE_FLAGS = {
   "-C": "none",
   "-M": "none",

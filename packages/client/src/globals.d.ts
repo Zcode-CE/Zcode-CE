@@ -149,15 +149,15 @@ declare global {
       }): Promise<WebServiceStatusPayload>;
       stopWebService(): Promise<WebServiceStatusPayload>;
       getWebServiceConnectionInfo(): Promise<WebServiceConnectionInfoPayload | null>;
-      /** 订阅探活结论变化（入口据此回显，不轮询），返回 disposer */
+      /** 订阅服务状态和连接面失效通知，返回 disposer。 */
       onWebServiceChanged(handler: (status: WebServiceStatusPayload) => void): () => void;
-      /** 读已连设备清单（连接面）。null = 不知道（服务没在跑/读失败），空数组 = 确定 0 台。 */
+      /** null = 服务没在跑或读取失败，空数组 = 确定没有活跃连接。 */
       getWebServiceConnections(): Promise<RemoteControlConnectionsPayload | null>;
       /** 断开连接：载荷恰好 `{ id }` 或 `{ all: true }` 之一。 */
       revokeWebServiceConnection(
         input: RemoteControlRevokeRequest,
       ): Promise<RemoteControlRevokeResult>;
-      /** 轮换服务端令牌（桌面专属）：轮换后所有已连设备立即失效。 */
+      /** 轮换文件令牌，不会断开已有连接。 */
       rotateWebServiceToken(): Promise<RemoteControlRotateTokenResult>;
       /** 订阅当前窗口内远程连接过程日志，返回 disposer */
       onRemoteConnectionLog(handler: (entry: RemoteConnectionRuntimeLog) => void): () => void;
@@ -171,8 +171,7 @@ declare global {
       activateOrSetWorkspace?(path: string): Promise<{ activated: boolean }>;
       /** 同步当前窗口所有 tab 的 workspace 路径到 main 进程 */
       syncWindowTabs(paths: string[]): void;
-      /** 同步当前窗口的未读 task 数到 main 进程 */
-      syncWindowUnreadCount(count: number): void;
+      syncWindowUnreadTasks(taskKeys: readonly string[]): void;
       syncActiveTaskSession(sessionId: string | null): void;
       /** 同步需要 main 进程即时感知的应用设置 */
       syncAppSettings?(patch: Partial<AppSettings>): void;
@@ -404,6 +403,7 @@ declare global {
       ): Promise<{ success: boolean; error?: string }>;
       /** 执行桌面窗口级命令 */
       executeDesktopCommand(command: DesktopCommandId): Promise<void>;
+      changeDataBaseDir(baseDir: string): Promise<void>;
       /** 同步应用菜单语言 */
       setApplicationLocale(locale: Locale): Promise<void>;
       /** 读取宿主系统语言 */

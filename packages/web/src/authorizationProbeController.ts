@@ -41,6 +41,7 @@ export function createAuthorizationProbeController({
 }): AuthorizationProbeController {
   let lastProbedAttempt: number | null = null;
   let settled = false;
+  let generation = 0;
 
   return {
     notifyConnectionState(phase, attempt) {
@@ -48,11 +49,8 @@ export function createAuthorizationProbeController({
         return;
       }
       if (phase !== "reconnecting" && phase !== "failed") {
-        // 根因：去重键是「已探测过的最大 attempt」，而 connectionRecovery 在连接成功时把
-        // failureCount 归零（下一轮断线又从 attempt=1 数起）。键不跟着归零，第二轮及以后的
-        // 前 N 次重连（N = 上一轮的失败次数）会全部被跳过：服务明明已用 401 拒绝这个浏览器，
-        // 页面却一直显示「正在重连」，用户拿不到「用带令牌链接重开」的文案。
-        // 修法：进入非「连不上」相位即视为新的连接世代，把去重键一起归零。
+        // 旧探测可能晚于新连接或主动断开返回，不能再决定当前连接的授权状态。
+        generation++;
         lastProbedAttempt = null;
         return;
       }
@@ -60,10 +58,11 @@ export function createAuthorizationProbeController({
         return;
       }
       lastProbedAttempt = attempt;
+      const requestGeneration = generation;
 
       void (async () => {
         const outcome = await probe();
-        if (settled || outcome !== "unauthorized") {
+        if (requestGeneration !== generation || settled || outcome !== "unauthorized") {
           return;
         }
         settled = true;
@@ -74,6 +73,7 @@ export function createAuthorizationProbeController({
       return lastProbedAttempt;
     },
     reset() {
+      generation++;
       settled = false;
       lastProbedAttempt = null;
     },

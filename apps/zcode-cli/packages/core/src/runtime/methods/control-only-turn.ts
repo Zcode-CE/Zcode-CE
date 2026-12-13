@@ -97,6 +97,7 @@ export async function emitControlOnlyUserTurn(
     this.createEvent(
       SessionEventType.TurnComplete,
       {
+        executionKind: "controlOnly",
         response: "",
         tokenCount: 0,
         toolCallCount: 0,

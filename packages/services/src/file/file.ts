@@ -22,7 +22,8 @@ export interface IFileService {
   /** Host 匹配并返回有界候选，避免 Renderer 下载完整文件索引。 */
   searchWorkspaceFiles(params: WorkspaceFileSearchParams): Promise<WorkspaceFileEntry[]>;
   readdir(params: { path: string; includeHidden?: boolean }): Promise<FileEntry[]>;
-  stat(params: { path: string }): Promise<FileStat>;
+  /** 打开工作区时可要求目录同时可读取、可进入；普通元数据查询不额外访问磁盘。 */
+  stat(params: { path: string; checkDirectoryAccess?: boolean }): Promise<FileStat>;
   checkFilesExist(params: { paths: string[] }): Promise<Array<{ path: string; exists: boolean }>>;
   resolvePath(params: { path: string }): Promise<string>;
   ensureConversationWorkspace(): Promise<{

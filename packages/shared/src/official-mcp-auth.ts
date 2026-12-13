@@ -137,9 +137,6 @@ function normalizeLoopbackOrigin(candidate: string): string | undefined {
 
 export const OFFICIAL_MCP_DEV_TRUSTED_ORIGINS_ENV = "ZCODE_OFFICIAL_MCP_DEV_TRUSTED_ORIGINS";
 
-/** Host 在 spawn 时注入的真实 workspace identity；只用于隔离/审计，不用于文件执行。 */
-export const ZCODE_WORKSPACE_IDENTITY_ENV = "ZCODE_WORKSPACE_IDENTITY";
-
 /** 身份头的安全日志摘要：只含 header 名、Team 成对性与 TargetType，不含任何值。 */
 export function summarizeOfficialMcpIdentityHeaders(
   headers: Record<string, string>,

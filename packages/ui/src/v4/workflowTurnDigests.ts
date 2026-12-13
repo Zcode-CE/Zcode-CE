@@ -1,6 +1,7 @@
-import type {
-  WorkflowLaunchMeta,
-  WorkflowSettingsAmendMeta,
+import {
+  isLocalToolCallRow,
+  type WorkflowLaunchMeta,
+  type WorkflowSettingsAmendMeta,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { WorkflowCausalityGraphData } from "@/components/workflow-graph/types.js";
 import type { WorkflowRunCardSummary } from "@/ToolCallBlocks/fileSummaryTypes.js";
@@ -97,7 +98,7 @@ export function resolveWorkflowTurnDigests(
   }
 
   for (const row of unit.assistantWorkRows) {
-    if (row.kind !== "toolCall") continue;
+    if (!isLocalToolCallRow(row)) continue;
     const created = join.byToolCallId?.get(row.toolCallId);
     if (created !== undefined) {
       if (seen.has(created.runId)) continue;

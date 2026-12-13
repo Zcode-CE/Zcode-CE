@@ -38,7 +38,6 @@ const enUS: Record<string, string> = {
   "occupationOnboarding.marketing": "Marketing / Brand / PR",
   "occupationOnboarding.finance": "Finance / Accounting / Consulting",
   "occupationOnboarding.independent": "Entrepreneurship / Freelancing / OPC",
-  "occupationOnboarding.accounting": "Accounting / Audit / Tax",
   "occupationOnboarding.legal": "Legal / Administration / HR",
   "occupationOnboarding.skip": "Skip",
   "occupationOnboarding.start": "Get started",
@@ -53,7 +52,6 @@ const enUS: Record<string, string> = {
     "Tackle complex goals with multiple agents.\nStay in control, wherever you are.",
   "occupationOnboarding.title": "What do you do?",
   "occupationOnboarding.description": "Choose the closest match to your everyday work.",
-  "occupationOnboarding.office": "Office professional",
   "occupationOnboarding.developer": "Software / Data / AI",
   "occupationOnboarding.student": "Students / Teaching / Research",
   "occupationOnboarding.other": "Other professions",
@@ -98,6 +96,8 @@ const enUS: Record<string, string> = {
     "A memory allocation failed while preparing data. Close other apps to free memory, then retry.",
   "startup.global.error.corrupt":
     "The database appears damaged. Preserve your data and diagnostics and contact support. Do not delete the database.",
+  "startup.global.error.tasksIndexCorrupt":
+    "The task index (tasks-index.sqlite) may be damaged. Copy diagnostics, quit all instances and back up the entire data directory. Do not delete the index. Rebuilding it cannot restore pins or groups.",
   "startup.global.error.checksum_mismatch":
     "The migration records do not match this app version. Preserve your data and diagnostics and contact support.",
   "startup.global.error.schema_too_new":
@@ -478,13 +478,10 @@ const enUS: Record<string, string> = {
   "quickPick.find.scope.changes": "Search file changes",
   "quickPick.find.scope.tooltip": "Switch search scope messages/file",
   "quickPick.section.suggested": "Suggested",
-  "quickPick.section.recommended": "Recommended",
   "quickPick.section.chat": "Chat",
   "quickPick.section.navigation": "Navigation",
   "quickPick.section.panels": "Panels",
   "quickPick.section.configure": "Configure",
-  "quickPick.section.panel": "Panels",
-  "quickPick.section.config": "Configuration",
   "quickPick.section.app": "Application",
   "quickPick.command.newTask": "New task",
   "quickPick.command.openWorkspace": "Open project",
@@ -552,6 +549,8 @@ const enUS: Record<string, string> = {
   "taskList.deleteAllArchivedResult": "Deleted {deleted}, skipped {skipped}, failed {failed}.",
   "taskList.deleteAllArchivedError":
     "The operation or list refresh failed. Refresh to check the remaining tasks.",
+  "taskList.archivedDeleteSkipped":
+    "Not deleted. Check that the task is still archived in this workspace and is no longer running.",
   "confirmDialog.taskArchiveTitle": "Archive this task?",
   "confirmDialog.taskArchiveDescription":
     "Task “{taskTitle}” will move to the archive list and can still be restored later.",
@@ -1253,7 +1252,7 @@ const enUS: Record<string, string> = {
   "titleBar.menu.help.toggleDevTools": "Toggle developer tools",
   "titleBar.menu.help.resourceManager": "Resource manager",
   "titleBar.menu.help.toggleZCodeStdioTap": "Capture agent stdio traffic",
-  "titleBar.menu.help.clearAllData": "Clear all data",
+  "titleBar.menu.help.clearAllData": "Clear current app data…",
 
   // Directory browser
   "directoryBrowser.title": "Browse folder",
@@ -1300,14 +1299,6 @@ const enUS: Record<string, string> = {
     "Auto-update isn't available on macOS: download the unsigned installer from GitHub Releases (allow Gatekeeper on first launch).",
   "update.toast.devSkipped": "Updates are disabled in dev builds",
   "update.toast.error": "Update check failed: {error}",
-  "forceUpdate.title": "Update ZCode to continue",
-  "forceUpdate.description":
-    "Your current version v{currentVersion} is below the minimum supported version v{minimalVersion}. Update first before continuing with this client.",
-  "forceUpdate.currentVersion": "Current version",
-  "forceUpdate.minimalVersion": "Minimum version",
-  "forceUpdate.action.check": "Check and download update",
-  "forceUpdate.action.restart": "Restart to install update",
-  "forceUpdate.action.reload": "Reload page",
   "desktopMenu.help.checkingForUpdates": "Checking for updates...",
   "desktopMenu.help.updateAvailableVersion": "Update available {version}",
   "desktopMenu.help.downloadingUpdateVersion": "Downloading update {version}...",
@@ -1397,7 +1388,7 @@ const enUS: Record<string, string> = {
   "workspaceSidebar.notConnected": "Not connected",
   "workspaceSidebar.empty": "No projects yet. Open a project to get started.",
   "workspaceSidebar.unavailableLocalDirectory":
-    "The workspace directory does not exist or cannot be accessed. You can only view history for now. Restore the directory and restart ZCode to continue.",
+    "This workspace folder is missing or inaccessible. You can still view its history. Restore the folder, then open it again.",
   "workspaceSidebar.showSidebar": "Toggle sidebar",
   "workspaceSidebar.hideSidebar": "Toggle sidebar",
   "workspaceSidebar.toggleSidebar": "Toggle sidebar",
@@ -1413,7 +1404,7 @@ const enUS: Record<string, string> = {
   // Same meaning as upstream webRemoteControl.statusDetail.idle; wording is our own.
   "remotePanel.entry.status.waiting": "Waiting for connection",
   "remotePanel.title": "Remote control",
-  "remotePanel.subtitle": "Scan or open the link to use the workbench on this machine",
+  "remotePanel.subtitle": "Use this machine’s workbench in a browser",
   // Tabs (task-93): two different remote paths, side by side rather than merged.
   // Naming red line: never call our path "self-hosted" in the UI — that is an implementation
   // detail, not a user capability. The umbrella name stays "Remote control"; the two paths are
@@ -1428,18 +1419,10 @@ const enUS: Record<string, string> = {
   "remotePanel.imBot.description":
     "Talk to a bot in WeChat, Feishu or Telegram and let it drive this project.",
   "remotePanel.imBot.badge.disabled": "Not enabled",
-  "remotePanel.imBot.badge.enabling": "Enabling",
   "remotePanel.imBot.badge.enabled": "Enabled",
   "remotePanel.imBot.action.enable": "Enable",
-  // fix.2: the "server-side capability is not wired in yet" notice was removed together with its
-  // only producer — a missing channel now hides the whole tab (canRenderRemoteControlImBotTab in
-  // remoteControlPanelModel.ts), so the key would be unreachable. Keeping it would suggest a path
-  // that no longer exists.
-  "remotePanel.imBot.state.enabling": "Enabling…",
-  "remotePanel.imBot.state.requested":
-    "Enable requested, waiting for the server side; the bot sends and receives nothing until then.",
-  "remotePanel.imBot.state.enabled":
-    "Enabled: message the bot in your chat app to drive this project.",
+  "remotePanel.imBot.action.manage": "Manage bots",
+  "remotePanel.imBot.state.requested": "Select “Manage bots” to add and enable a bot.",
   "remotePanel.imBot.reminder.title": "Before you enable",
   "remotePanel.imBot.reminder.account":
     "An external account is required: the bot identity and credentials for WeChat, Feishu and Telegram are issued by those platforms, not by ZCode.",
@@ -1447,15 +1430,12 @@ const enUS: Record<string, string> = {
     "Messages and files go through the third-party platform's servers: what you send the bot and what it replies are not confined to this machine.",
   "remotePanel.imBot.reminder.platformRecords":
     "Those platform-side records are outside this machine's control; deleting local data does not delete them.",
-  // When it takes effect (spec §10 P4: a newly added channel needs a restart; acceptable, but
-  // must not be silent). Not phrased as "the config has not taken effect" — the user needs to
-  // know what to do now.
   "remotePanel.imBot.restartNotice":
-    "After you add or enable a channel, inbound callbacks only work once the service is restarted; deleting a channel takes effect immediately.",
-  "remotePanel.imBot.confirm.title": "Enable the chat bot?",
+    "If no webhook bots were enabled when the web service started, restart it after enabling the first one. Once the endpoint is active, the service checks the bot’s status and secret on every callback.",
+  "remotePanel.imBot.confirm.title": "Set up a chat bot?",
   "remotePanel.imBot.confirm.body":
-    "Once enabled, the bot sends messages and files to a third-party chat platform. Confirm these three points before continuing:",
-  "remotePanel.imBot.confirm.continue": "Enable anyway",
+    "Continue to configure a bot. It can only receive messages after you save and enable it.",
+  "remotePanel.imBot.confirm.continue": "Continue setup",
   "remotePanel.badge.stopped": "Off",
   "remotePanel.badge.stale": "Stopped",
   "remotePanel.badge.starting": "Starting",
@@ -1463,8 +1443,7 @@ const enUS: Record<string, string> = {
   "remotePanel.badge.stopping": "Stopping",
   "remotePanel.badge.untrusted": "Not adopted",
   "remotePanel.badge.failed": "Failed to start",
-  "remotePanel.advice.stopped":
-    "Turn it on and other devices can reach this machine's workbench in a browser.",
+  "remotePanel.advice.stopped": "Choose where to allow access before starting the service.",
   "remotePanel.advice.stale": "The previous service is gone. You can turn it on again.",
   "remotePanel.advice.stale.pidDead":
     "The previous service process exited. You can turn it on again.",
@@ -1473,11 +1452,10 @@ const enUS: Record<string, string> = {
     "Something is on that port but not responding. Turn it on again, or check the port first.",
   "remotePanel.advice.starting": "Starting…",
   "remotePanel.advice.stopping": "Stopping…",
-  "remotePanel.advice.running": "Open the link in a browser to use this machine's workbench.",
-  "remotePanel.advice.running.adopted":
-    "A workbench is already running on this machine; showing it here.",
+  "remotePanel.advice.running": "Web control is on for this machine's workbench.",
+  "remotePanel.advice.running.adopted": "Managing the existing web service on this machine.",
   "remotePanel.advice.untrusted":
-    "Another service owns that port, so it was not adopted. Try another port.",
+    "Service not verified. Check the process on this port and its token.",
   "remotePanel.advice.failed": "Failed to start. Retry, or check the logs.",
   "remotePanel.advice.failed.portTaken": "That port is already in use. Try another port.",
   "remotePanel.advice.failed.spawnFailed":
@@ -1496,7 +1474,10 @@ const enUS: Record<string, string> = {
   "remotePanel.action.start": "Turn on",
   "remotePanel.action.stop": "Stop",
   "remotePanel.action.retry": "Retry",
-  "remotePanel.action.retryOtherPort": "Retry on another port",
+  "remotePanel.action.retryOtherPort": "Check again",
+  "remotePanel.action.refresh": "Refresh",
+  "remotePanel.action.refreshing": "Refreshing…",
+  "remotePanel.statusUnavailable": "Can't read the service status. Refresh to try again.",
   "remotePanel.action.copyLink": "Copy link",
   "remotePanel.action.copied": "Copied",
   "remotePanel.action.copyFailed": "Copy failed",
@@ -1505,64 +1486,76 @@ const enUS: Record<string, string> = {
   // absent means NOT rendered (not rendered as a disabled button).
   "remotePanel.action.rotateToken": "Rotate token",
   "remotePanel.action.rotatingToken": "Rotating…",
+  "remotePanel.action.rotated":
+    "Token rotated. If the old link was exposed, disconnect everyone now.",
+  "remotePanel.action.rotationFailed":
+    "Couldn't confirm token rotation. Check the token file and refresh before sharing any links.",
   // Listen scope (spec §3.3): defaults to the local network, with a one-click switch back to loopback.
   "remotePanel.listen.label": "Listen on",
   "remotePanel.listen.loopback": "This machine only",
+  "remotePanel.listen.switchToLoopback": "Restart for this machine only",
   "remotePanel.listen.lan": "Local network",
-  "remotePanel.listen.portAuto": "Pick a free port",
-  "remotePanel.listen.customPort": "Custom port",
   "remotePanel.listen.portLabel": "Port",
-  "remotePanel.listen.portPlaceholder": "Empty = pick a free port",
+  "remotePanel.listen.portPlaceholder": "Blank for automatic",
   "remotePanel.listen.portInvalid":
     "The port must be an integer from 1 to 65535; leave it empty to pick a free port.",
   // Connected devices (spec §3.3 / §6.4). Empty and unreadable are two different facts:
   // an empty array means nobody is connected; unreadable (null) means unknown, so we claim nothing.
-  "remotePanel.devices.title": "Connected devices",
-  "remotePanel.devices.empty": "No devices yet",
-  "remotePanel.devices.unknown": "Connected devices are not readable right now.",
+  "remotePanel.devices.title": "Active connections",
+  "remotePanel.devices.empty": "No active connections",
+  "remotePanel.devices.unknown": "Can't read active connections. Refresh to try again.",
+  "remotePanel.devices.revokeFailed": "Couldn't confirm disconnection. Refresh to check.",
   "remotePanel.devices.revokeOne": "Disconnect",
   "remotePanel.devices.revokeAll": "Disconnect all",
   "remotePanel.devices.column.address": "Address",
   "remotePanel.devices.column.role": "Role",
   "remotePanel.devices.column.connectedAt": "Connected at",
   "remotePanel.devices.column.userAgent": "Client",
-  "remotePanel.devices.role.terminalClient": "Browser",
+  "remotePanel.devices.role.terminalClient": "Standard client",
   "remotePanel.devices.role.trustedHost": "Trusted host",
   "remotePanel.connection.title": "How to connect",
-  "remotePanel.connection.audience": "Phones and computers",
-  "remotePanel.connection.linkPending": "Preparing the link…",
+  "remotePanel.connection.audience": "Use an address on the other device’s network",
+  "remotePanel.connection.localOnly": "For browsers on this machine only",
+  "remotePanel.connection.address": "Local network address",
+  "remotePanel.connection.linkPending": "Reading the link…",
+  "remotePanel.connection.unavailable":
+    "Can't get a link. Check the service and token file, then refresh.",
+  "remotePanel.connection.lanUnavailable":
+    "Can't get a local network link. Check this machine’s private IPv4 address and service status, then refresh.",
   "remotePanel.qr.alt": "Remote control QR code",
-  "remotePanel.qr.fallback": "Can't scan? Use the link",
+  "remotePanel.qr.fallback":
+    "Scan or copy the link with its token. Refresh to see new connections.",
+  "remotePanel.qr.unavailable": "Can't create a QR code. Copy the link instead.",
   "remotePanel.safety.title": "Safety",
   "remotePanel.safety.lanExposure":
-    "Listening on the local network: anyone on the same network can try to connect. The token is the only barrier.",
+    "The service listens on all IPv4 interfaces. Choosing an address doesn’t limit access.",
   "remotePanel.safety.tokenIsTheOnlyBarrier":
-    "The token is agent-level access: it can run commands and read or write files on this machine.",
+    "Anyone with a token can run commands and read or write files on this machine.",
   "remotePanel.safety.linkIsCredential":
     "The link and QR code are credentials themselves. Do not share them publicly or send screenshots.",
   "remotePanel.safety.plainHttp":
-    "Plain http is for trusted local networks only; put TLS or a tunnel in front for anything wider.",
+    "Use plain HTTP only on trusted networks. Use HTTPS or a tunnel across networks.",
   "remotePanel.confirm.startLan.title": "Listen on the local network?",
   "remotePanel.confirm.startLan.body":
-    "Once on, anyone on the same network can try to connect to the workbench on this machine.\nThe token is the only barrier: whoever has it can run commands and read or write files on this machine.",
+    "The service will listen on all IPv4 interfaces. Anyone who can reach it can try to connect. Use plain HTTP only on trusted networks.\nAnyone with a token can run commands and read or write files on this machine.",
   "remotePanel.confirm.startLan.continue": "Continue",
   // Second confirmation for ce.4 write actions (spec §6.3).
   "remotePanel.confirm.stop.title": "Stop the service?",
   "remotePanel.confirm.stop.body":
-    "Every connected device will be disconnected and must scan or open the link again.",
+    "All connections will close. Users can reconnect once the service starts again.",
   "remotePanel.confirm.rotateToken.title": "Rotate the token?",
   "remotePanel.confirm.rotateToken.body":
-    "Old links and QR codes stop working immediately, and everyone must reconnect.",
-  "remotePanel.confirm.revokeOne.title": "Disconnect this device?",
+    "One new token will replace all tokens in the file. Current users stay connected. Tokens from other sources remain valid. If a link was exposed, disconnect everyone after rotation.",
+  "remotePanel.confirm.revokeOne.title": "Close this connection?",
   "remotePanel.confirm.revokeOne.body":
-    "That device is disconnected and must scan or open the link again.",
-  "remotePanel.confirm.revokeAll.title": "Disconnect all devices?",
+    "Only this connection will close. No tokens will be revoked. Anyone with a valid token can reconnect manually.",
+  "remotePanel.confirm.revokeAll.title": "Close all connections?",
   "remotePanel.confirm.revokeAll.body":
-    "Every connected device will be disconnected and must scan or open the link again.",
+    "This closes all current connections without revoking tokens. Anyone with a valid token can reconnect. If a link was exposed, rotate the token first.",
   // Always-on danger notice (spec §3.5; cannot be dismissed).
   "remotePanel.danger.credentials": "Links and QR codes are credentials — do not share them.",
   "remotePanel.danger.sharedToken":
-    "The token is a shared secret; rotating it reconnects everyone.",
+    "Rotation won’t disconnect anyone. Disconnecting won’t revoke tokens.",
   "remotePanel.danger.noTls":
     "Plain http is for trusted local networks only; use a TLS reverse proxy or tunnel across networks.",
   "workspaceSidebar.resizeSidebar": "Resize sidebar",
@@ -1974,8 +1967,6 @@ const enUS: Record<string, string> = {
   "chat.contextOptimization.completed": "Conversation optimized",
   "settings.themeMode": "App theme",
   "settings.themeModeDescription": "Choose light, dark, or follow the system theme.",
-  "settings.themeMode.light": "Light",
-  "settings.themeMode.dark": "Dark",
   "settings.themeMode.zai-light": "Light",
   "settings.themeMode.zai-dark": "Dark",
   "settings.themeMode.system": "System",
@@ -2256,15 +2247,13 @@ const enUS: Record<string, string> = {
   "settings.taskAutoArchiveDays.option.30": "Archive after 30 days",
   "settings.dataBaseDir": "Data storage path",
   "settings.dataBaseDirDescription":
-    "Root directory for app data (defaults to user home directory). Existing data will be copied to the new location. The .zcode/v2 suffix cannot be changed.",
+    "Copy app data to .zcode/v2 in the selected folder and keep the original. Confirming closes all windows and restarts the app. The separate CLI session database stays in place.",
   "settings.dataBaseDirPlaceholder": "Default: user home directory",
   "settings.dataBaseDirBrowse": "Choose folder",
   "settings.dataBaseDirSave": "Save",
-  "settings.dataBaseDirCopying": "Copying data, please do not close the app...",
-  "settings.dataBaseDirCopyFailed": "Data copy failed. Path was not changed.",
-  "settings.dataBaseDirForbiddenInstallDir":
-    "The data directory cannot be the ZCode installation folder on Windows. Choose a folder outside the app install location.",
-  "settings.dataBaseDirRestartRequired": "Data saved. Please restart the app to take effect.",
+  "settings.dataBaseDirChange": "Copy and restart…",
+  "settings.dataBaseDirCopying": "Checking data folder…",
+  "settings.dataBaseDirCopyFailed": "Could not change the data folder. Choose a folder again.",
   "settings.locale.system": "System default",
   "settings.locale.zh-CN": "中文简体",
   "settings.locale.en-US": "English",
@@ -2660,6 +2649,9 @@ const enUS: Record<string, string> = {
   "settings.mcp.form.pasteHintSuffix": ".",
   "settings.mcp.form.name": "Name",
   "settings.mcp.form.type": "Type",
+  "settings.mcp.form.shareProcess": "Share the connection across sessions in this workspace",
+  "settings.mcp.form.shareProcessHint":
+    "Use only with stateless servers. Stateful servers may share data between sessions.",
   "settings.mcp.form.timeoutMs": "Timeout MS",
   "settings.mcp.form.protocolVersion": "Protocol version",
   "settings.mcp.form.protocolVersion.auto": "Auto (recommended)",
@@ -3472,10 +3464,6 @@ const enUS: Record<string, string> = {
     "Sync exact plan level, 5-hour prompt pool, weekly quota, and monthly tool quota from the connected Coding Plan account.",
   "settings.usage.entitlementError":
     "Unable to load Coding Plan entitlement. Try again later or check the provider configuration.",
-  "usage.error.entitlement.credential":
-    "No Coding Plan entitlement was found. Reconnect the Coding Plan account or confirm that the account has an active plan.",
-  "usage.error.entitlement.generic":
-    "Unable to load Coding Plan entitlement. Try again later or check the provider configuration.",
   "settings.usage.entitlementRemaining": "Tool usage",
   "settings.usage.entitlementRealtime": "Synced from the provider quota api",
   "settings.usage.entitlementHidden": "Provider marked this balance as hidden",
@@ -3598,18 +3586,11 @@ const enUS: Record<string, string> = {
   "chat.planUsage.toolUsed": "{used} / {total} used · resets {time}",
   "chat.planUsage.noQuotaLimits":
     "No Coding Plan quota was found. Confirm that the connected account has an active Coding Plan.",
-  "usage.error.chatPlan.credential":
-    "Unable to read plan quota. Reconnect the Coding Plan account or confirm that the account has an active plan.",
-  "usage.error.chatPlan.generic":
-    "Unable to read plan quota. Try again later or check the provider configuration.",
-  "settings.usage.range.all": "All time",
   "settings.usage.range.7d": "Last 7 days",
   "settings.usage.range.30d": "Last 30 days",
   "settings.usage.appUsageRangeTitle": "Time range",
-  "settings.usage.codingPlanRange.today": "Today",
   "settings.usage.codingPlanRange.7d": "7 days",
   "settings.usage.codingPlanRange.30d": "30 days",
-  "settings.usage.codingPlanRange.custom": "Custom",
   "settings.usage.codingPlanMetric.credits": "Credits",
   "settings.usage.codingPlanMetric.usage": "Usage",
   "settings.usage.codingPlanSubject.model": "Models",
@@ -4337,12 +4318,11 @@ const enUS: Record<string, string> = {
   "settings.hooks.title": "Hooks",
   "settings.workspaceAdditionalDirectories.title": "Workspace Additional Directories",
   "settings.workspaceManagement.title": "Workspaces",
-  "settings.workspaceManagement.description":
-    "Workspaces this machine has seen. The display name only affects local display, not the folder or identity.",
+  "settings.workspaceManagement.description": "Changing a display name does not rename the folder.",
   "settings.workspaceManagement.sort.lastActivity": "Recent",
   "settings.workspaceManagement.sort.name": "Name",
   "settings.workspaceManagement.sort.sessions": "Sessions",
-  "settings.workspaceManagement.sessionCount": "{count} sessions",
+  "settings.workspaceManagement.sessionCount": "Sessions: {count}",
   "settings.workspaceManagement.nameLabel": "Workspace display name",
   "settings.workspaceManagement.editName": "Edit display name",
   "settings.workspaceManagement.nameSaved": "Display name saved",
@@ -4351,21 +4331,21 @@ const enUS: Record<string, string> = {
   "settings.workspaceManagement.loading": "Loading workspaces…",
   "settings.workspaceManagement.loadFailed":
     "Could not load the workspace list. Retry or check the connection.",
-  "settings.workspaceManagement.empty": "No workspaces recorded on this machine yet.",
+  "settings.workspaceManagement.empty": "Open a workspace to show it here.",
   "settings.workspaceManagement.removeFromList": "Remove from list",
-  "settings.workspaceManagement.deleteWithData": "Delete and erase data",
+  "settings.workspaceManagement.deleteWithData": "Clear local data",
   "settings.workspaceManagement.removeTitle": "Remove workspace from list?",
   "settings.workspaceManagement.removeDescription":
-    "“{name}” will disappear from this machine's workspace list. Its data is kept; reopening the folder brings it back.",
-  "settings.workspaceManagement.purgeTitle": "Delete workspace and erase its data?",
+    "Hide “{name}” in all windows and browsers connected to this host. Open tabs and data stay intact. Reopen the workspace to show it again.",
+  "settings.workspaceManagement.purgeTitle": "Clear local workspace data?",
   "settings.workspaceManagement.purgeDescription":
-    "This permanently deletes “{name}”'s tasks, groups, automations, checkpoints and related settings on this machine. It cannot be undone and nothing is backed up. Files inside the workspace folder are not touched.",
+    "This permanently deletes the data listed below for “{name}”. You can’t undo this. Project files stay intact.",
   "settings.workspaceManagement.measuring": "Counting data to delete…",
   "settings.workspaceManagement.confirmNameLabel": "Type “{name}” to confirm",
   "settings.workspaceManagement.removeConfirm": "Remove",
   "settings.workspaceManagement.purgeConfirm": "Delete permanently",
-  "settings.workspaceManagement.category.tasks": "Tasks",
-  "settings.workspaceManagement.category.taskGroups": "Task groups (owned by this workspace)",
+  "settings.workspaceManagement.category.tasks": "Task index entries",
+  "settings.workspaceManagement.category.taskGroups": "Task groups left empty",
   "settings.workspaceManagement.category.automations": "Automations",
   "settings.workspaceManagement.category.automationRuns": "Automation run records",
   "settings.workspaceManagement.category.offPeakTasks": "Off-peak tasks",
@@ -4373,18 +4353,15 @@ const enUS: Record<string, string> = {
   "settings.workspaceManagement.category.checkpoints": "Checkpoint files",
   "settings.workspaceManagement.category.workspaceSettings":
     "Workspace settings (display name, extra directories)",
-  "settings.workspaceManagement.category.hookTrust": "Workspace hook trust records",
-  "settings.workspaceManagement.category.workspaceRegistry": "Workspace registry rows",
-  "settings.workspaceManagement.skipped.cliSessions":
-    "Not deleted: the agent session store belongs to the CLI process.",
-  "settings.workspaceManagement.skipped.subagentTranscripts":
-    "Not deleted: subagent transcripts live under session directories with no reliable local mapping.",
-  "settings.workspaceManagement.skipped.memory":
-    "Not deleted: memory files live inside your project folder.",
-  "settings.workspaceManagement.skipped.mcpTrust":
-    "Not deleted: MCP trust records only hold declaration digests, so they cannot be matched per workspace.",
+  "settings.workspaceManagement.category.workspaceRegistry": "Workspace list entries",
+  "settings.workspaceManagement.kept": "Kept: {items}.",
+  "settings.workspaceManagement.skipped.cliSessions": "CLI sessions",
+  "settings.workspaceManagement.skipped.subagentTranscripts": "subagent transcripts",
+  "settings.workspaceManagement.skipped.memory": "memory files",
+  "settings.workspaceManagement.skipped.mcpTrust": "MCP approvals",
+  "settings.workspaceManagement.skipped.hookTrust": "hook approvals",
   "settings.workspaceManagement.removed": "Removed from list",
-  "settings.workspaceManagement.purged": "Deleted and data erased",
+  "settings.workspaceManagement.purged": "Cleared the listed local data",
   "settings.workspaceManagement.purgeIncomplete": "Some data could not be deleted. You can retry.",
   "settings.workspaceManagement.measureFailed":
     "Could not count this workspace's data. Please try again.",
@@ -4395,10 +4372,10 @@ const enUS: Record<string, string> = {
   "settings.workspaceManagement.actionFailed": "The action failed. Please try again.",
 
   "settings.workspaceAdditionalDirectories.description":
-    "Folders outside the workspace that belong to the same project: they are added to the environment info and used as discovery roots for skills, commands and subagents.",
+    "The agent looks for skills, commands and subagents here. Only add folders you trust.",
   "settings.workspaceAdditionalDirectories.workspaceLabel": "Workspace",
   "settings.workspaceAdditionalDirectories.effectHint":
-    "Applies to sessions created from now on; sessions already running keep their current directories.",
+    "Applies to new sessions and sessions restored after a restart. Running sessions keep their current folders.",
   "settings.workspaceAdditionalDirectories.empty":
     "No additional directories yet; new sessions use the workspace root only.",
   "settings.workspaceAdditionalDirectories.add": "Add directory",
@@ -4481,14 +4458,8 @@ const enUS: Record<string, string> = {
   "settings.hooks.customJson": "Custom fields JSON",
   "settings.hooks.customJsonObjectError": "Custom fields must be a JSON object.",
   "settings.hooks.customJsonParseError": "Custom fields JSON parsing failed.",
-  "settingsSync.dialog.title": "Import Settings",
-  "settingsSync.dialog.description":
-    "Only missing items will be imported. Existing settings will be skipped automatically.",
   "settingsSync.action.skip": "Not now",
   "settingsSync.action.rescan": "Scan again",
-  "settingsSync.action.rescanning": "Scanning...",
-  "settingsSync.action.importSelected": "Import selected",
-  "settingsSync.action.importing": "Importing...",
   "settingsSync.action.finish": "Start using ZCode",
   "settingsSync.agent.zcode": "ZCode Agent",
   "settingsSync.agent.claudeCode": "Claude Code",
@@ -4513,37 +4484,9 @@ const enUS: Record<string, string> = {
   "settingsSync.category.skills": "Skills",
   "settingsSync.category.skills.description": "Copy local SKILL.md workflows from external agents",
   "settingsSync.category.default.description": "Importable settings.",
-  "settingsSync.unit.categoryCount": "{count} categories",
-  "settingsSync.unit.itemCount": "{count} items",
-  "settingsSync.selection.selectedCategoryCount": "Selected {count}",
-  "settingsSync.selection.reloading": "Refreshing importable settings...",
   "settingsSync.selection.selectAll": "Select all",
   "settingsSync.selection.clearAll": "Clear all",
-  "settingsSync.status.pending": "Pending",
-  "settingsSync.status.running": "Importing",
-  "settingsSync.status.success": "Completed",
-  "settingsSync.status.skipped": "Skipped",
-  "settingsSync.status.failed": "Failed",
-  "settingsSync.importing.title": "Importing settings",
   "settingsSync.importing.progressLabel": "Overall progress",
-  "settingsSync.importing.currentTask": "Current: {agent} / {category}",
-  "settingsSync.importing.finalizing": "Finalizing import results...",
-  "settingsSync.importing.summary.success": "Completed {count}",
-  "settingsSync.importing.summary.skipped": "Skipped {count}",
-  "settingsSync.importing.summary.failed": "Failed {count}",
-  "settingsSync.complete.title": "Settings import complete",
-  "settingsSync.complete.summary":
-    "Imported {successCount} items, skipped {skippedCount}, failed {failedCount}.",
-  "settingsSync.complete.finished": "The import flow has finished.",
-  "settingsSync.discovery.title": "Found importable settings",
-  "settingsSync.discovery.description":
-    "Importable agent settings are no longer scanned automatically.",
-  "settingsSync.discovery.helper":
-    "Only missing items will be imported and your current ZCode settings will not be overwritten.",
-  "settingsSync.discovery.agentCount": "Agents found: {count}",
-  "settingsSync.discovery.categoryCount": "Categories found: {count}",
-  "settingsSync.discovery.error": "Scan failed: {error}",
-  "settingsSync.discovery.continue": "Continue",
   "onboarding.dialog.title": "Welcome to ZCode",
   "onboarding.dialog.description": "Choose how to start your first session.",
   "onboarding.wizard.label": "Migration guide",
@@ -4556,7 +4499,6 @@ const enUS: Record<string, string> = {
   "onboarding.step.session": "Sessions",
   "onboarding.step.skillsImport": "Skills",
   "onboarding.step.mcpImport": "MCP servers",
-  "onboarding.step.pluginsImport": "Plugins",
   "onboarding.step.commandsImport": "Commands",
   "onboarding.step.agentsFile": "AGENTS.md",
   "onboarding.step.migration": "Migration",
@@ -4566,8 +4508,6 @@ const enUS: Record<string, string> = {
     "Import selected skills from external agents before the final migration.",
   "onboarding.stepDescription.mcpImport":
     "Import selected MCP server definitions from external agent configs.",
-  "onboarding.stepDescription.pluginsImport":
-    "Import selected plugins from external agents before the final migration.",
   "onboarding.stepDescription.commandsImport":
     "Import selected commands from external agents before the final migration.",
   "onboarding.stepDescription.migration":
@@ -4619,9 +4559,6 @@ const enUS: Record<string, string> = {
 
   // Chat
   "chat.empty.title": "Start a Conversation",
-  "chat.empty.description": "Start a new task in {project}",
-  "chat.empty.description.beforeWorkspace": "Start a new task in",
-  "chat.empty.description.afterWorkspace": "",
   "chat.empty.greeting.morningEarly": "Morning, ready when you are",
   "chat.empty.greeting.morning": "Morning, how can I help?",
   "chat.empty.greeting.noon": "Noon break?",
@@ -5000,6 +4937,7 @@ const enUS: Record<string, string> = {
   "chat.toolCall.mcp.description": "Description",
   "chat.toolCall.mcp.parameters": "Parameters",
   "chat.toolCall.toolCall": "Tool call",
+  "chat.toolCall.kind.provider": "Model provider",
   "chat.toolCall.kind.read": "Read",
   "chat.toolCall.kind.search": "Search",
   "chat.toolCall.kind.write": "Write",
@@ -5912,9 +5850,6 @@ const enUS: Record<string, string> = {
   "chat.error.retry": "Retry",
   "chat.error.reloginProvider": "Sign in to {provider}",
   "chat.error.action.relogin": "Sign in again",
-  "chat.error.action.refreshQuota": "Refresh quota",
-  "chat.error.action.switchModel": "Switch model",
-  "chat.error.action.retryLater": "Try again later",
   "chat.error.action.retryCaptcha": "Retry captcha",
   "chat.error.copyTraceId": "Copy TraceID",
   "chat.error.copyFull": "Copy",
@@ -6127,7 +6062,7 @@ const enUS: Record<string, string> = {
   "zcode.unavailable": "AI agent not available",
   "zcode.initFailed": "Failed to start AI agent",
   "zcode.error.SESSION_DELETING":
-    "This session is being deleted by a newer version of ZCode, so this version will not write to it. Open it with the newer version, or wait for the deletion to finish and retry.",
+    "Can't save changes. This session or a referenced session is being deleted or has been deleted. Check its status in the version that started deletion, or start a new session without those references.",
   "zcode.error.TASK_OWNED_BY_OTHER_HOST": "This task is already running in another connected view.",
   "zcode.error.STALE_TASK_OWNER_COMMAND": "This action belongs to an older run and was ignored.",
   "zcode.error.NO_ACTIVE_TASK_OWNER": "No active task owner is available for this action.",
@@ -6139,7 +6074,7 @@ const enUS: Record<string, string> = {
   "zcode.error.MEDIA_BUDGET_CURRENT_VIDEO_TOO_LARGE":
     "Current video attachments are too large. Remove or compress videos and try again.",
   "zcode.error.ZCODE_RUNTIME_MODEL_UNAVAILABLE":
-    "The current model is no longer available. Select an available model from the current model list to continue.",
+    "This model is unavailable. Select another model and try again.",
   "zcode.error.ZCODE_BIGMODEL_TEAM_PLAN_MEMBER_REQUIRED":
     "The current model is unavailable. Check whether the current account has been added to the project member list.",
   "zcode.error.providerBusiness.1006": "Your login session has expired. Please sign in again.",
@@ -7145,101 +7080,11 @@ const enUS: Record<string, string> = {
   "bots.runtime.deliveryFailedDescription":
     "The message could not be delivered. Share the details below for troubleshooting. This notice clears after the next successful send.",
   "bots.title": "Bots",
-  "bots.description": "Connect external chats and webhooks to ZCode bots.",
+  "bots.description": "Add chat bots and manage existing webhook bots.",
   "bots.listTitle": "Bots",
   "bots.addBot": "New bot",
   "bots.addBinding": "Add binding",
-  "bots.setup.chooseBot": "Choose bot",
-  "bots.setup.createBot": "Create bot",
-  "bots.setup.createAndTest": "Test and continue",
-  "bots.setup.bindBot": "Bind bot",
-  "bots.setup.setBot": "Set bot",
-  "bots.setup.next": "Next",
-  "bots.setup.finish": "Finish",
-  "bots.setup.bindDescription":
-    "Create a bind code, then send the bind command in the bot private chat.",
-  "bots.setup.bindCodeCreating": "Creating bind code...",
-  "bots.setup.bindExpiresIn": "Bind code expires in {time}",
-  "bots.setup.bindRegenerating": "Bind code expired. Creating a new one...",
   "bots.setup.refreshBindCode": "Refresh code",
-  "bots.setup.bound": "{count} user(s) bound. Continue to configure this bot.",
-  "bots.setup.bindAdvanceIn": "Continuing in {seconds}s.",
-  "bots.setup.allowedWorkspaces": "Allowed projects",
-  "bots.setup.allowedAll": "Allow all projects (*)",
-  "bots.setup.allowedSelected": "Allow selected projects only",
-  "bots.setup.allowedAllShort": "All",
-  "bots.setup.allowedSelectedShort": "Selected",
-  "bots.setup.allowedAllDescription": "This bot can use every configured project.",
-  "bots.setupDescription.chooseBot": "Choose the third-party chat bot to connect.",
-  "bots.setupDescription.createBot":
-    "Enter bot or webhook credentials. The next step tests connectivity first.",
-  "bots.setupDescription.bindBot":
-    "Create a bind code and bind the account in the bot private chat.",
-  "bots.setupDescription.setBot":
-    "Set the default context, allowed projects, and third-party reply detail.",
-  "bots.setup.guide.createTitle": "Preparation guide",
-  "bots.setup.guide.bindTitle": "Binding guide",
-  "bots.setup.guide.createNote":
-    "Prepare the third-party side first, then come back and click Test and continue.",
-  "bots.setup.callbackUrlTitle": "Callback URL",
-  "bots.setup.callbackUrlDescription.webhook":
-    "Your external system should send inbound message callbacks to this address. Asynchronous outbound replies still use the Webhook URL entered on the left.",
-  "bots.setup.callbackUrlDescription.webhookBind":
-    "Webhook binding uses the same endpoint: send a private callback request here with text = /bind <code>.",
-  "bots.setup.guide.telegram.create.1": "Open @BotFather in Telegram and create a new bot.",
-  "bots.setup.guide.telegram.create.2":
-    "Copy the HTTP API token returned by BotFather and paste it into this form.",
-  "bots.setup.guide.telegram.create.3":
-    "It helps to open the bot's private chat now because the bind command must be sent there.",
-  "bots.setup.guide.telegram.bind.1":
-    "Return to Telegram and open the private chat with the bot you created.",
-  "bots.setup.guide.telegram.bind.2":
-    "If the chat has never started, press Start or send any message first, then send {command}.",
-  "bots.setup.guide.telegram.bind.3": "Come back here after Telegram confirms the bind succeeded.",
-  "bots.setup.guide.weixin.create.1":
-    "Start Weixin QR login, scan the QR code with Weixin, then confirm on your phone.",
-  "bots.setup.guide.weixin.create.2":
-    "ZCode saves the bot_token returned by iLink automatically; after scanning, send any message to the bot in Weixin to activate the chat.",
-  "bots.setup.guide.weixin.create.3":
-    "ZCode uses a built-in iLink client: `/ilink/bot/getupdates` for long polling and `/ilink/bot/sendmessage` for replies.",
-  "bots.setup.guide.weixin.bind.1": "Open the Weixin direct chat you want to bind.",
-  "bots.setup.guide.weixin.bind.2": "Send {command}.",
-  "bots.setup.guide.weixin.bind.3":
-    "Come back here after the bind succeeds to finish the project and CLI defaults.",
-  "bots.setup.guide.feishu.create.1":
-    "Create a self-built app in the Feishu/Lark developer console and enable bot capability.",
-  "bots.setup.guide.feishu.create.2":
-    "Copy the App ID and App Secret, then enable persistent connection events for `im.message.receive_v1` and card actions.",
-  "bots.setup.guide.feishu.create.3":
-    "Choose the matching Feishu or Lark domain here, then paste the credentials into the form.",
-  "bots.setup.guide.feishu.bind.1":
-    "Install the app into your tenant and open a direct chat with the bot.",
-  "bots.setup.guide.feishu.bind.2": "Send {command} in that direct chat.",
-  "bots.setup.guide.feishu.bind.3":
-    "Return here after the bind succeeds to finish the project and CLI defaults.",
-  "bots.setup.guide.webhook.create.1":
-    "Webhook mode does not require a native bot in the third-party product; your integration only needs to POST messages to ZCode.",
-  "bots.setup.guide.webhook.create.2":
-    "Set a shared secret first; add an outbound webhook URL as well if you want asynchronous replies pushed back.",
-  "bots.setup.guide.webhook.create.3":
-    "Keep one stable userId per external user so binding and future context resolve to the same person.",
-  "bots.setup.guide.webhook.bind.1":
-    "POST a private-message callback to ZCode's `/api/bots/webhook` endpoint.",
-  "bots.setup.guide.webhook.bind.2":
-    'The payload should at least include this botId, a stable userId, `chatType: "private"`, and set text to {command}.',
-  "bots.setup.guide.webhook.bind.3":
-    "If the bot uses a secret, also send `x-zcode-bot-secret`; then return here after the bind succeeds.",
-  "bots.setup.footer.choose": "Choose a supported bot to continue.",
-  "bots.setup.footer.create": "Connectivity must pass before binding.",
-  "bots.setup.testSuccess": "Connectivity test passed",
-  "bots.setup.testFailed": "Connectivity test failed",
-  "bots.setup.footer.bind":
-    "The bind code initially allows all projects; the final scope is saved next.",
-  "bots.setup.footer.set": "Finish enables the bot and returns it to the added list.",
-  "bots.setup.discardTitle": "Discard this bot?",
-  "bots.setup.discardDescription":
-    "This setup flow is not finished. The temporary bot will be deleted.",
-  "bots.setup.discardConfirm": "Discard setup",
   "bots.refresh": "Refresh bots",
   "bots.namePlaceholder": "Bot name",
   "bots.credentialPlaceholder": "Link bot",
@@ -7290,8 +7135,7 @@ const enUS: Record<string, string> = {
   "bots.newBot.title": "New bot",
   "bots.newBot.chooseChannel": "Choose channel",
   "bots.newBot.description":
-    "Choose where this bot will receive messages. After selecting a channel, configure credentials, binding, allowed projects, and defaults.",
-  "bots.newBot.selectProviderHint": "Choose a channel on the right to create a bot.",
+    "Choose a channel, then link your account and set project access and defaults.",
   "bots.newBot.fallbackName": "New bot",
   "bots.newBot.comingSoon": "Coming soon",
   "bots.newBot.providerDescription.telegram": "Create a bot, then bind by message.",
@@ -7370,6 +7214,8 @@ const enUS: Record<string, string> = {
   "bots.runtime.feishuWebSocketConnecting": "Feishu WebSocket is connecting.",
   "bots.runtime.feishuWebSocketRunning": "Feishu WebSocket is running.",
   "bots.runtime.feishuWebSocketStopped": "Feishu WebSocket is stopped.",
+  "bots.runtime.feishuSdkLoadFailed":
+    "Could not load the Feishu or Lark component. Check the ZCode installation or server deployment, then restart the affected app or service.",
   "bots.runtime.connectionFailed": "Bot connection failed",
   "bots.runtime.feishuConnectionFailed": "Feishu connection failed",
   "bots.runtime.larkConnectionFailed": "Lark connection failed",
@@ -7409,8 +7255,6 @@ const enUS: Record<string, string> = {
   "bots.allowedWorkspaces.mode.selected": "Selected projects",
   "bots.allowedWorkspaces.allDescription": "This bot can use any configured project.",
   "bots.allowedWorkspaces.selectedDescription": "This bot can use {count} selected projects.",
-  "bots.botMeta": "{users} bound users · project {project}",
-  "bots.botSummary": "{users} users · {projects} projects · {project}",
   "bots.userCount": "{count} users",
   "bots.editDescription": "Review runtime state, default context, reply detail, and bound users.",
   "bots.edit.basicSettings": "Basic settings",
@@ -7525,23 +7369,6 @@ const enUS: Record<string, string> = {
   "genUi.reset": "Reset",
   "genUi.submit": "Submit design changes",
   "genUi.waiting": "Interactive view will appear when generation completes",
-  "globalNotice.highspeed.badge": "ZCode & Coding Plan Exclusive Benefits",
-  "globalNotice.highspeed.close": "Close Highspeed share card",
-  "globalNotice.highspeed.copyImage": "Copy image",
-  "globalNotice.highspeed.copySummary":
-    "I used the ZCode Highspeed card and saved {duration}s. Give it a try. Download ZCode https://zcode.z.ai",
-  "globalNotice.highspeed.imageCopied": "Acceleration stats copied",
-  "globalNotice.highspeed.imageCopyFailed": "Could not copy image. Try again.",
-  "globalNotice.highspeed.imageSummary": "{tokens} tokens · {duration}s saved",
-  "globalNotice.highspeed.lessWaiting": "{percent}% less waiting",
-  "globalNotice.highspeed.sidebarTagline": "Share your speedup",
-  "globalNotice.highspeed.speedSummary": "HighSpeed · {duration}",
-  "globalNotice.highspeed.standardTaskSpeed": "Standard generation speed",
-  "globalNotice.highspeed.tagline": "Share a Highspeed moment",
-  "globalNotice.highspeed.textCopied": "Share text copied",
-  "globalNotice.highspeed.textCopyFailed": "Could not copy share text. Try again.",
-  "globalNotice.highspeed.title": "Highspeed run completed",
-  "globalNotice.highspeed.view": "View",
   "pluginUi.followUp.cancel": "Cancel",
   "pluginUi.followUp.description": "From plugin {name}. You can edit it before sending.",
   "pluginUi.followUp.send": "Send",

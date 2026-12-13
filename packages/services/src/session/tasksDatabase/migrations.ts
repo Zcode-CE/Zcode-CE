@@ -83,8 +83,10 @@ const definitions = [
   },
 ] as const;
 
-const TASKS_MIGRATION_LEDGER_TABLE = "tasks_schema_migration";
-const KNOWN_TASKS_MIGRATION_IDS = definitions.map((migration) => migration.id);
+const taskLedger = {
+  ledgerTable: "tasks_schema_migration",
+  knownMigrationIds: definitions.map((migration) => migration.id),
+};
 
 /**
  * 迁移 id → 执行动作（显式分派）。
@@ -122,16 +124,12 @@ export function runTasksDatabaseMigrations(
   };
   let currentMigrationId: string | undefined;
   try {
-    if (!options.migration) migrationFacts.kind = inspectTasksMigrationKind(db);
     db.exec(`CREATE TABLE IF NOT EXISTS tasks_schema_migration (
       id TEXT PRIMARY KEY, checksum TEXT NOT NULL, time_applied INTEGER NOT NULL
     )`);
-    // 与会话库同一口径的版本守卫：官方任务索引会追加 0006/0007，本版只知道到 0005。
-    // 位置在拿锁之后、任何版本 SQL 之前；抛错即 rollback ⇒ 任务索引启动失败而非静默写。
-    assertSchemaNotTooNew(db, {
-      ledgerTable: TASKS_MIGRATION_LEDGER_TABLE,
-      knownMigrationIds: KNOWN_TASKS_MIGRATION_IDS,
-    });
+    // Host 的预检不授予写权限；直接调用者则在持锁的首次检查里校验版本。
+    if (options.migration) assertSchemaNotTooNew(db, taskLedger);
+    else migrationFacts.kind = inspectTasksMigrationKind(db);
     // 锁内、版本 SQL 之前采集；空账本是 none，异常编号不作为遥测原文发送。
     const baseline = db
       .prepare("SELECT id FROM tasks_schema_migration ORDER BY id DESC LIMIT 1")
@@ -224,16 +222,19 @@ export function areTasksDatabaseMigrationsApplied(db: DatabaseSync): boolean {
   return true;
 }
 
-/** 只读账本的展示预检，不授权执行；迁移 runner 拿锁后仍复查每一项。 */
+/** 在调用方的读快照或写事务内检查账本；迁移 runner 拿锁后仍复查每一项。 */
 export function inspectTasksMigrationKind(db: DatabaseSync): DatabaseMigrationFacts["kind"] {
   const hasLedger = db
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks_schema_migration'")
     .get();
+  if (hasLedger) assertSchemaNotTooNew(db, taskLedger);
+  // 空账本按 ID 查询只读主键索引，会漏掉已损坏的表页。一次读完小账本，不扫描任务数据。
+  const applied = hasLedger
+    ? db.prepare("SELECT id, checksum FROM tasks_schema_migration NOT INDEXED").all()
+    : [];
   let pending = false;
   for (const migration of definitions) {
-    const row = hasLedger
-      ? db.prepare("SELECT checksum FROM tasks_schema_migration WHERE id=?").get(migration.id)
-      : undefined;
+    const row = applied.find((entry) => entry.id === migration.id);
     if (!row) pending = true;
     else if (
       row.checksum !==

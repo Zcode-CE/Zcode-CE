@@ -12,13 +12,12 @@ export function resolveVisibleWorkspaceTaskKeys(params: {
   if (!params.enabled) {
     return new Set();
   }
-  return new Set(
-    params.workspaces
-      .filter((workspace) => params.expandedWorkspacePaths.has(workspace.workspacePath))
-      .map((workspace) =>
-        buildTaskWorkspaceKey(workspace.workspacePath, workspace.workspaceIdentity),
-      ),
-  );
+  const keys = new Set<string>();
+  for (const workspace of params.workspaces) {
+    const key = buildTaskWorkspaceKey(workspace.workspacePath, workspace.workspaceIdentity);
+    if (params.expandedWorkspacePaths.has(key)) keys.add(key);
+  }
+  return keys;
 }
 
 export function resolveWorkspaceTaskVisibleLimit(

@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import {
   WORKFLOW_HOLE_SITE_ID_PATTERN,
   type WorkflowRunState,
@@ -6,7 +7,7 @@ import type { WorkflowCausalityGraphData } from "@/components/workflow-graph/typ
 import type { TimelineRail, TimelineStation, WorkflowTimelineModel } from "./timeline-model.js";
 
 /**
- * 留白在时间线模型上的派生（docs/dynamic-workflow/presentation.md「Holes on the timeline」）。
+ * 留白在时间线模型上的派生。
  * 从 timeline-model.ts 拆出（max-lines 门）：那里只在建站时问一句「这一站是留白吗」、在收尾时
  * 问一句「头在哪、尾巴要不要多 40px」，规则全在这里。无 React、无 DOM、无时间。
  *
@@ -80,7 +81,7 @@ export function fillContains(holeId: string, id: string, parents: HoleParents): 
 }
 
 /**
- * 父表：每个留白自己的阶段与站上的 `fill` 就是包着它的留白（分析器的约定，docs/analysis.md「Sites」）。
+ * 父表：每个留白自己的阶段与站上的 `fill` 就是包着它的留白（分析器的约定）。
  * 阶段优先（补全过的留白只剩阶段），站兜底（开着的留白在 display 上是一个 kind hole 的站）。
  */
 export function holeParentsOf(
@@ -101,8 +102,7 @@ export function holeParentsOf(
 
 /**
  * 把「头已经代表了它」的留白阶段从时间线上拿掉：已补全、自己没有成员、而它的体里另有站的留白。
- * 分析器把这种阶段留在表里（侧栏与 `phaseNames` 靠它念得出接龙每一步的名字，docs/analysis.md
- * 「Sites」），但时间线上它只会是体前面一盏空灯——头已经说了它的名字。拿掉时把进它的边接到出它的
+ * 分析器把这种阶段留在表里（侧栏与 `phaseNames` 靠它念得出接龙每一步的名字），但时间线上它只会是体前面一盏空灯——头已经说了它的名字。拿掉时把进它的边接到出它的
  * 边上（`a → h → b` 成 `a → b`），轨道因此不断；没有体站的补全不拿（它的站带笔标，是唯一的痕迹）。
  */
 export function withoutHeadedHolePhases(
@@ -294,7 +294,7 @@ export function railTouchesHole(
 }
 
 /**
- * 补全行的草稿阶段线（docs/dynamic-workflow/presentation.md「The fill row」）：父轨道上补全所在的那一截
+ * 补全行的草稿阶段线：父轨道上补全所在的那一截
  * ——补全的站全墨、两侧各一个邻站 ghost（40%）——其余站不画。弧、带、运行态一律不带：这是一张说
  * 「新的站落在哪两站之间」的静态图。留白不认识时 undefined。
  */

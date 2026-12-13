@@ -2,15 +2,20 @@
 import { useEffect, useRef, useState } from "react";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import type { IPlatformService } from "@zcode/shared";
+import type { WorkspaceRef } from "@zcode/services";
 import { isWorkspaceTab, type TabStoreState, type WindowTabState } from "@/store/tabStore.js";
 import { useTabStore } from "@/store/TabStoreProvider.js";
 import { logger } from "@/logger.js";
+import { resolveLocalWorkspaceAvailability } from "@/root/openWorkspaceFolderEntry.js";
+import type { WorkspaceAvailability } from "@/store/tabStore.js";
 import { seedImportedSessionDraft } from "@/v4/composer/newTaskDraft.js";
 import { dismissToast, toast, updateToast } from "@/components/ui/toast.js";
 import { matchesPrimaryShortcut } from "@/lib/keyboardShortcuts.js";
 import { isShortcutRecordingActive } from "@/shortcuts/bindings.js";
 import { isRendererReloadNavigation } from "@/lib/rendererNavigation.js";
 import { useOptionalBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { buildGlobalTaskListSource, observeGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
+import { buildUnreadTaskQuery, unreadTaskKey } from "@/lib/unreadTaskCount.js";
 import { shouldPublishCompleteWorkspaceSnapshot } from "@/root/rootPlatformWorkspaceSync.js";
 import {
   createShareImportIntent,
@@ -21,10 +26,12 @@ import {
 
 export function useRootPlatformEffects({
   initialWorkspaceAbsPath,
+  initialWorkspaceViewOnly,
   initialWorkspaceIdentity,
   initialWorkspacePurpose,
   initialTaskId,
   canBootstrapInitialWorkspace = true,
+  onExplicitWorkspaceOpened,
   addTab,
   setIsBootstrappingInitialWorkspace,
   platform,
@@ -39,23 +46,24 @@ export function useRootPlatformEffects({
   tabs,
   activeWorkspacePath,
   activeWorkspaceIdentity,
-  reconnectingRemoteWorkspaceKeys = [],
-  remoteWorkspaceErrorByWorkspaceKey = {},
-  totalUnreadTaskCount,
   hasCompletedFullTabRestore = true,
   intl,
   isRestoringOAuthSession,
 }: {
   initialWorkspaceAbsPath?: string;
+  initialWorkspaceViewOnly?: boolean;
   initialWorkspaceIdentity?: string;
   initialWorkspacePurpose?: import("@zcode/shared").WorkspacePurpose;
   initialTaskId?: string;
   canBootstrapInitialWorkspace?: boolean;
+  onExplicitWorkspaceOpened: (ref: WorkspaceRef) => Promise<void>;
   addTab: (
     workspacePath: string,
     options?: {
       workspaceIdentity?: string;
       workspacePurpose?: import("@zcode/shared").WorkspacePurpose;
+      viewOnly?: boolean;
+      availability?: WorkspaceAvailability;
     },
   ) => void;
   setIsBootstrappingInitialWorkspace: (value: boolean) => void;
@@ -71,9 +79,6 @@ export function useRootPlatformEffects({
   tabs: WindowTabState[];
   activeWorkspacePath?: string | null;
   activeWorkspaceIdentity?: string | null;
-  reconnectingRemoteWorkspaceKeys?: string[];
-  remoteWorkspaceErrorByWorkspaceKey?: Record<string, string>;
-  totalUnreadTaskCount: number;
   hasCompletedFullTabRestore?: boolean;
   intl: ReturnType<typeof import("@/i18n/IntlProvider.js").useZCodeIntl>["intl"];
   isRestoringOAuthSession: boolean;
@@ -94,40 +99,62 @@ export function useRootPlatformEffects({
       return;
     }
 
-    didBootstrapInitialWorkspaceRef.current = true;
-    if (initialWorkspaceAbsPath) {
-      addTab(
-        initialWorkspaceAbsPath,
-        initialWorkspaceIdentity || initialWorkspacePurpose
-          ? {
-              ...(initialWorkspaceIdentity ? { workspaceIdentity: initialWorkspaceIdentity } : {}),
-              ...(initialWorkspacePurpose ? { workspacePurpose: initialWorkspacePurpose } : {}),
-            }
-          : undefined,
-      );
-      if (initialTaskId) {
-        useZCodeSessionStore
-          .getState()
-          .setActiveTaskId(initialWorkspaceAbsPath, initialTaskId, initialWorkspaceIdentity);
-      } else if (!isRendererReloadNavigation()) {
-        // main 注入 initial workspace 只表达工作区入口；没有显式 taskId
-        // 的 app 冷启动必须进入草稿，不能让 renderer-local last-session/group/pane
-        // 抢回历史会话；同一 renderer reload 则保留当前 session 续流资格。
-        startDraftInWorkspace(initialWorkspaceAbsPath, initialWorkspaceIdentity);
+    let cancelled = false;
+    const bootstrap = async () => {
+      if (initialWorkspaceAbsPath) {
+        const availability =
+          !initialWorkspaceIdentity?.trim() &&
+          initialWorkspacePurpose !== "conversation" &&
+          baseServices
+            ? await resolveLocalWorkspaceAvailability(
+                baseServices.fileService.stat,
+                initialWorkspaceAbsPath,
+              )
+            : undefined;
+        if (cancelled) return;
+        addTab(initialWorkspaceAbsPath, {
+          workspaceIdentity: initialWorkspaceIdentity,
+          workspacePurpose: initialWorkspacePurpose,
+          viewOnly: initialWorkspaceViewOnly ?? false,
+          availability,
+        });
+        if (initialTaskId) {
+          useZCodeSessionStore
+            .getState()
+            .setActiveTaskId(initialWorkspaceAbsPath, initialTaskId, initialWorkspaceIdentity);
+        } else if (
+          availability !== "unavailable-local-directory" &&
+          !isRendererReloadNavigation()
+        ) {
+          // 冷启动进入草稿；缺失主目录和 renderer 重载保留原会话，不覆盖用户的草稿。
+          startDraftInWorkspace(initialWorkspaceAbsPath, initialWorkspaceIdentity);
+          // 仅系统显式打开项目的冷启动携带 project 标记；Web 首屏和桌面恢复不是重开。
+          if (isDesktop && initialWorkspacePurpose === "project" && !initialWorkspaceViewOnly) {
+            void onExplicitWorkspaceOpened({
+              workspacePath: initialWorkspaceAbsPath,
+              workspaceIdentity: initialWorkspaceIdentity,
+            });
+          }
+        }
       }
-    }
-    // Dock 最近项目会通过 initialWorkspaceAbsPath 直达工作区。
-    // 如果这里仍然等首屏先按默认空 tab 渲染一次，窗口会先闪出打开工作区中间页，
-    // 再异步补上目标 workspace，视觉上像是“打开错页再跳转”。
-    // 这里把初始工作区注入也纳入启动保护期，等首个 tab 准备好后再渲染正式内容。
-    setIsBootstrappingInitialWorkspace(false);
+      didBootstrapInitialWorkspaceRef.current = true;
+      setIsBootstrappingInitialWorkspace(false);
+    };
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
   }, [
     addTab,
+    baseServices,
     canBootstrapInitialWorkspace,
     initialTaskId,
     initialWorkspaceAbsPath,
+    initialWorkspaceViewOnly,
     initialWorkspaceIdentity,
     initialWorkspacePurpose,
+    isDesktop,
+    onExplicitWorkspaceOpened,
     setIsBootstrappingInitialWorkspace,
     startDraftInWorkspace,
   ]);
@@ -494,7 +521,10 @@ export function useRootPlatformEffects({
       // 启动期远程 workspace 现在会先以“断开占位 tab”恢复，
       // 这些 tab 没有 remoteSessionId，但本质仍是远程会话，不能当成本地路径同步给主进程窗口列表。
       // 这里改成按完整远程身份字段过滤，避免把远程路径误同步到本地窗口标签。
-      .filter((tab) => !tab.remoteSessionId && !tab.workspaceIdentity && !tab.remoteTarget)
+      .filter(
+        (tab) =>
+          !tab.viewOnly && !tab.remoteSessionId && !tab.workspaceIdentity && !tab.remoteTarget,
+      )
       .map((tab) => tab.workspacePath);
     platform.syncWindowTabs(paths);
   }, [hasCompletedFullTabRestore, isDesktop, platform, tabs]);
@@ -559,10 +589,34 @@ export function useRootPlatformEffects({
   }, [isDesktop, locale, platform]);
 
   useEffect(() => {
-    // Dock badge 一期只统计“后台完成后还没点开”的 task 数。
-    // 失败态红点和 permission tag 仍留在各自 UI 语义里，避免把平台徽标混成泛化告警数。
-    platform.syncWindowUnreadCount(totalUnreadTaskCount);
-  }, [platform, totalUnreadTaskCount]);
+    if (!isDesktop || !baseServices) return;
+    // 角标独立于侧栏是否挂载；直接复用未读视图的索引订阅，不让活动帧触发 Root 渲染。
+    const source = buildGlobalTaskListSource(tabs.filter(isWorkspaceTab));
+    let previous: string[] | undefined;
+    const observer = observeGlobalTaskList({
+      source,
+      query: buildUnreadTaskQuery(source.scopes),
+      controller: baseServices.windowControllerService,
+      service: baseServices.zcodeTaskService,
+      taskListVersionSignature: "",
+      onResult({ items }) {
+        const keys = items.map(unreadTaskKey).sort();
+        if (
+          previous?.length === keys.length &&
+          keys.every((key, index) => previous![index] === key)
+        ) {
+          return;
+        }
+        previous = keys;
+        platform.syncWindowUnreadTasks(keys);
+      },
+      onError(error) {
+        // 查询失败不是全部已读。保留上次快照，等下一次索引变更或重新连接。
+        logger.warn("[Root] 未读任务角标同步失败", error);
+      },
+    });
+    return observer.dispose;
+  }, [baseServices, isDesktop, platform, tabs]);
 
   const activeTabId = useTabStore((state: TabStoreState) => state.activeTabId);
   const activeTabCandidate = useTabStore((state: TabStoreState) =>

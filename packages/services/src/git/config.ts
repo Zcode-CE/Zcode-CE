@@ -1,3 +1,4 @@
+// Modified by ZCode: 按 Windows 环境键语义隔离宿主的 Git 配置，保留服务自己的命令环境。
 import { join } from "node:path";
 
 export const DEFAULT_GIT_DISCOVERY_TIMEOUT_MS = 3_000;
@@ -31,7 +32,7 @@ const WINDOWS_GIT_BINARY_CANDIDATES = [
   join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Git", "cmd", "git.exe"),
   join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Git", "bin", "git.exe"),
 ];
-const GIT_LOCAL_ENV_VARS = [
+const GIT_LOCAL_ENV_VARS = new Set([
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
   "GIT_COMMON_DIR",
   "GIT_CONFIG",
@@ -48,7 +49,15 @@ const GIT_LOCAL_ENV_VARS = [
   "GIT_REPLACE_REF_BASE",
   "GIT_SHALLOW_FILE",
   "GIT_WORK_TREE",
-];
+]);
+const FIXED_GIT_COMMAND_ENV = {
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_PAGER: "cat",
+  PAGER: "cat",
+  TERM: "dumb",
+  LC_ALL: "C",
+  LANG: "C",
+};
 
 export function getGitBinaryCandidates(): string[] {
   const candidates = [process.env.ZCODE_GIT_BINARY?.trim(), "git"];
@@ -60,26 +69,21 @@ export function getGitBinaryCandidates(): string[] {
 }
 
 export function getGitCommandEnv(): NodeJS.ProcessEnv {
-  const env = {
-    ...process.env,
-  };
-
-  // pre-push hook 会向子进程注入当前仓库的 GIT_DIR/GIT_WORK_TREE 等 local env。
-  // 如果这里原样透传，Git 服务命令会“串仓”到 hook 所在仓库，临时仓库/远端仓库操作都会被污染。
-  // 统一先清理 local env，再叠加 ZCode 约束变量，保证命令只依赖显式 cwd。
-  for (const variableName of GIT_LOCAL_ENV_VARS) {
-    delete env[variableName];
+  const env: NodeJS.ProcessEnv = { ...FIXED_GIT_COMMAND_ENV };
+  // pre-push hook 注入的 GIT_DIR 等会让命令串仓，残留的配置序号还会干扰 filter 覆写。
+  // Windows 环境变量不区分大小写，必须连异大小写的同名键一起去掉。
+  for (const [key, value] of Object.entries(process.env)) {
+    const upper = key.toUpperCase();
+    if (
+      GIT_LOCAL_ENV_VARS.has(upper) ||
+      /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(upper) ||
+      Object.hasOwn(FIXED_GIT_COMMAND_ENV, upper)
+    ) {
+      continue;
+    }
+    env[key] = value;
   }
-
-  return {
-    ...env,
-    GIT_OPTIONAL_LOCKS: "0",
-    GIT_PAGER: "cat",
-    PAGER: "cat",
-    TERM: "dumb",
-    LC_ALL: "C",
-    LANG: "C",
-  };
+  return env;
 }
 
 export function getGitNullDevicePath(): string {

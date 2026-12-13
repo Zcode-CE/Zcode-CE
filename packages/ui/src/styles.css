@@ -1,7 +1,7 @@
 @import "tailwindcss" source(".");
 @import "tw-animate-css";
 @import "tailwind-scrollbar-hide/v4";
-@import "shadcn/tailwind.css";
+@import "./shadcn-tailwind.css";
 @import "@xterm/xterm/css/xterm.css";
 @import "katex/dist/katex.min.css";
 @import "./nativeMediaControls.css";
@@ -23,23 +23,7 @@
  * 通过独立平台 variant 使用真实 Window Controls Overlay 安全区；普通 Web 不继承该规则。 */
 @custom-variant platform-windows-desktop (&:where(.platform-windows-desktop, .platform-windows-desktop *));
 
-/*
- * 当前 UI 直接使用了 shadcn 的 radix-mira 风格组件源码，这些组件大量依赖
- * data-active / data-horizontal / data-vertical 这类语义 variant。
- * 上游并不是靠单个组件手写 data-[state=active]，而是通过 shadcn/tailwind.css 里的
- * @custom-variant 把 Radix 的 data-state、data-orientation 统一映射过来。
- * 之前仓库只引了 tailwindcss，本地编译就只会匹配裸 data-active 属性，
- * 导致 Tabs、Separator、ScrollArea、ButtonGroup 等一批组件样式“类名在、效果不在”。
- * 这里按官方 registry 的接法补上 shadcn/tailwind.css 和 tw-animate-css，
- * 让这批组件一次性恢复和上游一致的编译语义与动画工具类。
- */
-
-/*
- * styles.css 是从 @zcode/ui 包里被 web/desktop 间接引入的，Tailwind v4 在这种工作区场景下
- * 仅靠 source(".") 不能稳定把 UI 包里的 TSX 组件都加入扫描，像 Select 这类新组件用到的
- * bg-popover、shadow-md、overflow-x-hidden 等 utility 会直接缺席，页面就只剩下一部分“碰巧命中”的通用类。
- * 这里显式补一条 @source，让 Tailwind 始终扫描 UI 包源码，避免下拉框、菜单这类组件渲染成半残状态。
- */
+/* Web 和 Desktop 入口在包外，显式扫描组件以保留 Radix 状态样式。 */
 @source "./**/*.{ts,tsx}";
 /* 云端模板常用样式的构建保障，不是运行时 class 白名单。 */
 @source inline("text-center text-ui-base/relaxed text-foreground-subtle font-semibold font-normal text-foreground whitespace-nowrap underline decoration-foreground-subtle decoration-dashed underline-offset-4");

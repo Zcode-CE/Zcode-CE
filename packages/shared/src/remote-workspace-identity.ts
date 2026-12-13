@@ -12,6 +12,11 @@
 // identity）需要还原出真实 workspacePath 作为会话 workingDirectory。
 import type { RemoteTarget } from "./remoteTarget.js";
 
+/** Host 绑定的业务目录不随 Agent 的启动目录或运行时 cd 改变。 */
+export const ZCODE_WORKSPACE_PATH_ENV = "ZCODE_WORKSPACE_PATH";
+/** 远端身份用于隔离，不作为文件路径。 */
+export const ZCODE_WORKSPACE_IDENTITY_ENV = "ZCODE_WORKSPACE_IDENTITY";
+
 export type RemoteWorkspaceIdentityKind = "ssh" | "wsl" | "docker";
 
 export interface ParsedRemoteWorkspaceIdentity {

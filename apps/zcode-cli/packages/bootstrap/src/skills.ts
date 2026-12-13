@@ -3,7 +3,6 @@ import { createConfig } from "@zcode/adapters/config";
 import { createNodeSkillAdapter } from "@zcode/adapters/skills";
 import type { Logger, SkillContent, SkillDiagnostic, SkillLoadOutcome } from "@zcode/contracts";
 import { resolveZCodePlugins } from "./plugins.js";
-import { collectDisabledPaths } from "./skill-command-overrides.js";
 
 export interface ListZCodeSkillsOptions {
   env?: NodeJS.ProcessEnv;
@@ -95,22 +94,24 @@ function createSkillDiscovery(options: ListZCodeSkillsOptions):
       workingDirectory,
     };
   }
-  const pluginOutcome = resolveZCodePlugins({
-    configResult,
-    env: options.env,
-    logger: options.logger,
-    projectConfigPath: options.projectConfigPath,
-    skipUserConfig: options.skipUserConfig,
-    userConfigPath: options.userConfigPath,
-    workingDirectory,
-  });
+  // 插件全局关闭时没有插件技能可发现，也不应为了列举本地技能初始化插件缓存。
+  const pluginRoots = configResult.config.plugins.enabled
+    ? resolveZCodePlugins({
+        configResult,
+        env: options.env,
+        logger: options.logger,
+        projectConfigPath: options.projectConfigPath,
+        skipUserConfig: options.skipUserConfig,
+        userConfigPath: options.userConfigPath,
+        workingDirectory,
+      }).skillRoots
+    : undefined;
 
   return {
     enabled: true,
     skillPort: createNodeSkillAdapter({
-      extraRoots: configResult.config.skills.roots,
-      extraResolvedRoots: pluginOutcome.skillRoots,
-      disabledPaths: collectDisabledPaths(configResult.config.skillOverrides),
+      session: configResult.sources.skills,
+      extraResolvedRoots: pluginRoots,
     }),
     workingDirectory,
   };

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { documentPluginAssets } from "../../bootstrap/src/app/document-plugin-assets.ts";
 
 export const seaOfficialPluginAssetPrefix = "zcode-official-plugins/";
 export const seaOfficialPluginManifestAssetKey = `${seaOfficialPluginAssetPrefix}manifest.json`;
@@ -16,61 +17,6 @@ const browserUseRequiredRuntimePaths = [
   "skills/control-browser/SKILL.md",
   "skills/web-gui-tester/SKILL.md",
 ];
-
-// 四个内容型插件（office 三件 + pdf）：只有 skills/agents/scripts（check_office.py 之类），
-// 没有 MCP server、没有构建产物。requiresRuntime: false 让 collectSeaOfficialPluginAssets()
-// 跳过 assertPluginRuntime() 的 dist/mcp/server.js 校验 —— 那个校验对内容型插件必然失败。
-// office 三件此前完全没进这份清单，SEA 单文件可执行里因此不含 office 插件，用 SEA 发行
-// 的用户拿不到 Office 能力；pdf 是同一批补齐的（C33）。
-// version 取 official-plugin-definitions.ts 的 definition.value（权威归属）：
-// 不一致会导致运行时按版本精确匹配失败、seed 不生效。个别插件（computer-use）
-// 的 plugin.json manifest 版本与之有意不同，见该定义处的版本追踪注释。
-//
-// pdf 的 Node 载荷（scripts/pdf-node/*.cjs）不在源码树里（由 esbuild 现场产出），
-// 所以 pdf 的 requiredSeedPaths 只有在载荷 staging 之后才可满足：build-sea 会先用
-// prepareSeaPluginNodePayloads() 把四个内容插件连同 office-node/pdf-node 载荷一起 stage
-// 到暂存副本，再通过 pluginRoots 让本收集器读那份副本。若直接用源码树收集 pdf，
-// assertPluginRequiredSeedAssets() 会抛 missing —— 这条硬校验就是"载荷没 stage 就发包"
-// 的构建期护栏（远端 prepare-prebuilds.mjs 是同款的两段式，见 remotePdfNodePayloadPaths
-// 的注释）。
-// office 三件：源码树里只有正文（skills/agents/scripts/check_office.py），
-// requiredSeedPaths 与 official-plugin-definitions.ts 的同名条目一致。
-const officeContentSeaPlugins = [
-  { name: "documents", skill: "docx" },
-  { name: "presentations", skill: "pptx" },
-  { name: "spreadsheets", skill: "xlsx" },
-].map(({ name, skill }) => ({
-  marketplace: "zcode-plugins-official",
-  name,
-  packageName: `@zcode/${name}-plugin`,
-  requiresRuntime: false,
-  requiredSeedPaths: ["agents/visual-judge.md", `skills/${skill}/SKILL.md`],
-  rootPath: join("packages", `${name}-plugin`),
-  version: "0.1.7",
-}));
-
-// pdf 的 Node 载荷（pdfkit/fontkit 自包含 bundle）不在源码树（esbuild 现场产出），
-// 由 prepareSeaPluginNodePayloads() stage 进暂存副本后经 pluginRoots 收集。
-// requiredSeedPaths 与 official-plugin-definitions.ts 的 pdf 条目（含
-// OFFICIAL_PDF_EXTRA_REQUIRED_SEED_PATHS）完全一致 —— 载荷没 stage 进副本时构建期
-// 就会抛 missing，不会把"插件在、能力不在"的残缺资产嵌进二进制（task-6 实测过的失效形态）。
-const pdfNodePayloadRequiredPaths = ["scripts/pdf-node/pdfkit.cjs", "scripts/pdf-node/fontkit.cjs"];
-const pdfSeaPlugin = {
-  marketplace: "zcode-plugins-official",
-  name: "pdf",
-  packageName: "@zcode/pdf-plugin",
-  requiresRuntime: false,
-  requiredSeedPaths: [
-    "agents/visual-judge.md",
-    "skills/pdf/SKILL.md",
-    ...pdfNodePayloadRequiredPaths,
-    "scripts/pdf-build.mjs",
-    "scripts/check_pdf.mjs",
-    "scripts/pdf-fonts.mjs",
-  ],
-  rootPath: join("packages", "pdf-plugin"),
-  version: "0.1.7",
-};
 
 // Computer Use（对外插件名 computer-use，包目录 zcode-cua-plugin）：内容型条目 ——
 // docs/scripts/skills 都在源码树，requiresRuntime: false（node_repl 宿主由独立的
@@ -125,9 +71,15 @@ export const officialSeaPlugins = [
 
   cuaSeaPlugin,
 
-  ...officeContentSeaPlugins,
-
-  pdfSeaPlugin,
+  ...documentPluginAssets.map(({ name, requiredSeedPaths, version }) => ({
+    marketplace: "zcode-plugins-official",
+    name,
+    packageName: `@zcode/${name}-plugin`,
+    requiresRuntime: false,
+    requiredSeedPaths,
+    rootPath: join("packages", `${name}-plugin`),
+    version,
+  })),
 ];
 
 export const collectSeaOfficialPluginAssets = async ({
@@ -136,8 +88,7 @@ export const collectSeaOfficialPluginAssets = async ({
   stagingDirectory,
   // 插件名 → 暂存副本绝对路径：内容插件的 Node 载荷不在源码树，由 build-sea 先用
   // prepareSeaPluginNodePayloads() 把插件 stage 到副本（载荷写进副本的 scripts/*-node/），
-  // 再经此参数让收集器读副本而非源码树。缺省时全程读源码树（pdf 除外 —— 它的
-  // requiredSeedPaths 含载荷路径，在纯源码树上必然抛 missing，见 pdfSeaPlugin 注释）。
+  // 文档插件必须从该副本收集，缺少生成库会在打包时失败。
   pluginRoots = {},
 } = {}) => {
   const files = [];

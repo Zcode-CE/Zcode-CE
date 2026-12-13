@@ -3,7 +3,6 @@ import { databaseStartupControlSchema, databaseStartupStateSchema } from "./data
 import { mcpAppInstanceSchema } from "./mcp-apps/instance.js";
 /* eslint-disable max-lines -- 运行时 schema 当前集中在共享包入口，外部 relay payload 校验加入后先保持单一导出面。 */
 import { z } from "zod";
-import { zcodeProcessDiagnosticSchema } from "./process-diagnostic.js";
 import { browserCommandSchema } from "./browser-use/commands.js";
 import { browserCommandResultSchema } from "./browser-use/result.js";
 import { REMOTE_ASSET_INSTALL_MODES } from "./remoteAssetInstallMode.js";
@@ -20,9 +19,7 @@ import {
   zcodeProcessResourceSampleSchema,
 } from "./zcode-protocol/index.js";
 import { zcodeTaskModeSchema } from "./zcode-task-mode-schema.js";
-import { PROTOCOL_V4_LIMITS } from "./zcode-protocol-v4/core.js";
 import { errorAttributionSchema } from "./zcode-protocol-v4/snapshot.js";
-import { sessionWorkflowActivitySchema } from "./zcode-protocol-v4/sessions-index-workflow-activity.js";
 import {
   taskOwnerCommandDeliverySchema,
   taskOwnerCommandRequestSchema,
@@ -641,93 +638,18 @@ export { zcodeProviderSchema };
 
 export const zcodeTaskMigrationSourceSchema = z.enum(["claudeCode"]);
 
-export const hostAgentProcessSpawnedResponseSchema = z.object({
+const hostAgentProcessSpawnedResponseSchema = z.object({
   type: z.literal("agent-process-spawned"),
-  /** 进程泳道（mcp-status 等），旧 Host 不带该字段。 */
-  lane: nonEmptyStringSchema.optional(),
   pid: z.number().int().positive(),
   provider: zcodeProviderSchema,
   workspacePath: nonEmptyStringSchema,
-  command: z.string(),
-  args: z.array(z.string()),
   startedAt: z.number().int().nonnegative(),
-  runtimeGeneration: z.number().int().positive().optional(),
-  runtimeInstanceId: nonEmptyStringSchema.optional(),
 });
-export type HostAgentProcessSpawnedResponse = z.infer<typeof hostAgentProcessSpawnedResponseSchema>;
 
-export const hostAgentProcessReadyResponseSchema = z.object({
-  type: z.literal("agent-process-ready"),
-  /** 进程泳道（mcp-status 等），旧 Host 不带该字段。 */
-  lane: nonEmptyStringSchema.optional(),
-  pid: z.number().int().positive(),
-  provider: zcodeProviderSchema,
-  workspacePath: nonEmptyStringSchema,
-  readyAt: z.number().int().nonnegative(),
-  startupDurationMs: z.number().int().nonnegative(),
-  runtimeGeneration: z.number().int().positive(),
-  runtimeInstanceId: nonEmptyStringSchema,
-});
-export type HostAgentProcessReadyResponse = z.infer<typeof hostAgentProcessReadyResponseSchema>;
-
-export const hostAgentProcessExitedResponseSchema = z.object({
+const hostAgentProcessExitedResponseSchema = z.object({
   type: z.literal("agent-process-exited"),
-  /** 进程泳道（mcp-status 等），旧 Host 不带该字段。 */
-  lane: nonEmptyStringSchema.optional(),
   pid: z.number().int().positive(),
-  provider: zcodeProviderSchema,
-  workspacePath: nonEmptyStringSchema,
-  exitCode: z.number().int().nullable(),
-  signal: z.string().nullable(),
-  endedAt: z.number().int().nonnegative(),
-  terminationKind: z.enum(["expected", "unexpected", "watchdog_recycle"]),
-  terminationReason: z.string().optional(),
-  /** rolling-upgrade 兼容：旧 Host 缺字段时 desktop 映射 crash_phase=unknown。 */
-  runtimeReady: z.boolean().optional(),
-  runtimeGeneration: z.number().int().positive(),
-  runtimeInstanceId: nonEmptyStringSchema.optional(),
-  uptimeMs: z.number().int().nonnegative(),
-  stderrLineCount: z.number().int().nonnegative(),
-  stderrTail: z.array(z.string().max(1_100)).max(20).optional(),
 });
-
-export type HostAgentProcessExitedResponse = z.infer<typeof hostAgentProcessExitedResponseSchema>;
-
-export const hostAgentProcessErrorResponseSchema = z.object({
-  type: z.literal("agent-process-error"),
-  /** 进程泳道（mcp-status 等），旧 Host 不带该字段。 */
-  lane: nonEmptyStringSchema.optional(),
-  pid: z.number().int().positive().nullable(),
-  provider: zcodeProviderSchema,
-  workspacePath: nonEmptyStringSchema,
-  command: z.string(),
-  args: z.array(z.string()),
-  errorName: nonEmptyStringSchema,
-  errorCode: z.string().optional(),
-  errorMessage: z.string(),
-  errorStack: z.string().optional(),
-  runtimeGeneration: z.number().int().positive(),
-  runtimeInstanceId: nonEmptyStringSchema.optional(),
-  occurredAt: z.number().int().nonnegative(),
-});
-
-export type HostAgentProcessErrorResponse = z.infer<typeof hostAgentProcessErrorResponseSchema>;
-
-export const hostAgentProcessExceptionResponseSchema = z
-  .object({
-    type: z.literal("agent-process-exception"),
-    lane: nonEmptyStringSchema.optional(),
-    pid: z.number().int().positive(),
-    provider: zcodeProviderSchema,
-    workspacePath: nonEmptyStringSchema,
-    runtimeGeneration: z.number().int().positive(),
-    runtimeInstanceId: nonEmptyStringSchema,
-    diagnostic: zcodeProcessDiagnosticSchema,
-  })
-  .strict();
-export type HostAgentProcessExceptionResponse = z.infer<
-  typeof hostAgentProcessExceptionResponseSchema
->;
 
 /**
  * services 打标后的 CLI 资源样本。
@@ -1124,10 +1046,7 @@ export const hostResponseMessageSchema = z.discriminatedUnion("type", [
   hostRemoteWorkspaceClosedResponseSchema,
   hostLogResponseSchema,
   hostAgentProcessSpawnedResponseSchema,
-  hostAgentProcessReadyResponseSchema,
   hostAgentProcessExitedResponseSchema,
-  hostAgentProcessErrorResponseSchema,
-  hostAgentProcessExceptionResponseSchema,
   hostAgentResourceSampleResponseSchema,
   hostResourceSampleResponseSchema,
   hostMcpResourceSamplesResponseSchema,

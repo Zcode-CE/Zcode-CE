@@ -19,7 +19,6 @@ import type {
   TaskUsageState,
 } from "@/store/zcodeSessionStoreTypes.js";
 import { getDefaultWorkspaceState } from "@/store/zcodeSessionStoreTypes.js";
-import { clearPersistedComposerDraft } from "@/lib/chatComposerDraftStorage.js";
 import { areConfigOptionsEquivalent } from "@/lib/configOptionsEquality.js";
 import {
   getTaskRuntimeState,
@@ -840,9 +839,7 @@ export function createTaskSlice(set: SetFn) {
     },
 
     removeTaskState: (workspacePath: string, taskId: string, workspaceIdentity?: string) => {
-      // task 删除会清内存 task state，但 composer 草稿还有桌面端 localStorage 桶。
-      // 如果不在统一删除 action 里同步清理，重启后已删除 task 的草稿会继续残留。
-      clearPersistedComposerDraft(workspacePath, taskId, workspaceIdentity);
+      // 归档也会释放运行时，草稿只能在确认永久删除后清理。
       set((state) => {
         const workspaceUpdate = updateWorkspaceState(
           state,
@@ -857,8 +854,6 @@ export function createTaskSlice(set: SetFn) {
               [taskId]: _removedTaskConfigOptionsStatus,
               ...restTaskConfigOptionsStatusByTaskId
             } = current.taskConfigOptionsStatusByTaskId;
-            const { [taskId]: _removedTaskUnread, ...restTaskUnreadByTaskId } =
-              current.taskUnreadByTaskId;
             const { [taskId]: _removedTaskMeta, ...restOptimisticTaskListByTaskId } =
               current.optimisticTaskListByTaskId;
             const {
@@ -880,7 +875,6 @@ export function createTaskSlice(set: SetFn) {
               taskUiByTaskId: restTaskUiByTaskId,
               taskConfigOptionsByTaskId: restTaskConfigOptionsByTaskId,
               taskConfigOptionsStatusByTaskId: restTaskConfigOptionsStatusByTaskId,
-              taskUnreadByTaskId: restTaskUnreadByTaskId,
               optimisticTaskListByTaskId: restOptimisticTaskListByTaskId,
               promotedGroupedDraftTaskByTaskId: restPromotedGroupedDraftTaskByTaskId,
             };
@@ -890,7 +884,12 @@ export function createTaskSlice(set: SetFn) {
 
         return {
           ...workspaceUpdate,
-          taskNavHistory: removeTaskFromHistory(state.taskNavHistory, taskId),
+          taskNavHistory: removeTaskFromHistory(
+            state.taskNavHistory,
+            workspacePath,
+            taskId,
+            workspaceIdentity,
+          ),
         };
       });
     },

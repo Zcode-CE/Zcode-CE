@@ -18,6 +18,23 @@ import { createAuthorizationProbeController } from "../src/authorizationProbeCon
 
 const outcome = (value: "authorized" | "unauthorized" | "unreachable") => value;
 
+test("旧连接的迟到 401 不能覆盖已恢复或主动断开的新状态", async () => {
+  let denied = 0;
+  const controller = createAuthorizationProbeController({
+    probe: async () => "unauthorized",
+    onUnauthorized: () => denied++,
+  });
+  for (const phase of ["connected", "disconnected"] as const) {
+    controller.notifyConnectionState("reconnecting", 0);
+    controller.notifyConnectionState(phase, 0);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(denied, 0);
+  }
+  controller.notifyConnectionState("reconnecting", 0);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(denied, 1);
+});
+
 test("探测落在服务重启窗口（unreachable）后，下一个 attempt 必须重新探测并切到未授权", async () => {
   const sequences: Array<"authorized" | "unauthorized" | "unreachable"> = [
     "unreachable", // 第 1 次：服务正在重启，/api 也连不上（本缺陷的触发条件）

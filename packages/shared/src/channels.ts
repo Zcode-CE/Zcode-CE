@@ -219,15 +219,12 @@ export const PlatformChannels = {
   WebServiceStart: "webService:start",
   WebServiceStop: "webService:stop",
   WebServiceConnectionInfo: "webService:connectionInfo",
-  /** Main → Renderer：探活结论变化时的广播（入口据此回显，**不轮询**）。 */
+  /** Main → Renderer：探活变化、断开或轮换成功后广播无令牌状态，通知窗口重读。 */
   WebServiceChanged: "webService:changed",
   /**
    * 连接面（谁连着）三条通道（spec §6.4）。读一条、写两条。
    *
-   * 与上面五条的差别：那五条描述的是服务面（进程/监听/端口/令牌），
-   * 这三条描述的是连接面（哪些客户端连在这个服务上）。spec §3.5 把两面分给不同渲染面
-   * （Web 面板只看连接面，桌面面板两面都有），所以通道也分开 —— 合成一条会让
-   * "Web 面板不提供令牌轮换"这条决策失去可断言的边界。
+   * 桌面面板列出当前连接，不保存设备档案。浏览器不提供管理面板。
    *
    * 令牌不变式对本组同样成立：WebServiceConnections 的载荷是服务端连接清单，
    * 不含令牌；main 侧为了请求服务端会在进程内部带上令牌，但它不跨 IPC 边界。
@@ -238,7 +235,7 @@ export const PlatformChannels = {
   /**
    * Renderer → Main：轮换服务端令牌（spec §6.4 的桌面面板专属写动作，决策④）。
    *
-   * 轮换会让所有已连设备立即失效，所以它只由桌面面板触发；Web 面板不暴露该入口。
+   * 只替换并重载文件令牌，不会断开已有连接。
    */
   WebServiceRotateToken: "webService:rotateToken",
   /** Renderer → Main：从用户目录加载 CLI MCP 配置 */
@@ -249,8 +246,8 @@ export const PlatformChannels = {
   Log: "zcode:log",
   /** Renderer → Main：同步当前窗口所有 tab 的 workspace 路径 */
   SyncWindowTabs: "zcode:sync-window-tabs",
-  /** Renderer → Main：同步当前窗口的未读 task 数 */
-  SyncWindowUnreadCount: "zcode:sync-window-unread-count",
+  /** Renderer → Main：替换当前窗口的未读任务键集合 */
+  SyncWindowUnreadTasks: "zcode:sync-window-unread-tasks",
   /** Renderer → Main：当前窗口 active task，只更新 Main 的临时焦点映射。 */
   SyncActiveTaskSession: "zcode:sync-active-task-session",
   /** Renderer → Main：同步 main 进程需即时感知的应用设置 */
@@ -470,6 +467,7 @@ export const PlatformChannels = {
   OpenInEditor: "zcode:open-in-editor",
   /** Renderer → Main：执行桌面窗口级命令 */
   ExecuteDesktopCommand: "zcode:execute-desktop-command",
+  ChangeDataBaseDir: "zcode:change-data-base-dir",
   /** Renderer → Main：同步应用菜单语言，用于重建原生菜单 */
   SetApplicationLocale: "zcode:set-application-locale",
   /** Renderer → Main：同步标题栏亮暗色，用于原生窗口控制按钮配色 */
@@ -657,13 +655,8 @@ export const HostResponseTypes = {
   Log: "log",
   /** host 内拉起新的 agent 子进程 */
   AgentProcessSpawned: "agent-process-spawned",
-  /** host 内 agent runtime 首次通过模型执行门禁 */
-  AgentProcessReady: "agent-process-ready",
   /** host 内的 agent 子进程退出 */
   AgentProcessExited: "agent-process-exited",
-  /** host 内的 agent 子进程启动失败 */
-  AgentProcessError: "agent-process-error",
-  AgentProcessException: "agent-process-exception",
   /** host → main：CLI 进程内自采样的 CPU / RSS */
   AgentResourceSample: "agent-resource-sample",
   /** host → main：Host 进程自身每 60 秒自采的 CPU / RSS / heap（资源遥测 host 角色的 heap 来源） */
@@ -843,8 +836,8 @@ export interface PlatformChannelMap {
     request: { level: "info" | "warn" | "error"; args: unknown[] };
     response: void;
   };
-  [PlatformChannels.SyncWindowUnreadCount]: {
-    request: number;
+  [PlatformChannels.SyncWindowUnreadTasks]: {
+    request: readonly string[];
     response: void;
   };
   [PlatformChannels.SyncAppSettings]: {
@@ -1236,6 +1229,10 @@ export interface PlatformChannelMap {
   };
   [PlatformChannels.CloseActiveContextRequest]: {
     request: void;
+    response: void;
+  };
+  [PlatformChannels.ChangeDataBaseDir]: {
+    request: string;
     response: void;
   };
   [PlatformChannels.ExecuteDesktopCommand]: {

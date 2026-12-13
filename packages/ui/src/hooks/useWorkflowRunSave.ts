@@ -1,5 +1,5 @@
-// 完成卡与 run 侧板共用的「保存 / 再次运行」控制器（docs/dynamic-workflow/transcript-and-notifications.md
-// 「Saving the run, and running it again」）。
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
+// 完成卡与 run 侧板共用的「保存 / 再次运行」控制器。
 //
 // 一个 hook 而不是两份接线：同一个 run 在卡上与侧板上必须说同一句话、走同一条命令。它负责
 //   1. 这次 run 对应哪个已保存工作流（推导，缓存在 workflowRunSavedStore）；

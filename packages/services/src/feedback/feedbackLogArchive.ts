@@ -1,10 +1,14 @@
-import { constants, createWriteStream } from "node:fs";
+import { constants, createWriteStream, type Stats } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
 import { join, posix } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { stripVTControlCharacters } from "node:util";
 import { ZipFile } from "yazl";
 import {
+  describeSkippedLogFiles,
+  isDiagnosticLogText,
+  type LogFileSkipReason,
   LOG_REDACTION_NOTICE_LINES,
   redactLogTextContent,
   ZCODE_VERSION,
@@ -28,12 +32,11 @@ function decodeDiagnosticLog(buffer: Buffer): string | null {
         : buffer[0] === 0xfe && buffer[1] === 0xff
           ? "utf-16be"
           : "utf-8";
-    const text = new TextDecoder(encoding, { fatal: true }).decode(buffer);
-    for (const character of text) {
-      const code = character.charCodeAt(0);
-      if (code < 32 && code !== 9 && code !== 10 && code !== 13) return null;
-    }
-    return text;
+    // 彩色终端日志的 ESC 不是二进制。先剥离 VT 序列，也避免着色把字段名切断。
+    const text = stripVTControlCharacters(
+      new TextDecoder(encoding, { fatal: true }).decode(buffer),
+    );
+    return isDiagnosticLogText(text) ? text : null;
   } catch {
     return null;
   }
@@ -62,13 +65,19 @@ export async function createFeedbackDiagnosticArchive(options: {
   const outputDir = await mkdtemp(join(options.outputRootDir, "archive-"));
   const path = join(outputDir, "zcode-diagnostic-logs.zip");
   const entries: Array<{ name: string; data: Buffer }> = [];
-  const skippedLogFilesByReason: Record<string, number> = {};
-  const skipLogFile = (reason: string) => {
+  const skippedLogFilesByReason: Partial<Record<LogFileSkipReason, number>> = {};
+  const skipLogFile = (reason: LogFileSkipReason) => {
     skippedLogFilesByReason[reason] = (skippedLogFilesByReason[reason] ?? 0) + 1;
   };
   let totalBytes = 0;
   let visited = 0;
   const budget = Math.min(options.maxTotalBytes ?? MAX_TOTAL_BYTES, MAX_TOTAL_BYTES);
+  const rejectionReason = (info: Stats): LogFileSkipReason | undefined => {
+    if (!info.isFile() || info.nlink !== 1) return "unsafe-path";
+    if (!isToday(info.mtimeMs)) return "not-today";
+    if (info.size > MAX_FILE_BYTES) return "file-limit";
+    if (totalBytes + info.size > budget) return "archive-limit";
+  };
   try {
     options.onProgress?.({ processedBytes: 0, totalBytes: 0 });
     for (const source of options.sources) {
@@ -99,14 +108,13 @@ export async function createFeedbackDiagnosticArchive(options: {
             continue;
           }
           const info = await lstat(absolutePath).catch(() => null);
-          if (
-            !info?.isFile() ||
-            info.nlink !== 1 ||
-            info.size > MAX_FILE_BYTES ||
-            totalBytes + info.size > budget ||
-            !isToday(info.mtimeMs)
-          ) {
-            skipLogFile("metadata-policy");
+          if (!info) {
+            skipLogFile("read-failed");
+            continue;
+          }
+          const reason = rejectionReason(info);
+          if (reason) {
+            skipLogFile(reason);
             continue;
           }
           // O_NOFOLLOW 防止检查后把文件替换为链接；按打开后的 inode 再校验。
@@ -115,37 +123,39 @@ export async function createFeedbackDiagnosticArchive(options: {
             constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
           ).catch(() => null);
           if (!handle) {
-            skipLogFile("open-failed");
+            skipLogFile("read-failed");
             continue;
           }
           try {
-            const opened = await handle.stat();
-            if (
-              !opened.isFile() ||
-              opened.nlink !== 1 ||
-              opened.ino !== info.ino ||
-              opened.dev !== info.dev ||
-              !isToday(opened.mtimeMs) ||
-              opened.size > MAX_FILE_BYTES ||
-              totalBytes + opened.size > budget
-            ) {
-              skipLogFile("opened-file-policy");
+            const opened = await handle.stat().catch(() => null);
+            if (!opened) {
+              skipLogFile("read-failed");
+              continue;
+            }
+            const openedReason = rejectionReason(opened);
+            if (openedReason || opened.ino !== info.ino || opened.dev !== info.dev) {
+              skipLogFile(openedReason ?? "file-changed");
               continue;
             }
             // 日志追加是正常场景：只读打开时确认的长度，后续追加留待下次归档。
             // 不能用 size+1 探测增长并丢弃整份 active 日志；短读则仍保守跳过。
             const bytes = Buffer.alloc(opened.size);
             let length = 0;
-            while (length < bytes.length) {
-              const read = await handle.read(bytes, length, bytes.length - length, length);
-              if (!read.bytesRead) break;
-              length += read.bytesRead;
-            }
-            if (length !== opened.size) {
-              skipLogFile("short-read");
+            try {
+              while (length < bytes.length) {
+                const read = await handle.read(bytes, length, bytes.length - length, length);
+                if (!read.bytesRead) break;
+                length += read.bytesRead;
+              }
+            } catch {
+              skipLogFile("read-failed");
               continue;
             }
-            const text = decodeDiagnosticLog(bytes.subarray(0, length));
+            if (length !== opened.size) {
+              skipLogFile("file-changed");
+              continue;
+            }
+            const text = decodeDiagnosticLog(bytes);
             if (text === null) {
               skipLogFile("unsupported-text");
               continue;
@@ -183,8 +193,7 @@ export async function createFeedbackDiagnosticArchive(options: {
           `skippedLogFilesByReason: ${JSON.stringify(skippedLogFilesByReason)}`,
           "Scope: diagnostic text log files modified today (local time); every file passes through the structured redaction described below.",
           ...LOG_REDACTION_NOTICE_LINES,
-          // 与导出日志不同：这里宁可少文件也不把未脱敏内容发出去，所以二进制文件不打包。
-          "- 二进制（无法解码为文本）的文件：未脱敏（二进制），因此不纳入本归档。",
+          describeSkippedLogFiles(skippedLogFilesByReason),
         ].join("\n"),
       ),
       "about.txt",

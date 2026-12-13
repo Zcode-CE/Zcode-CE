@@ -17,6 +17,8 @@ interface AtomicWriteTextOptions {
   lockMaxWaitMs?: number;
   tempFileStaleMs?: number;
   useFileLock?: boolean;
+  /** 要求临时文件落盘后才替换；替换后的目录同步由知道提交边界的调用方负责。 */
+  flushBeforeRename?: boolean;
   beforeRename?: () => void | Promise<void>;
   runRename?: (renameFile: () => Promise<void>) => Promise<void>;
 }
@@ -136,7 +138,7 @@ export async function atomicWriteText(
       options?.tempFileStaleMs ?? DEFAULT_TEMP_FILE_STALE_MS,
     );
     maybeThrowInjectedFsFault({ operation: "writeFile", path: tempFile });
-    await writeFile(tempFile, content, "utf-8");
+    await writeFile(tempFile, content, options?.flushBeforeRename ? { flush: true } : "utf-8");
     await options?.beforeRename?.();
     // Windows Defender、索引服务或另一个窗口可能短暂占用目标 JSON，
     // 导致原子替换 rename 抛 EPERM/EBUSY/EACCES。这里只对这类临时锁做短暂重试，

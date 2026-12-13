@@ -1,3 +1,4 @@
+// Modified by ZCode: docker exec 被信号中断时传递失败状态。
 import { spawn, execFile } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
@@ -8,7 +9,10 @@ import type {
   RemoteUploadOptions,
   StdioStream,
 } from "@zcode/server/remote/backend.js";
-import { createCloseEventController } from "@zcode/server/remote/closeEvent.js";
+import {
+  createCloseEventController,
+  resolveRemoteExitCode,
+} from "@zcode/server/remote/closeEvent.js";
 import {
   isDockerAvailable,
   listDockerContainers,
@@ -191,21 +195,11 @@ export class DockerBackend implements IRemoteBackend {
         }
 
         const onClose = createCloseEventController();
-        let fired = false;
-        const fireOnce = (code: number) => {
-          if (fired) {
-            return;
-          }
-          fired = true;
-          onClose.fire(code);
-        };
-
-        child.on("exit", (code) => {
-          fireOnce(code ?? 0);
-        });
-        child.on("close", (code) => {
-          fireOnce(code ?? 0);
-        });
+        // close controller 只接受首个终态，不能把信号退出当成成功。
+        const finish = (code: number | null, signal: NodeJS.Signals | null) =>
+          onClose.fire(resolveRemoteExitCode(code, signal));
+        child.on("exit", finish);
+        child.on("close", finish);
 
         resolve({
           stdin,

@@ -1,4 +1,6 @@
+// Modified by ZCode: 运行时与会话索引共用执行终态判据，控制事件不改写结果。
 import type { ExecutionOutputPreview } from "../interfaces/execution.port.js";
+import type { SessionLastOutcome } from "../interfaces/session-store.port.js";
 import type { RuntimeInputPresentation } from "../interfaces/runtime-input-presentation.js";
 /* eslint-disable max-lines -- session event 契约集中在单文件导出，避免 app/agent 协议类型分散后漂移。 */
 // ============================================================
@@ -595,6 +597,8 @@ export interface SessionInputPromotedPayload {
 }
 
 export interface TurnCompletePayload {
+  /** 控制轮只有时间线边界，不代表 Agent 执行成功；普通轮和旧事件可省略。 */
+  executionKind?: TurnExecutionKind;
   response: string;
   tokenCount: number;
   usage?: ModelUsageSummary;
@@ -610,6 +614,25 @@ export interface TurnCompletePayload {
   workflowResultConsumed?: boolean;
   /** 内部抢占（如 sendQueuedNow）只终止当前 turn，不等价于用户手动 Stop 队列。 */
   preserveQueueAutoDrainOnCancel?: boolean;
+}
+
+/** 持久化和实时索引使用同一份事件事实；控制轮只闭合时间线，不改变实际执行结果。 */
+export function sessionTurnOutcome(event: SessionEvent): SessionLastOutcome | undefined {
+  if (event.type === SessionEventType.TurnError) return "error";
+  if (event.type !== SessionEventType.TurnComplete) return undefined;
+  const payload = event.payload as TurnCompletePayload;
+  if (payload.executionKind === "controlOnly") return undefined;
+  switch (payload.resultType) {
+    case "success":
+      return "completed";
+    case "cancelled":
+      return "interrupted";
+    case "error_max_turns":
+    case "error_max_budget":
+    case "error_during_execution":
+    case "error_max_tool_calls":
+      return "error";
+  }
 }
 
 export interface TurnErrorPayload {
@@ -842,6 +865,7 @@ export interface ModelErrorPayload {
 
 export interface ToolCallScheduledPayload {
   toolCallId: ToolCallId;
+  providerExecuted?: boolean;
   assistantMessageId?: MessageId;
   toolName: string;
   input: unknown;

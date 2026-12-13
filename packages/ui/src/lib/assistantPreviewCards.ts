@@ -68,10 +68,23 @@ export interface AssistantPreviewCardFileStatService {
   checkFilesExist(params: { paths: string[] }): Promise<Array<{ path: string; exists: boolean }>>;
 }
 
-const LOCALHOST_URL_RE =
-  /\bhttps?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:[/?#][^\s<>()\]`"'*，。！？；：、]*)?/gi;
-const STRICT_LOCALHOST_URL_RE =
-  /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?(?:[/?#][^\s<>()\]`"'*，。！？；：、]*)?$/i;
+// Modified by ZCode: 对齐上游本地预览的中文边界；抽取和复核共用同一地址规则。
+// 只匹配主机前缀会把 localhost.example.com、localhost:80@other 截成本机网址。
+// 没有路径时必须看到明确的结束符；句点和中文句号也可能是域名分隔符。
+const LOCALHOST_ORIGIN = /https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?/;
+const ORIGIN_END =
+  /(?=[.,;!。]*(?:$|[\s<>()\]`"'*，！？；：、（）【】《》「」“”‘’…—]))|(?<=:\d{1,5})(?=。)/;
+// 全角括号等正文标点会把后文带进标题和导航地址，但汉字和全角字母数字可以是合法路径。
+const URL_SUFFIX =
+  /[/?#][^\s<>()\]`"'*\u2000-\u206f\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]*/;
+const LOCALHOST_URL_RE = new RegExp(
+  String.raw`\b${LOCALHOST_ORIGIN.source}(?:${URL_SUFFIX.source}|${ORIGIN_END.source})`,
+  "gi",
+);
+const STRICT_LOCALHOST_URL_RE = new RegExp(
+  `^${LOCALHOST_ORIGIN.source}(?:${URL_SUFFIX.source})?$`,
+  "i",
+);
 const STRICT_FILE_HTML_URL_RE =
   /^file:\/\/(?:localhost\/|\/|[^/\s<>()\]`"'*，。！？；：、]+\/)[^\s<>()\]`"'*，。！？；：、]+\.html?(?:[?#][^\s<>()\]`"'*，。！？；：、]*)?$/i;
 const MARKDOWN_LINK_RE = /\[([^\]\n]*)\]\(([^)\n]+)\)/g;
@@ -88,15 +101,17 @@ interface PositionedCard {
 }
 
 function normalizeTrailingUrlText(url: string): string {
-  return url.trim().replace(/(?:[*_`]+|[.,;:!?，。！？；：、]+)+$/g, "");
+  return url.trim().replace(/[*_`.,;:!?，。！？；：、]+$/, "");
 }
 
 export function isValidAssistantPreviewWebsiteUrl(url: string): boolean {
-  const trimmedUrl = normalizeTrailingUrlText(url.trim());
+  // 复核的是卡片实际打开的 URL，不能把 localhost_ 等主机再裁成本机地址。
+  const trimmedUrl = url.trim();
   if (!trimmedUrl) return false;
 
   const isLocalHttpUrl = STRICT_LOCALHOST_URL_RE.test(trimmedUrl);
-  const isFileHtmlUrl = STRICT_FILE_HTML_URL_RE.test(trimmedUrl);
+  const isFileHtmlUrl =
+    !isLocalHttpUrl && STRICT_FILE_HTML_URL_RE.test(normalizeTrailingUrlText(trimmedUrl));
   if (!isLocalHttpUrl && !isFileHtmlUrl) return false;
 
   try {

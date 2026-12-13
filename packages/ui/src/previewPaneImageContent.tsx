@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dropdown-menu.js";
 import { toast } from "@/components/ui/toast.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
+import { dataUrlBytes, SVG_DATA_PREFIX } from "@/lib/previewImageDownload.js";
 import { dispatchWorkspaceFileAddToChat } from "@/lib/workspaceFileDrag.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 
@@ -76,19 +77,6 @@ const IMAGE_EXTENSION_BY_MEDIA_TYPE: Record<string, string> = {
   "image/svg+xml": "svg",
 };
 
-function dataUrlBytes(dataUrl: string): { bytes: Uint8Array; mediaType: string } | null {
-  const match = /^data:([^;,]+)(?:;charset=[^;,]+)?;base64,(.*)$/u.exec(dataUrl);
-  if (!match?.[1] || !match[2]) return null;
-  try {
-    const binary = atob(match[2]);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-    return { bytes, mediaType: match[1] };
-  } catch {
-    return null;
-  }
-}
-
 function downloadBaseName(title: string, sourcePath?: string): string {
   const raw = (sourcePath ?? title).replace(/\\/gu, "/").split("/").at(-1) ?? title;
   const withoutExtension = raw.replace(/\.[^./]+$/u, "");
@@ -106,8 +94,11 @@ export function ImagePreviewContent({
   const { intl } = useZCodeIntl();
   const platform = usePlatform();
   const imageRef = useRef<HTMLImageElement | null>(null);
+  const menuAddedToChat = useRef(false);
   const [naturalSize, setNaturalSize] = useState<ImageNaturalSize | null>(null);
-  const [imageLoaded, setImageLoaded] = useState(false);
+  // 切换来源时组件可能复用；沿用上一张的 loaded 会让新图解码前就能复制或添加。
+  const imageLoaded = naturalSize?.source === imageSource;
+  const canAddToChat = imageLoaded && Boolean(sourcePath);
   const [copying, setCopying] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const pixelRatio = useMemo(
@@ -151,7 +142,7 @@ export function ImagePreviewContent({
   }, [copying, imageLoaded, intl]);
 
   const handleAddToChat = useCallback(() => {
-    if (!sourcePath) return;
+    if (!imageLoaded || !sourcePath) return false;
     const normalizedWorkspace = workspacePath?.replace(/\\/gu, "/").replace(/\/+$/u, "");
     const normalizedPath = sourcePath.replace(/\\/gu, "/");
     // 工作区内生成相对引用；工作区外保留绝对路径（同名文件不能被误指向工作区内）。
@@ -171,7 +162,18 @@ export function ImagePreviewContent({
     if (!accepted) {
       toast(intl.formatMessage({ id: "preview.image.addToChatFailed" }));
     }
-  }, [intl, sourcePath, title, workspaceIdentity, workspacePath]);
+    return accepted;
+  }, [imageLoaded, intl, sourcePath, title, workspaceIdentity, workspacePath]);
+
+  const handleMenuAddToChat = () => {
+    menuAddedToChat.current = handleAddToChat();
+  };
+  const handleMenuCloseAutoFocus = (event: Event) => {
+    // Radix 收起菜单时默认聚焦触发器，会抢走刚由 Composer 接收引用后设置的输入焦点。
+    if (!menuAddedToChat.current) return;
+    menuAddedToChat.current = false;
+    event.preventDefault();
+  };
 
   const handleDownloadImage = useCallback(async () => {
     if (downloading) return;
@@ -182,9 +184,7 @@ export function ImagePreviewContent({
       if (!parsed) throw new Error("image bytes unavailable");
       const extension = IMAGE_EXTENSION_BY_MEDIA_TYPE[parsed.mediaType.toLowerCase()] ?? "png";
       const suggestedName = `${downloadBaseName(title, sourcePath)}.${extension}`;
-      // 显式复制到新的 ArrayBuffer：Uint8Array.buffer 的类型是 ArrayBufferLike（可能共享）。
-      const data = new ArrayBuffer(parsed.bytes.byteLength);
-      new Uint8Array(data).set(parsed.bytes);
+      const data = parsed.bytes.buffer;
       if (platform.saveFile) {
         const result = await platform.saveFile({ data, suggestedName });
         if (result.canceled) return;
@@ -211,11 +211,6 @@ export function ImagePreviewContent({
 
   const handleLoad = useCallback(
     (event: SyntheticEvent<HTMLImageElement>) => {
-      setImageLoaded(true);
-      if (fitToContainer) {
-        return;
-      }
-
       const image = event.currentTarget;
 
       setNaturalSize({
@@ -224,7 +219,7 @@ export function ImagePreviewContent({
         height: image.naturalHeight,
       });
     },
-    [fitToContainer, imageSource],
+    [imageSource],
   );
   const imageClassName = fitToContainer
     ? "h-full max-h-full w-full max-w-full object-contain"
@@ -232,7 +227,7 @@ export function ImagePreviewContent({
 
   const menuItems = (
     <>
-      <ContextMenuItem disabled={!sourcePath} onSelect={handleAddToChat}>
+      <ContextMenuItem disabled={!canAddToChat} onSelect={handleMenuAddToChat}>
         {intl.formatMessage({ id: "workspaceFileTree.addToChat" })}
       </ContextMenuItem>
       <ContextMenuItem
@@ -257,7 +252,7 @@ export function ImagePreviewContent({
             <button
               type="button"
               className="inline-flex h-8 items-center rounded-lg border-0 bg-surface/90 px-3 text-ui-base font-medium text-foreground shadow-sm transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
-              disabled={!imageLoaded || !sourcePath}
+              disabled={!canAddToChat}
               onClick={handleAddToChat}
             >
               {intl.formatMessage({ id: "workspaceFileTree.addToChat" })}
@@ -280,7 +275,7 @@ export function ImagePreviewContent({
             </button>
           </div>
           <div className="absolute right-3 top-3 z-10 md:hidden">
-            <DropdownMenu>
+            <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
@@ -289,8 +284,8 @@ export function ImagePreviewContent({
                   {intl.formatMessage({ id: "preview.image.actionsMenu" })}
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem disabled={!sourcePath} onSelect={handleAddToChat}>
+              <DropdownMenuContent align="end" onCloseAutoFocus={handleMenuCloseAutoFocus}>
+                <DropdownMenuItem disabled={!canAddToChat} onSelect={handleMenuAddToChat}>
                   {intl.formatMessage({ id: "workspaceFileTree.addToChat" })}
                 </DropdownMenuItem>
                 <DropdownMenuItem
@@ -313,22 +308,28 @@ export function ImagePreviewContent({
             alt={title}
             className={imageClassName}
             onLoad={handleLoad}
+            onError={() => setNaturalSize(null)}
             src={imageSource}
             style={imageStyle}
           />
         </div>
       </ContextMenuTrigger>
-      <ContextMenuContent>{menuItems}</ContextMenuContent>
+      <ContextMenuContent onCloseAutoFocus={handleMenuCloseAutoFocus}>
+        {menuItems}
+      </ContextMenuContent>
     </ContextMenu>
   );
 }
 
-export function SvgPreviewContent({ title, svgContent }: { title: string; svgContent: string }) {
+export function SvgPreviewContent({
+  svgContent,
+  ...source
+}: Omit<ImagePreviewContentProps, "imageSource" | "fitToContainer"> & { svgContent: string }) {
   return (
     <ImagePreviewContent
+      {...source}
       fitToContainer
-      title={title}
-      imageSource={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgContent)}`}
+      imageSource={`${SVG_DATA_PREFIX}${encodeURIComponent(svgContent)}`}
     />
   );
 }

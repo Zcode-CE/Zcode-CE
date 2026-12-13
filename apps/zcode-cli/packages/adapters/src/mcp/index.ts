@@ -8,7 +8,7 @@ import {
   ProtocolError,
   SdkError,
   SdkErrorCode,
-  SSEClientTransport,
+  type SSEClientTransport,
   StreamableHTTPClientTransport,
   UnsupportedProtocolVersionError,
   type AuthProvider,
@@ -82,6 +82,7 @@ import { terminateMcpStdioProcessTree } from "./process-tree.js";
 // Modified by ZCode: 有界缓冲与脱敏自上游 v4.0.0 (a4b44451, Apache-2.0) 抽出到 ./stdio-stderr.js，
 // 行为对齐（截断丢弃首行残片、无换行的超长行整段不输出），便于单测直接覆盖。
 import { createBoundedTextBuffer, sanitizeMcpStdioStderr } from "./stdio-stderr.js";
+import { createMcpSseTransport } from "./sse-transport.js";
 import { ProcessTreeStdioClientTransport } from "./stdio-transport.js";
 import type { McpTelemetryTracker } from "./telemetry.js";
 import {
@@ -89,6 +90,7 @@ import {
   McpTimeoutError,
   type McpDeadline,
   remainingMcpDeadlineMs,
+  waitForMcpConnection,
   waitWithinMcpDeadline,
   withTimeout,
 } from "./timeout.js";
@@ -223,6 +225,7 @@ class NodeMcpAdapter implements McpPort {
     Pick<McpServerStatus, "failureKind" | "serverRequestId">
   >();
   private readonly records = new Map<string, McpServerRecord>();
+  private closing?: Promise<void>;
   private readonly workingDirectory?: string;
 
   constructor(options: CreateMcpAdapterOptions) {
@@ -246,6 +249,7 @@ class NodeMcpAdapter implements McpPort {
     options: McpConnectOptions = {},
   ): Promise<McpConnectionSnapshot> {
     const startedAt = Date.now();
+    if (this.closing) throw new Error("MCP adapter is closed");
     const serverNames = Object.keys(servers);
     this.logger?.info("MCP configured servers connection started", {
       event: "mcp.configured_servers.connect.started",
@@ -261,21 +265,7 @@ class NodeMcpAdapter implements McpPort {
     );
 
     await Promise.all(
-      Object.entries(servers).map(([name, config]) => {
-        const record = this.records.get(name);
-        if (
-          record?.connecting &&
-          record.status.status === "connecting" &&
-          record.status.authorization &&
-          isDeepStrictEqual(record.config, config)
-        ) {
-          // 相同配置的全量收敛可能与 OAuth callback 等待重叠；重新 connect
-          // 会关闭原 session，使浏览器中已打开的授权 URL、PKCE/state 和 callback 一并失效。
-          // 连接生命周期可以共享，但 Session 的 15 秒等待预算和 AbortSignal 不能继承设置页的 5 分钟预算。
-          return this.waitForSharedConnection(name, record, options);
-        }
-        return this.connectServer(name, config, options);
-      }),
+      Object.entries(servers).map(([name, config]) => this.connectServer(name, config, options)),
     );
 
     const statuses = await this.status();
@@ -306,6 +296,15 @@ class NodeMcpAdapter implements McpPort {
     config: McpServerConfig,
     options: McpConnectOptions = {},
   ): Promise<McpServerStatus> {
+    if (this.closing) throw new Error("MCP adapter is closed");
+    options.signal?.throwIfAborted();
+    const previous = this.records.get(name);
+    const snapshot = () =>
+      this.records.get(name)?.status ?? this.createStatus(config, "disconnected");
+    // 同配置重连只保留一个握手；重复连接也不能使已打开的 OAuth URL 和 PKCE 失效。
+    if (previous?.connecting && isDeepStrictEqual(previous.config, config)) {
+      return waitForMcpConnection(previous.connecting, options, snapshot);
+    }
     const startedAt = Date.now();
     const timeoutMs = config.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
     const generation = this.nextConnectionGeneration(name);
@@ -318,32 +317,13 @@ class NodeMcpAdapter implements McpPort {
       timeoutMs,
       transport: config.type,
     });
-    await this.closeRecord(name);
-
-    if (config.enabled === false) {
-      const status = this.createStatus(config, "disabled");
-      this.records.set(name, { config, status, tools: [] });
-      this.logger?.info("MCP server connection skipped", {
-        durationMs: Date.now() - startedAt,
-        event: "mcp.server.connect.skipped",
-        mcpServerName: name,
-        status: "completed",
-        transport: config.type,
-      });
-      return status;
-    }
-
     const abortController = new AbortController();
     const abortExternal = () => {
       abortController.abort(
         options.signal?.reason instanceof Error ? options.signal.reason : undefined,
       );
     };
-    if (options.signal?.aborted) {
-      abortExternal();
-    } else {
-      options.signal?.addEventListener("abort", abortExternal, { once: true });
-    }
+    options.signal?.addEventListener("abort", abortExternal, { once: true });
 
     const connectingStatus = this.createStatus(config, "connecting");
     const record: McpServerRecord = {
@@ -352,24 +332,35 @@ class NodeMcpAdapter implements McpPort {
       status: connectingStatus,
       tools: [],
     };
+    // 首次 await 前登记新一代，否则同时到达的 close 看不到在途连接，稍后仍会启动外部进程。
     this.records.set(name, record);
-    const connecting = this.openServerConnection({
-      config,
-      generation,
-      name,
-      oauthAuthorizationTimeoutMs: options.oauthAuthorizationTimeoutMs,
-      signal: abortController.signal,
-      timeoutMs,
-      workingDirectory: options.workingDirectory,
-    }).finally(() => {
-      options.signal?.removeEventListener("abort", abortExternal);
-    });
-    record.connecting = connecting;
-    // 过去 `oauthAuthorizationTimeoutMs`（session 的 15 秒）被当成 OAuth 事务寿命，
-    // 15 秒后连同 callback listener 一起关掉，真人根本来不及在浏览器里完成授权（现场证据：
-    // 一次成功授权耗时约 74 秒）。现在它只作为**本 caller 的等待预算**：到点返回当时的
-    // snapshot（含授权 URL），后台连接与 300 秒授权事务继续存活。
-    return await this.waitForSharedConnection(name, record, options);
+    record.connecting = (async () => {
+      await this.closeRecord(name, previous);
+      if (!this.isCurrentConnection(name, generation))
+        return this.createStatus(config, "disconnected");
+      if (config.enabled === false) {
+        const status = this.createStatus(config, "disabled");
+        this.records.set(name, { config, status, tools: [] });
+        this.logger?.info("MCP server connection skipped", {
+          durationMs: Date.now() - startedAt,
+          event: "mcp.server.connect.skipped",
+          mcpServerName: name,
+          status: "completed",
+          transport: config.type,
+        });
+        return status;
+      }
+      return this.openServerConnection({
+        config,
+        generation,
+        name,
+        oauthAuthorizationTimeoutMs: options.oauthAuthorizationTimeoutMs,
+        signal: abortController.signal,
+        timeoutMs,
+        workingDirectory: options.workingDirectory,
+      });
+    })().finally(() => options.signal?.removeEventListener("abort", abortExternal));
+    return waitForMcpConnection(record.connecting, options, snapshot);
   }
 
   async disconnectServer(name: string): Promise<McpServerStatus | undefined> {
@@ -377,13 +368,13 @@ class NodeMcpAdapter implements McpPort {
     if (!record) return undefined;
 
     this.nextConnectionGeneration(name);
-    await this.closeRecord(name);
     const status = this.createStatus(record.config, "disconnected");
     this.records.set(name, {
       config: record.config,
       status,
       tools: [],
     });
+    await this.closeRecord(name, record);
     return status;
   }
 
@@ -393,9 +384,7 @@ class NodeMcpAdapter implements McpPort {
     );
   }
 
-  // HTTP/SSE MCP 服务被停掉时不会派发 onclose（没有常驻流可断），record 会长期停在
-  // connected；设置页刷新读到的就是这份"无声死亡"的旧快照，看起来像刷新按钮没生效。
-  // ping 是 MCP 基础协议方法，用它把 transport 存活性显式化。
+  // HTTP 未必有常驻流；即使 SSE 流仍开着，POST 端点也可能已经失效。设置页刷新时用 ping 探测。
   async pingServer(name: string, options: { timeoutMs?: number } = {}): Promise<boolean> {
     const record = this.records.get(name);
     if (!record?.client || record.status.status !== "connected") {
@@ -417,6 +406,7 @@ class NodeMcpAdapter implements McpPort {
       if (!this.isCurrentConnection(name, generation)) return false;
       const current = this.records.get(name);
       if (current && current.client === record.client) {
+        current.tools = [];
         current.status = this.createStatus(current.config, "disconnected", {
           error: "MCP server did not answer ping",
           failureKind: "unexpected_disconnect",
@@ -459,8 +449,10 @@ class NodeMcpAdapter implements McpPort {
     // 连接只在 session 创建时建立一次，session resume 也不重建，该会话的工具从此永远失败。
     // 这里在调用前对已断连的 record 重连一次；server 进程内状态（如 REPL 变量）不可恢复，
     // 但工具本身恢复可用。
+    options.signal?.throwIfAborted();
     const disconnected = this.records.get(request.serverName);
-    if (disconnected && disconnected.status.status === "disconnected") {
+    // 手动断开和网络掉线都显示 disconnected，但只有后者允许工具按需重连。
+    if (!options.appConnection && disconnected?.status.failureKind === "unexpected_disconnect") {
       await waitWithinMcpDeadline(
         this.reconnectForCall(request.serverName, disconnected.config),
         deadline,
@@ -485,6 +477,8 @@ class NodeMcpAdapter implements McpPort {
       // 连接建立后 token 过期、被撤销或 scope 不足时，
       // 过去这些认证错误原样冒泡，用户看到裸错误且永远不会自愈——OAuth 自愈只存在于
       // startup connect 路径。现在运行期与建连期共用同一套 Phase 2 → Phase 1 编排。
+      options.signal?.throwIfAborted();
+      if (options.appConnection || this.records.get(request.serverName) !== record) throw error;
       const trigger = classifyInteractiveAuthorizationTrigger(error);
       if (trigger && record.config.type !== "stdio") {
         return await this.recoverToolCallAuthorization({
@@ -497,9 +491,8 @@ class NodeMcpAdapter implements McpPort {
           ...(options.signal ? { signal: options.signal } : {}),
         });
       }
-      // 防 onclose 尚未派发的竞态：SDK 在 transport 已断时抛裸 "Not connected"。
-      // 只对这一种确定的断连错误重连重试一次，其余错误原样冒泡。
-      if (!(error instanceof Error) || error.message !== "Not connected") throw error;
+      // SDK 在发送前发现 transport 未连接时可以安全重试，不能凭服务端错误文案重放写操作。
+      if (!SdkError.isInstance(error) || error.code !== SdkErrorCode.NotConnected) throw error;
       try {
         await waitWithinMcpDeadline(
           this.reconnectForCall(request.serverName, record.config),
@@ -696,7 +689,7 @@ class NodeMcpAdapter implements McpPort {
         {
           name: request.toolName,
           arguments: request.arguments ?? {},
-          ...((request.trace || request.runtimeScope || request.workspaceKey || request.workspacePath)
+          ...(request.trace || request.runtimeScope || request.workspaceKey || request.workspacePath
             ? { _meta: mcpRequestMeta(request) }
             : {}),
         },
@@ -824,13 +817,34 @@ class NodeMcpAdapter implements McpPort {
     }
 
     const revived = this.records.get(request.serverName);
-    if (!revived?.client || revived.status.status !== "connected") throw input.error;
-    return await this.callToolOnClient(
-      revived.client,
-      request,
-      remainingMcpDeadlineMs(input.deadline, input.timeoutMessage),
-      input.signal,
-    );
+    if (!revived?.client || revived.status !== recoveredStatus) throw input.error;
+    try {
+      return await this.callToolOnClient(
+        revived.client,
+        request,
+        remainingMcpDeadlineMs(input.deadline, input.timeoutMessage),
+        input.signal,
+      );
+    } catch (error) {
+      // 握手成功不代表工具已获授权。唯一一次重试仍要求授权时，撤下这一代工具，
+      // 不能开启下一轮授权，也不能让迟到的拒绝关闭用户刚重连的客户端。
+      if (
+        this.records.get(request.serverName) === revived &&
+        classifyInteractiveAuthorizationTrigger(error)
+      ) {
+        await this.failConnection({
+          client: revived.client,
+          config,
+          error,
+          failureKind: "oauth_authorization_failed",
+          generation: this.connectionGenerations.get(request.serverName)!,
+          name: request.serverName,
+          startedAt: input.deadline.expiresAt - input.deadline.timeoutMs,
+          transport: revived.transport,
+        });
+      }
+      throw error;
+    }
   }
 
   /**
@@ -858,11 +872,9 @@ class NodeMcpAdapter implements McpPort {
     const recoveryRecord: McpServerRecord = {
       abortController,
       config: input.config,
-      status: this.createStatus(input.config, "connecting", {
-        toolCount: input.record.tools.length,
-      }),
-      // 运行期工具已经向 core 广告；恢复期间保留 descriptor，避免设置页/借用端口误判工具消失。
-      tools: input.record.tools,
+      // 旧连接的授权已被拒绝，重新握手前不能继续向其他租约提供旧工具。
+      status: this.createStatus(input.config, "connecting"),
+      tools: [],
     };
     this.records.set(input.name, recoveryRecord);
     const connecting = this.runToolCallAuthorizationRecovery({
@@ -940,65 +952,23 @@ class NodeMcpAdapter implements McpPort {
     }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return (this.closing ??= this.closeAll());
+  }
+
+  private async closeAll(): Promise<void> {
     const startedAt = Date.now();
     const serverCount = this.records.size;
-    for (const name of this.records.keys()) {
-      this.nextConnectionGeneration(name);
-    }
-    await Promise.all(Array.from(this.records.keys()).map((name) => this.closeRecord(name)));
+    this.connectionGenerations.clear();
+    const closing = Array.from(this.records, ([name, record]) => this.closeRecord(name, record));
     this.records.clear();
     this.connectionDiagnosticByServer.clear();
+    await Promise.all(closing);
     this.logger?.info("MCP adapter closed", {
       durationMs: Date.now() - startedAt,
       event: "mcp.adapter.closed",
       serverCount,
       status: "completed",
-    });
-  }
-
-  private waitForSharedConnection(
-    name: string,
-    record: McpServerRecord,
-    options: McpConnectOptions,
-  ): Promise<McpServerStatus> {
-    const connecting = record.connecting;
-    if (!connecting) return Promise.resolve(record.status);
-    if (options.oauthAuthorizationTimeoutMs === undefined && !options.signal) {
-      return connecting;
-    }
-
-    let abortHandler: (() => void) | undefined;
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const currentStatus = () => this.records.get(name)?.status ?? record.status;
-    const waiters: Promise<McpServerStatus>[] = [connecting];
-
-    const timeoutMs = options.oauthAuthorizationTimeoutMs;
-    if (timeoutMs !== undefined) {
-      waiters.push(
-        new Promise((resolvePromise) => {
-          timeoutId = setTimeout(() => resolvePromise(currentStatus()), timeoutMs);
-        }),
-      );
-    }
-    if (options.signal) {
-      waiters.push(
-        new Promise((resolvePromise) => {
-          if (options.signal?.aborted) {
-            resolvePromise(currentStatus());
-            return;
-          }
-          abortHandler = () => resolvePromise(currentStatus());
-          options.signal?.addEventListener("abort", abortHandler, {
-            once: true,
-          });
-        }),
-      );
-    }
-
-    return Promise.race(waiters).finally(() => {
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
-      if (abortHandler) options.signal?.removeEventListener("abort", abortHandler);
     });
   }
 
@@ -1026,6 +996,7 @@ class NodeMcpAdapter implements McpPort {
     let client: McpClient | undefined;
     let connectDurationMs: number | undefined;
     let getRecentStderr: (() => string | undefined) | undefined;
+    let handshake: Promise<void> | undefined;
     let listToolsDurationMs: number | undefined;
     let transport: McpTransport | undefined;
     let failureKind: McpServerFailureKind =
@@ -1041,6 +1012,7 @@ class NodeMcpAdapter implements McpPort {
         signal,
       );
       transport = transportBundle.transport;
+      signal.throwIfAborted();
       getRecentStderr = this.attachStdioLogging(name, transport);
       client = new Client(
         {
@@ -1051,20 +1023,19 @@ class NodeMcpAdapter implements McpPort {
           versionNegotiation: resolveVersionNegotiation(config, timeoutMs),
         },
       );
-      this.updateCurrentRecord(name, generation, {
-        client,
-        transport,
-      });
 
       const connectStartedAt = Date.now();
+      handshake = client.connect(transport);
       await withTimeout(
-        client.connect(transport),
+        handshake,
         timeoutMs,
         `MCP server ${name} connection timed out after ${timeoutMs}ms`,
         signal,
       );
+      handshake = undefined;
       connectDurationMs = Date.now() - connectStartedAt;
 
+      signal.throwIfAborted();
       failureKind = "tool_list_failed";
       const listToolsStartedAt = Date.now();
       const listed = await withTimeout(
@@ -1098,7 +1069,7 @@ class NodeMcpAdapter implements McpPort {
       });
       if (!this.isCurrentConnection(name, generation)) {
         await this.closeClientAndTransport(name, client, transport);
-        return this.records.get(name)?.status ?? status;
+        return this.createStatus(config, "disconnected");
       }
       this.connectionDiagnosticByServer.delete(name);
       this.records.set(name, {
@@ -1125,6 +1096,7 @@ class NodeMcpAdapter implements McpPort {
         if (!current || current.client !== client) return;
         const recentStderr = getRecentStderr?.();
         const processExit = getStdioTransportExitInfo(transport);
+        current.tools = [];
         current.status = this.createStatus(current.config, "disconnected", {
           error: "MCP server connection closed unexpectedly",
           failureKind: "unexpected_disconnect",
@@ -1181,11 +1153,11 @@ class NodeMcpAdapter implements McpPort {
       // 过去这里等的是旧 provider 自己开的 listener，且用 session 的 15 秒预算做
       // 硬关闭——15 秒是 caller 的等待预算，不是授权事务的寿命。现在按错误类型判定是否需要
       // 交互授权，并把授权交给 Phase 2 独立事务（独立锁、fresh DCR、300 秒事务 TTL）。
-      const trigger = oauthAuthorizationAttempted
-        ? undefined
-        : classifyInteractiveAuthorizationTrigger(error);
+      const trigger = signal.aborted ? undefined : classifyInteractiveAuthorizationTrigger(error);
+      // 已经交互授权过的握手不能循环授权，但再次收到 401 仍是授权失败，不是网络不可达。
+      if (trigger && oauthAuthorizationAttempted) failureKind = "oauth_authorization_failed";
       const authorizationCodeOAuthConfig =
-        trigger && config.type !== "stdio"
+        trigger && !oauthAuthorizationAttempted && config.type !== "stdio"
           ? resolveAuthorizationCodeOAuthConfig(config)
           : undefined;
       if (trigger && authorizationCodeOAuthConfig && config.type !== "stdio") {
@@ -1246,6 +1218,7 @@ class NodeMcpAdapter implements McpPort {
         name,
         startedAt,
         transport,
+        pendingProbe: transport instanceof ProcessTreeStdioClientTransport ? handshake : undefined,
         failureKind: negotiationFailureKind ?? failureKind,
       });
     }
@@ -1255,7 +1228,7 @@ class NodeMcpAdapter implements McpPort {
    * Phase 2：交互授权。
    *
    * 授权事务的寿命是 300 秒，与 caller 的等待预算（session 15 秒）无关；caller 侧的收口发生在
-   * `connectServer` / `waitForSharedConnection`，本方法不感知 caller 预算。
+   * `waitForMcpConnection`，本方法不感知 caller 预算。
    */
   private async runInteractiveOAuthAuthorization(input: {
     config: Extract<McpServerConfig, { type: "http" | "sse" }>;
@@ -1337,6 +1310,7 @@ class NodeMcpAdapter implements McpPort {
     getRecentStderr?: () => string | undefined;
     listToolsDurationMs?: number;
     name: string;
+    pendingProbe?: Promise<void>;
     startedAt: number;
     transport?: McpTransport;
   }): Promise<McpServerStatus> {
@@ -1353,6 +1327,11 @@ class NodeMcpAdapter implements McpPort {
       startedAt,
       transport,
     } = input;
+    // 被替换或关闭的握手只能回收自己，不能消费新一代的诊断或返回新一代的状态。
+    if (!this.isCurrentConnection(name, generation)) {
+      await this.closeClientAndTransport(name, client, transport, input.pendingProbe);
+      return this.createStatus(config, "disconnected");
+    }
     const message = error instanceof Error ? error.message : String(error);
     // 官方 MCP 鉴权失败的稳定分类必须落进日志：failConnection 原先只记
     // error.message，而多数分类并不出现在 message 文本里（只有 auth-port 那条带上了），
@@ -1385,9 +1364,9 @@ class NodeMcpAdapter implements McpPort {
     });
     const recentStderr = getRecentStderr?.();
     const mcpTransportPid = getStdioTransportPid(transport);
-    await this.closeClientAndTransport(name, client, transport);
+    await this.closeClientAndTransport(name, client, transport, input.pendingProbe);
     if (!this.isCurrentConnection(name, generation)) {
-      return this.records.get(name)?.status ?? status;
+      return this.createStatus(config, "disconnected");
     }
     this.records.set(name, { config, status, tools: [] });
     this.logger?.warn("MCP server connection failed", {
@@ -1462,7 +1441,7 @@ class NodeMcpAdapter implements McpPort {
     }
 
     return {
-      transport: new SSEClientTransport(new URL(config.url), {
+      transport: createMcpSseTransport(new URL(config.url), {
         authProvider: this.createOAuthClientProvider(serverName, config),
         fetch,
         requestInit: config.headers ? { headers: config.headers } : undefined,
@@ -1498,7 +1477,10 @@ class NodeMcpAdapter implements McpPort {
     return createOfficialMcpAuthFetch({
       baseFetch: createMcpTransportFetch({ env: this.env, network: this.network }),
       official,
-      onAuthFailure: (kind) => this.lastOfficialAuthKind.set(serverName, kind),
+      onAuthFailure: (kind) => {
+        if (this.isCurrentConnection(serverName, generation))
+          this.lastOfficialAuthKind.set(serverName, kind);
+      },
       onServerResponse: (response) => {
         if (this.isCurrentConnection(serverName, generation)) {
           this.rememberServerResponse(serverName, response);
@@ -1608,10 +1590,14 @@ class NodeMcpAdapter implements McpPort {
     };
   }
 
-  private async closeRecord(name: string): Promise<void> {
-    const record = this.records.get(name);
+  private async closeRecord(name: string, record: McpServerRecord | undefined): Promise<void> {
     if (!record) return;
     record.abortController?.abort(new Error(`MCP server ${name} connection closed`));
+    // 在途握手的失败路径持有并关闭 transport。等待它完成，避免两次并发回收同一进程树。
+    if (record.connecting) {
+      await record.connecting;
+      return;
+    }
     if (!record.client && !record.transport) return;
     await this.closeClientAndTransport(name, record.client, record.transport);
   }
@@ -1620,6 +1606,7 @@ class NodeMcpAdapter implements McpPort {
     name: string,
     client?: McpClient,
     transport?: McpTransport,
+    pendingProbe?: Promise<void>,
   ): Promise<void> {
     const startedAt = Date.now();
     const mcpTransportPid = getStdioTransportPid(transport);
@@ -1648,6 +1635,9 @@ class NodeMcpAdapter implements McpPort {
         mcpServerName: name,
       });
     }
+    // 默认协议的 server/discover 在 SDK 另起的 stdio 进程中执行。close 只通知探测取消，
+    // connect 结束才代表 SDK 的 _dispose 已等到探测进程退出；错误由原握手失败路径报告。
+    if (pendingProbe) await Promise.allSettled([pendingProbe]);
     if (
       this.connectionContext &&
       transport instanceof ProcessTreeStdioClientTransport &&
@@ -1694,17 +1684,6 @@ class NodeMcpAdapter implements McpPort {
 
   private isCurrentConnection(name: string, generation: number): boolean {
     return this.connectionGenerations.get(name) === generation;
-  }
-
-  private updateCurrentRecord(
-    name: string,
-    generation: number,
-    patch: Partial<Pick<McpServerRecord, "client" | "transport">>,
-  ): void {
-    if (!this.isCurrentConnection(name, generation)) return;
-    const record = this.records.get(name);
-    if (!record) return;
-    Object.assign(record, patch);
   }
 
   private updateCurrentRecordStatus(

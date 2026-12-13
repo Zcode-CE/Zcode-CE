@@ -25,7 +25,7 @@ import {
   SquareTerminalIcon,
   WrenchIcon,
 } from "lucide-react";
-import { getCompactToolCallStatusMessageId, type Locale } from "@zcode/shared";
+import type { Locale } from "@zcode/shared";
 import type {
   ArtifactRow,
   AssistantTextRow,
@@ -48,6 +48,8 @@ import {
 } from "@/components/ui/collapsible.js";
 import { TooltipProvider } from "@/components/ui/tooltip.js";
 import { ToolLayout } from "@/ToolCallBlocks/ToolLayout.js";
+import { ProviderToolCallRow } from "@/v4/ProviderToolCallRow.js";
+import { resolveToolStatusLabel } from "@/v4/toolCallRowAdapter.js";
 import { ConversationUserInputBody } from "@/v4/ConversationUserInputBody.js";
 import { ConversationUserInputContent } from "@/v4/ConversationUserInputContent.js";
 import { PluginReferenceIconProvider } from "@/v4/pluginReferenceIconContext.js";
@@ -299,26 +301,6 @@ const ReasoningPresentation = memo(function ReasoningPresentation({ row }: { row
   );
 });
 
-function resolveToolStatusLabel(
-  status: ToolCallRow["status"],
-  formatMessage: (descriptor: { id: string }) => string,
-) {
-  const compactState =
-    status === "inputStreaming" || status === "pendingApproval"
-      ? "input-streaming"
-      : status === "running"
-        ? "input-available"
-        : status === "success"
-          ? "output-available"
-          : "output-error";
-  return formatMessage({
-    id: getCompactToolCallStatusMessageId(
-      compactState,
-      status === "cancelled" ? "stopped" : undefined,
-    ),
-  });
-}
-
 function readToolInputSummary(input: unknown, keys: readonly string[]): string | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const record = input as Record<string, unknown>;
@@ -545,6 +527,9 @@ function renderReadonlyRow(
     case "reasoning":
       return <ReasoningPresentation key={row.rowId} row={row} />;
     case "toolCall":
+      if (row.providerExecuted) {
+        return <ProviderToolCallRow key={row.rowId} row={row} shared />;
+      }
       return (
         <ToolCallPresentation
           key={row.rowId}

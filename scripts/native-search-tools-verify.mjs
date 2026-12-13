@@ -114,14 +114,12 @@ function verifyRipgrepContract(rgPath, { arch, platform }) {
   if (!ripgrepAsset) {
     fail(`no verified ripgrep asset contract for ${platformKey}`);
   }
-  const expectedRevision = ripgrepAsset.revision;
-  const expectedVersionLine = expectedRevision
-    ? `ripgrep ${NATIVE_SEARCH_TOOL_VERSIONS.ripgrep} (rev ${expectedRevision})`
-    : `ripgrep ${NATIVE_SEARCH_TOOL_VERSIONS.ripgrep}`;
+  const { revision, pcre2Version } = ripgrepAsset;
+  const expectedVersionLine = `ripgrep ${ripgrepAsset.version}${revision ? ` (rev ${revision})` : ""}`;
   if (
-    version.split("\n", 1)[0] !== expectedVersionLine ||
+    version.split(/\r?\n/u, 1)[0] !== expectedVersionLine ||
     !version.includes("features:+pcre2") ||
-    !version.includes("PCRE2 10.43 is available")
+    !version.includes(`PCRE2 ${pcre2Version} is available`)
   ) {
     fail(`unexpected ripgrep feature output:\n${version}`);
   }

@@ -2,7 +2,6 @@ import type { RemoteAssetInstallMode } from "./remoteAssetInstallMode.js";
 import type { RemoteResourcePackageSelection } from "./remoteResourcePackages.js";
 import type { ProviderFamilyDomain } from "./model-provider-family.js";
 import type { ProviderFamilyConnectionSelectionSettings } from "./provider-family-connection-selection.js";
-import type { ZCodeProvider } from "./zcode-task-types-core.js";
 import type { WorkspacePurpose } from "./workspacePurpose.js";
 import type { EmbeddedBrowserViewportPreference } from "./browser-use/command-metadata.js";
 import type { DangerousCommandPolicy } from "./dangerousCommands.js";
@@ -355,6 +354,8 @@ export interface AppSettings {
   proactiveSuggestionsEnabled?: boolean;
   /** 上次关闭时的完整 workspace 会话（含本地与远端 workspace） */
   lastWorkspaceSession?: PersistedWorkspaceSessionEntry[];
+  /** 已关闭的远端只用于手动重连，不参与标签恢复。 */
+  closedRemoteWorkspaceSessions?: RemoteWorkspaceSessionEntry[];
   /** 上次关闭时激活的 tab 索引 */
   lastActiveTabIndex?: number;
   /** 每个 workspace 的最后活跃 taskId，下次打开自动恢复 */
@@ -375,6 +376,8 @@ export interface AppSettings {
    * 写入按单键补丁合并（空串 = 删除该键），与附加目录同一套并发语义。
    */
   workspaceDisplayNames?: WorkspaceDisplayNames;
+  /** 宿主侧隐藏的工作区键；按键合并，补丁中的 false 只解除该身份的隐藏。 */
+  hiddenWorkspaceKeys?: Record<string, boolean>;
   /**
    * 工具搜索模式（F14）：off / auto / native / local。缺席 = off（与引入前行为一致）。
    * 与 CLI contracts 的 ToolSearchMode 同词表；Host 在会话创建/恢复时经 runtime preferences

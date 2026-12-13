@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -8,8 +8,16 @@ import {
   resolveCredentialsFilePath,
   resolveCredentialsFilePathIn,
 } from "@zcode/shared/credential-paths";
-import { createSystemCredentialCipher } from "@zcode/shared/credential-security";
+import {
+  createLegacyCredentialCipher,
+  createSystemCredentialCipher,
+  credentialSourcePath,
+  privateSecretPath,
+  readOptionalBytes,
+  type CredentialKeyStore,
+} from "@zcode/shared/credential-security";
 import { createCredentialService } from "../src/credential/credentialService.js";
+import { verifyCredentialCopy } from "../src/credential/verifyCredentialCopy.js";
 import { getCredentialsFilePath, setDataBaseDir } from "../src/paths.js";
 
 /**
@@ -143,4 +151,228 @@ test("数据根切换：根 A 写入 → 切到根 B → Host/CLI 都读 B，A �
   assert.equal(getCredentialsFilePath(), fileA);
   assert.equal(await service.load(CREDENTIAL_KEY), "token-A");
   setDataBaseDir(null);
+});
+
+class MemoryKeyStore implements CredentialKeyStore {
+  value: string | null = null;
+  reads = 0;
+  writes = 0;
+
+  async get() {
+    this.reads++;
+    return this.value;
+  }
+
+  async set(value: string) {
+    this.writes++;
+    this.value = value;
+  }
+}
+
+const conflict = { code: "ZCODE_CREDENTIAL_COPY_CONFLICT" };
+const failed = { code: "ZCODE_CREDENTIAL_COPY_FAILED" };
+
+async function createCopy(env: Readonly<Record<string, string | undefined>> = {}) {
+  const source = join(await createRoot(), "credentials.json");
+  const target = join(await createRoot(), "credentials.json");
+  const sourceKeyStore = new MemoryKeyStore();
+  const targetKeyStore = new MemoryKeyStore();
+  const writer = createSystemCredentialCipher({ filePath: source, env, keyStore: sourceKeyStore });
+  const verify = () =>
+    verifyCredentialCopy(source, target, { env, sourceKeyStore, targetKeyStore });
+  const copy = async (raw: string) => {
+    await writeFile(source, raw, { mode: 0o600 });
+    await copyFile(source, target);
+  };
+  return { source, target, sourceKeyStore, targetKeyStore, writer, verify, copy };
+}
+
+async function createOsCopy() {
+  const fixture = await createCopy();
+  const { source, target, sourceKeyStore, writer, copy } = fixture;
+  sourceKeyStore.value = randomBytes(32).toString("base64url");
+  const encrypted = await writer.encrypt("copied-token");
+  await copyFile(credentialSourcePath(source), credentialSourcePath(target));
+  await copy(JSON.stringify({ [CREDENTIAL_KEY]: encrypted, old: "legacy" }));
+  return { ...fixture, encrypted };
+}
+
+test("T14：最终路径独立解密，重试不重复登记，不升级源或目标的旧值", async () => {
+  const { source, target, sourceKeyStore, targetKeyStore, verify } = await createOsCopy();
+  const original = await readFile(source);
+  await verify();
+  await verify();
+  assert.equal(sourceKeyStore.writes, 0);
+  assert.equal(targetKeyStore.writes, 1);
+  assert.ok(targetKeyStore.value === sourceKeyStore.value);
+  const reader = createSystemCredentialCipher({
+    filePath: target,
+    env: {},
+    keyStore: targetKeyStore,
+  });
+  const raw = await readFile(target);
+  assert.deepEqual(raw, original);
+  assert.deepEqual(await readFile(source), original);
+  assert.equal(await reader.decrypt(JSON.parse(raw.toString())[CREDENTIAL_KEY]), "copied-token");
+});
+
+test("仅剩 os 标记仍须绑定原密钥，目标异钥不覆盖", async () => {
+  const { source, target, sourceKeyStore, targetKeyStore, verify } = await createOsCopy();
+  await Promise.all([rm(source), rm(target)]);
+  const other = randomBytes(32).toString("base64url");
+  targetKeyStore.value = other;
+  await assert.rejects(verify, conflict);
+  assert.ok(targetKeyStore.value === other);
+  assert.equal(targetKeyStore.writes, 0);
+  targetKeyStore.value = null;
+  await verify();
+  assert.ok(targetKeyStore.value === sourceKeyStore.value);
+  assert.equal(await readOptionalBytes(target), null);
+});
+
+test("源已失钥不能复用写入缓存或借用目标密钥；目标异钥拒绝覆盖", async () => {
+  const { source, target, sourceKeyStore, targetKeyStore, verify } = await createOsCopy();
+  targetKeyStore.value = randomBytes(32).toString("base64url");
+  await assert.rejects(verify, conflict);
+  targetKeyStore.value = sourceKeyStore.value;
+  sourceKeyStore.value = null;
+  await assert.rejects(verify, failed);
+  assert.equal(sourceKeyStore.writes + targetKeyStore.writes, 0);
+  assert.equal(await readOptionalBytes(privateSecretPath(source)), null);
+  assert.equal(await readOptionalBytes(privateSecretPath(target)), null);
+  sourceKeyStore.value = targetKeyStore.value;
+  await verify();
+});
+
+test("系统库暂时不可用不补写文件，不生成替代密钥", async () => {
+  const { source, target, sourceKeyStore, targetKeyStore, verify } = await createOsCopy();
+  sourceKeyStore.get = async () => {
+    throw new Error("locked");
+  };
+  await assert.rejects(verify, failed);
+  assert.equal(sourceKeyStore.writes + targetKeyStore.writes, 0);
+  assert.equal(await readOptionalBytes(privateSecretPath(source)), null);
+  assert.equal(await readOptionalBytes(privateSecretPath(target)), null);
+});
+
+test("登记读回不一致或之后换钥都不能提交，恢复后可按原路径重试", async () => {
+  const { targetKeyStore, verify } = await createOsCopy();
+  const set = targetKeyStore.set.bind(targetKeyStore);
+  targetKeyStore.set = async () => {
+    targetKeyStore.value = randomBytes(32).toString("base64url");
+  };
+  await assert.rejects(verify, failed);
+  targetKeyStore.value = null;
+  targetKeyStore.set = set;
+  const get = targetKeyStore.get.bind(targetKeyStore);
+  targetKeyStore.get = async () => {
+    const value = await get();
+    if (value) targetKeyStore.value = randomBytes(32).toString("base64url");
+    return value;
+  };
+  await assert.rejects(verify, failed);
+  assert.equal(targetKeyStore.writes, 1);
+  targetKeyStore.get = get;
+  targetKeyStore.value = null;
+  await verify();
+  assert.ok(targetKeyStore.value);
+});
+
+test("系统库写入失败不暴露原生异常、密钥或路径，登记期间副本变化也要拒绝", async () => {
+  const { target, targetKeyStore, verify } = await createOsCopy();
+  targetKeyStore.set = async (value) => {
+    throw new Error(`${target}:${value}`);
+  };
+  await assert.rejects(verify, (error: Error & { code?: string }) => {
+    assert.equal(error.code, failed.code);
+    assert.equal(error.cause, undefined);
+    assert.ok(!error.message.includes(target));
+    return true;
+  });
+  targetKeyStore.set = async (value) => {
+    targetKeyStore.value = value;
+    await writeFile(target, "{}");
+  };
+  await assert.rejects(verify, conflict);
+});
+
+test("副本缺失、目标多出数据或来源标记不符时不登记系统密钥", async () => {
+  const { source, target, targetKeyStore, verify } = await createOsCopy();
+  await rm(target);
+  await assert.rejects(verify, conflict);
+  await writeFile(target, "{}");
+  await assert.rejects(verify, conflict);
+  await copyFile(source, target);
+  await rm(credentialSourcePath(target));
+  await assert.rejects(verify, conflict);
+  assert.equal(targetKeyStore.writes, 0);
+  await rm(credentialSourcePath(source));
+  await verify();
+  assert.equal(await readOptionalBytes(credentialSourcePath(source)), null);
+  assert.equal(await readOptionalBytes(credentialSourcePath(target)), null);
+});
+
+test("原样复制的损坏记录也必须失败，不能跳过坏值或注册密钥", async () => {
+  const { source, target, encrypted, copy, targetKeyStore, verify } = await createOsCopy();
+  for (const raw of [
+    '{"private-token":',
+    "\uFEFF{}",
+    "[]",
+    '{"bad":42}',
+    JSON.stringify({ ok: encrypted, bad: "enc:v9:unknown" }),
+    JSON.stringify({ ok: encrypted, bad: `${encrypted}!` }),
+  ]) {
+    await copy(raw);
+    await assert.rejects(verify, failed);
+    assert.equal(await readFile(source, "utf8"), raw);
+  }
+  await writeFile(credentialSourcePath(source), "unknown");
+  await copyFile(credentialSourcePath(source), credentialSourcePath(target));
+  await copy("{}");
+  await assert.rejects(verify, failed);
+  assert.equal(targetKeyStore.writes, 0);
+});
+
+test("空目录、空记录、明文和 v1 只读兼容，不探测系统库或创建私有密钥", async () => {
+  const { source, target, copy, sourceKeyStore, targetKeyStore, verify } = await createCopy();
+  await verify();
+  await copy("{}");
+  await verify();
+  const raw = JSON.stringify({ plain: "", old: createLegacyCredentialCipher({}).encrypt("old") });
+  await copy(raw);
+  await verify();
+  for (const path of [source, target]) {
+    assert.equal(await readFile(path, "utf8"), raw);
+    assert.equal(await readOptionalBytes(privateSecretPath(path)), null);
+  }
+  assert.equal(sourceKeyStore.reads + targetKeyStore.reads, 0);
+});
+
+test("显式密钥、显式文件及私有文件不访问系统库，私有文件被替换后不能复用缓存", async () => {
+  const secret = randomBytes(32).toString("base64url");
+  const secretFile = join(await createRoot(), "managed");
+  await writeFile(secretFile, secret, { mode: 0o600 });
+  for (const env of [
+    { ZCODE_CREDENTIAL_SECRET: secret },
+    { ZCODE_CREDENTIAL_SECRET_FILE: secretFile },
+    {},
+  ]) {
+    const { source, target, writer, copy, sourceKeyStore, targetKeyStore, verify } =
+      await createCopy(env);
+    if (!Object.keys(env).length) {
+      await copyFile(secretFile, privateSecretPath(source));
+      await copyFile(secretFile, privateSecretPath(target));
+    }
+    await copy(JSON.stringify({ key: await writer.encrypt("managed-token") }));
+    await verify();
+    if (!Object.keys(env).length) {
+      const replacement = randomBytes(32).toString("base64url");
+      await writeFile(privateSecretPath(target), replacement);
+      await assert.rejects(verify, conflict);
+      assert.ok((await readFile(privateSecretPath(target), "utf8")) === replacement);
+      await writeFile(privateSecretPath(source), replacement);
+      await assert.rejects(verify, failed);
+    }
+    assert.equal(sourceKeyStore.reads + targetKeyStore.reads, 0);
+  }
 });

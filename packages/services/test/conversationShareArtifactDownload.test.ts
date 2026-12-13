@@ -177,7 +177,7 @@ test("resolve 到私网的域名被拒绝（判据看解析后地址，不看字
 
 test("Content-Length 预检：声明超过 size_bytes ⇒ artifact_changed", async () => {
   setBotAttachmentDnsResolver(async () => [{ address: "93.184.216.34", family: 4 }]);
-  let bodyRead = false;
+  const response = new Response(new Uint8Array(100), { headers: { "content-length": "100" } });
   try {
     await assert.rejects(
       () =>
@@ -185,13 +185,7 @@ test("Content-Length 预检：声明超过 size_bytes ⇒ artifact_changed", asy
           sampleArtifact({ download_url: "https://public.example.test/file.md", size_bytes: 4 }),
           {
             timeoutMs: 5_000,
-            download: async () => {
-              bodyRead = true;
-              return new Response(new Uint8Array(100), {
-                status: 200,
-                headers: { "content-length": "100" },
-              });
-            },
+            download: async () => response,
           },
         ),
       (error: unknown) => {
@@ -203,6 +197,7 @@ test("Content-Length 预检：声明超过 size_bytes ⇒ artifact_changed", asy
         return true;
       },
     );
+    assert.equal(response.bodyUsed, false, "长度声明超限时不要读取响应体");
   } finally {
     setBotAttachmentDnsResolver(null);
   }

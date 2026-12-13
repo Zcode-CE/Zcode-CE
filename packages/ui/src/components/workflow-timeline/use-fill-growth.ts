@@ -1,9 +1,10 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import { useEffect, useState, type CSSProperties } from "react";
 import { STATION_PITCH } from "./timeline-geometry.js";
 import type { WorkflowTimelineModel } from "./timeline-model.js";
 
 /**
- * 补全的生长（docs/dynamic-workflow/presentation.md「Holes on the timeline」的「Growth」）：补全接进 run 时
+ * 补全的生长：补全接进 run 时
  * 插入列右侧的站按插入宽度滑开——一段 320ms 的 transform，播完即落在新位置（新位置就是布局位置，
  * 动画只从 −宽度 起步）。新站自己以 `wf-land` / `wf-rail-grow` 落地、区域两秒新鲜，都在别处。
  *

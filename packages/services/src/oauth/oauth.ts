@@ -25,11 +25,12 @@ export interface IOAuthService {
   /** 启动时从本地缓存恢复会话展示态：成功返回用户信息，不做远端 token 校验 */
   restoreCachedSession(): Promise<UserInfo | null>;
 
-  /** 恢复本地展示态，并区分从未登录与 JWT 过期后需要重新认证。 */
+  /** 区分从未登录与 JWT 过期；展示所需凭据损坏或存储不可用时拒绝读取，不清会话。 */
   restoreCachedSessionState(): Promise<OAuthCachedSessionRestoreResult>;
 
   /**
-   * 显式校验当前 provider 会话：成功返回用户信息，失败或过期返回 null。
+   * 显式校验当前 provider 会话：成功返回用户信息；缺少校验材料或远端明确拒绝时返回 null。
+   * 存储错误或所需密文损坏不等于登录失效，原样上抛。
    *
    * 远端 userinfo 只更新展示字段；主身份始终取本地可信缓存。缺少可信主身份、或刷新期间主身份
    * 已被并发会话换掉时都不落盘（前者返回 null 要求重新登录，后者抛

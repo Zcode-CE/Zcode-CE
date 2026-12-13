@@ -32,7 +32,6 @@ import type {
   ZCodeTaskTokenUsageResult,
   ZCodePermissionResponse,
   ModelSelection,
-  ZCodeAutomationBotDeliveryTarget,
   ZCodeBackgroundTurnAttribution,
 } from "@zcode/shared";
 import type {
@@ -324,8 +323,6 @@ export interface IZCodeTaskService {
       modelSelection?: CommandPayloadMap["sendText"]["modelSelection"];
       /** 单次执行约束与动态鉴权；仅 idle start-now 接受，不进入普通队列。 */
       modelExecution?: CommandPayloadMap["sendText"]["modelExecution"];
-      /** Bot 来源 turn 的稳定回推地址；由 BotsService 注入，模型不可控。 */
-      botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
     } & ZCodeBackgroundTurnAttribution,
   ): Promise<void>;
 
@@ -453,14 +450,11 @@ export interface IZCodeTaskService {
     mcpServers?: ZCodeAgentMcpServer[];
   }): Promise<ZCodeTaskMeta>;
 
-  /** 列出 workspace 下所有已持久化的 task */
+  /** 列出工作区常规任务行，不包括置顶、归档及已删除的任务。 */
   listTasks(params: {
     workspacePath: string;
     workspaceIdentity?: string;
   }): Promise<ZCodeTaskMeta[]>;
-
-  /** 读取全局 pinned task id 列表，真相源为 tasks-index.sqlite */
-  listPinnedTaskIds(): Promise<string[]>;
 
   /** 按 tasks-index.sqlite 中的 pinned 状态列出当前 workspace 下所有 pinned task */
   listPinnedTasks(params: {
@@ -475,14 +469,12 @@ export interface IZCodeTaskService {
   }): Promise<string[]>;
 
   /**
-   * 按当前打开的 workspace scopes 聚合查询任务列表，真相源为 tasks-index.sqlite。
-   * 消费面：全文搜索（searchable_text/snippets）与 remoteTimelineTaskStore 补充链路；
-   * 无搜索列表行走 listTasks/listPinnedTasks/listArchivedTasks，workspace 行由
-   * 客户端用各 endpoint 的 task 行 + session detail 构建（多端收敛）。
+   * 按工作区从任务索引查询，先筛选再分页。Web 按连接分片读取并合并结果；
+   * 桌面由窗口 Controller 汇总索引快照，全文搜索回到对应端点获取命中片段。
    */
   listTaskList(params: ZCodeTaskListQuery): Promise<ZCodeTaskListResult>;
 
-  /** 创建最小 task group；完整 delete 后续由 group 管理功能补齐 */
+  /** 创建任务组，不改变已有任务归属。 */
   createTaskGroup(params?: {
     title?: string;
     color?: ZCodeTaskGroupColor;
@@ -502,7 +494,7 @@ export interface IZCodeTaskService {
     workspaceScopes?: ZCodeTaskListWorkspaceScope[];
   }): Promise<ZCodeTaskGroup>;
 
-  /** 删除 task group；调用方应先把组内 task 移回顶层 root */
+  /** 在原组位置按序释放全部成员并删除组；含当前窗口看不到的任务，单事务完成。 */
   deleteTaskGroup(params: {
     groupId: string;
     workspaceScopes?: ZCodeTaskListWorkspaceScope[];
@@ -519,7 +511,7 @@ export interface IZCodeTaskService {
     workspaceScopes: ZCodeTaskListWorkspaceScope[];
   }): Promise<ZCodeGroupedTaskViewStructure>;
 
-  /** 一次性提交 grouped 视图最终排序和 membership，服务层用 sqlite transaction 落库 */
+  /** 单事务提交指定节点的分组及次序；未列出的节点保留原位，previous 已过期则拒绝整次提交。 */
   applyGroupedTaskViewOrder(params: ZCodeGroupedTaskViewOrderInput): Promise<ZCodeGroupedTaskView>;
 
   /** 列出 workspace 下所有已归档 task */
@@ -718,7 +710,7 @@ export interface IZCodeTaskService {
     workspaceIdentity?: string;
   }): Promise<void>;
 
-  /** 仅删除写入时仍归档的任务；已恢复、已删除或不存在时返回 false，不清理 CLI 会话。 */
+  /** CLI 确认归属与空闲，且锁内仍是同一归档时才写索引墓碑；跳过返回 false。 */
   deleteArchivedTask(params: {
     taskId: string;
     workspacePath: string;
@@ -786,8 +778,8 @@ export interface IZCodeTaskService {
 
   /**
    * 订阅指定 task 的终态结果（succeeded / failed / stopped）。
-   * 基于 task index 的常开 session 订阅，不依赖 renderer 是否正在观看该 task，
-   * 因此后台派发（如定时任务）也能可靠拿到终态。用于回写 automation_runs.outcome。
+   * Host 在派发前订阅连续流，按实际终态的 inputId 回写运行记录；
+   * 不从会话列表阶段推测正在结束的是哪次输入。
    */
   onDynamicTaskTerminalOutcome(taskId: string): Event<ZCodeTaskTerminalOutcome>;
 

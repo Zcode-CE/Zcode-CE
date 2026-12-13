@@ -203,7 +203,7 @@ test("current session recovery preserves Desktop and replayable projections", as
       getWorkspaceEmitter() {
         return { fire() {} };
       },
-      ensureSessionSubscription() {},
+      ensureWorkspaceSubscription() {},
       disposeAll() {},
     } as unknown as Options["taskIndexSyncer"],
   });

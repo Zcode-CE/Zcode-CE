@@ -9,7 +9,7 @@ import {
 import "@zcode/ui/styles.css";
 import { SERVER_REMOTE_PROTOCOL_VERSION } from "@zcode/shared";
 import { evaluateServerCompatibility } from "./serverCompatibility.js";
-import { WebAppRoot } from "./WebAppRoot.js";
+import { WebAppRoot, type WebAppRootBootstrap } from "./WebAppRoot.js";
 import { buildUnauthorizedMessage, classifyServerInfoProbe } from "./authProbe.js";
 import { WebCallbackPage } from "./auth/WebCallbackPage.js";
 import { createWebAuthService } from "./auth/webAuthService.js";
@@ -28,7 +28,12 @@ import {
   isConversationSharePath,
   resolveConversationShareCodeFromPath,
 } from "./share/conversationShareRoute.js";
-import type { IPlatformService, RemoteTarget, ServerRemoteInfo } from "@zcode/shared";
+import {
+  isRemoteWorkspaceIdentity,
+  type IPlatformService,
+  type RemoteTarget,
+  type ServerRemoteInfo,
+} from "@zcode/shared";
 import { WEB_DEFAULT_THEME, resolveWebInitialTheme } from "./webThemeSeed.js";
 
 function resolveWebThemePreference(defaultTheme: Theme = WEB_DEFAULT_THEME): Theme {
@@ -76,15 +81,6 @@ const webAuthService = createWebAuthService();
 // 初始化 Web 端流式 clientId，确保所有 hook 在首次渲染前就使用稳定 ID
 {
   setStreamClientId(generateMobileDeviceFingerprint());
-}
-
-interface WebBootstrapResult {
-  wsUrl: string;
-  initialWorkspaceAbsPath?: string;
-  initialWorkspaceIdentity?: string;
-  initialTaskId?: string;
-  restoreSession?: boolean;
-  allowOpenWorkspace?: boolean;
 }
 
 function isWebOAuthCallback(params: URLSearchParams): boolean {
@@ -285,7 +281,7 @@ function createWebPlatform(): IPlatformService {
     // Web 端不需要跨窗口 tab 管理
     syncWindowTabs: () => {},
     // Web 端没有宿主层 Dock / 任务栏徽标，保持空实现以兼容统一平台接口
-    syncWindowUnreadCount: () => {},
+    syncWindowUnreadTasks: () => {},
     syncActiveTaskSession: () => {},
     onFocusTab: () => () => {},
     onCloseActiveContextRequest: () => () => {},
@@ -359,7 +355,7 @@ function resolveDefaultWsOrigin(): string {
   return `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
 }
 
-async function resolveWebBootstrap(): Promise<WebBootstrapResult> {
+async function resolveWebBootstrap(): Promise<WebAppRootBootstrap> {
   const params = new URLSearchParams(window.location.search);
   const remoteId = params.get("remote");
   const wsUrl = remoteId
@@ -393,8 +389,7 @@ async function resolveWebBootstrap(): Promise<WebBootstrapResult> {
     );
   }
 
-  // 拿到 server-info 时必须校验契约版本：web 资产与服务器不同版本时不进入应用，
-  // 也不静默降级（RPC 层不做版本协商）。见 docs/development/web-remote-control.md §5。
+  // 校验的是协议号，不是发行版本。部署要求见 docs/development/web-remote-control.md「版本配套与未验证边界」。
   if (serverInfo) {
     const compatibility = evaluateServerCompatibility(serverInfo, SERVER_REMOTE_PROTOCOL_VERSION);
     if (!compatibility.compatible) {
@@ -402,9 +397,18 @@ async function resolveWebBootstrap(): Promise<WebBootstrapResult> {
     }
   }
 
-  const workspace = Array.isArray(serverInfo?.workspaces) ? serverInfo.workspaces[0] : undefined;
+  const candidates = Array.isArray(serverInfo?.workspaces) ? serverInfo.workspaces : [];
+  const explicit = serverInfo?.workspaceSource === "explicit";
+  // 注册表的远端记录没有连接信息；显式指定的工作区不受首屏候选过滤影响。
+  const workspace = explicit
+    ? candidates[0]
+    : candidates.find(
+        (entry) => !entry.workspaceIdentity || !isRemoteWorkspaceIdentity(entry.workspaceIdentity),
+      );
   return {
     wsUrl,
+    workspaceSessionServerId: serverInfo?.serverId,
+    initialWorkspaceViewOnly: !explicit,
     ...(workspace?.path ? { initialWorkspaceAbsPath: workspace.path } : {}),
     ...(workspace?.workspaceIdentity
       ? { initialWorkspaceIdentity: workspace.workspaceIdentity }
@@ -458,7 +462,7 @@ async function bootstrapWebApp() {
     return;
   }
 
-  let bootstrap: WebBootstrapResult;
+  let bootstrap: WebAppRootBootstrap;
   try {
     bootstrap = await resolveWebBootstrap();
   } catch (error) {

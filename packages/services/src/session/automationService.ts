@@ -399,7 +399,7 @@ export class AutomationService {
       // 用户只要手动执行过就可能在编辑 maxRuns 时把任务提前改成 completed。
       const scheduledRunCount = await this.repo.getScheduledRunCount(automationId, workspaceKey);
       if (scheduledRunCount === null) return null;
-      // 与 markDispatched 口径一致：有限次任务未显式设 max_runs 时按一次性任务(上限 1)处理。
+      // 与调度结算口径一致：有限次任务未显式设 max_runs 时按一次性任务(上限 1)处理。
       const reachedMax = !nextRecurring && scheduledRunCount >= (nextMaxRuns ?? 1);
       if (reachedMax) {
         options.lifecycleStatus = "completed";

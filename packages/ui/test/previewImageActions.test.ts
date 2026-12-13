@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import enUS from "../src/i18n/locales/en-US.js";
 import zhCN from "../src/i18n/locales/zh-CN.js";
+import { dataUrlBytes } from "../src/lib/previewImageDownload.js";
 
 /**
  * 图片预览「复制图片」的接线护栏（F9 第一片）。
@@ -30,6 +31,21 @@ test("加载完成前与复制中都禁用入口，失败走失败提示", () =>
   assert.ok("preview.image.copy" in enUS);
   assert.ok("preview.image.copySuccess" in zhCN);
   assert.ok("preview.image.copySuccess" in enUS);
+});
+
+test("下载无损保存百分号编码的 UTF-8 SVG 和 base64 图片，拒绝无效或非图片来源", () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>中文 50% #1 &amp; +</text></svg>';
+  const content = dataUrlBytes(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
+  assert.equal(content?.mediaType, "image/svg+xml");
+  assert.equal(new TextDecoder().decode(content?.bytes), svg);
+  assert.deepEqual(dataUrlBytes("data:image/png;base64,AP8="), {
+    bytes: Uint8Array.of(0, 255),
+    mediaType: "image/png",
+  });
+  assert.equal(dataUrlBytes("data:image/svg+xml;charset=utf-8,%FF"), null);
+  assert.equal(dataUrlBytes("data:image/png;base64,!"), null);
+  assert.equal(dataUrlBytes("data:text/html;base64,PHNjcmlwdD4="), null);
+  assert.equal(dataUrlBytes("https://example.invalid/a.png"), null);
 });
 
 test("下载保存原始字节：按 MIME 对齐扩展名，成功提示不带路径", () => {

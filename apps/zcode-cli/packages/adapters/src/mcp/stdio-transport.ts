@@ -46,9 +46,7 @@ export class ProcessTreeStdioClientTransport extends StdioClientTransport {
   private childProcess?: ChildProcess;
   private lastProcessExit?: StdioProcessExitInfo;
   private readonly requestMetaProvider?: StdioRequestMetaProvider;
-  private readonly windowsJobObjectFactory: (
-    pid: number,
-  ) => Promise<WindowsJobObjectController | undefined>;
+  private readonly windowsJobObjectFactory?: ProcessTreeStdioClientTransportOptions["windowsJobObjectFactory"];
   private windowsJobObject?: WindowsJobObjectController;
 
   constructor(
@@ -58,7 +56,8 @@ export class ProcessTreeStdioClientTransport extends StdioClientTransport {
     super(server);
     this.requestMetaProvider = server.requestMetaProvider;
     this.windowsJobObjectFactory =
-      options.windowsJobObjectFactory ?? attachProcessToWindowsJobObject;
+      options.windowsJobObjectFactory ??
+      (process.platform === "win32" ? attachProcessToWindowsJobObject : undefined);
   }
 
   async terminateWindowsJobObject(): Promise<void> {
@@ -76,6 +75,12 @@ export class ProcessTreeStdioClientTransport extends StdioClientTransport {
         // 句柄关闭失败不能阻断 SDK pipe 清理。
       }
     }
+  }
+
+  // SDK 只有一次性探测进程走 _dispose；正式连接走 close，也必须释放 Job Object。
+  override async close(): Promise<void> {
+    await this.terminateWindowsJobObject();
+    await super.close();
   }
 
   override async send(message: JSONRPCMessage): Promise<void> {
@@ -96,6 +101,7 @@ export class ProcessTreeStdioClientTransport extends StdioClientTransport {
         signal,
         startedAt,
       };
+      if (this.windowsJobObject) void this.terminateWindowsJobObject();
     };
     if (child.exitCode !== null || child.signalCode !== null) {
       recordExit(child.exitCode, child.signalCode);
@@ -106,9 +112,11 @@ export class ProcessTreeStdioClientTransport extends StdioClientTransport {
     // staging 曾把 Job Object 接管和退出观测各自合入成两个同名 start()，导致 CLI
     // 构建直接报 Duplicate function implementation；这里合并两个职责，保留 Windows
     // 进程树托管和跨平台退出记录。
-    if (process.platform !== "win32" || this.pid == null) return;
+    if (!this.windowsJobObjectFactory || this.pid == null) return;
     try {
       this.windowsJobObject = await this.windowsJobObjectFactory(this.pid);
+      // 原生模块异步加载期间，close 或子进程退出可能已先发生。
+      if (!this.processAlive || this.pid == null) await this.terminateWindowsJobObject();
     } catch {
       // 原生托管不可用时保留 taskkill 回退，不能让 MCP 建连因可选能力失败。
       this.windowsJobObject = undefined;

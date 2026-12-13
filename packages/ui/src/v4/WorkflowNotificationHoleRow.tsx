@@ -6,8 +6,7 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { workflowRunQuestionWaitedLabel } from "@/app-shell/workflowRunQuestions.js";
 
 /**
- * 留白通知行（docs/dynamic-workflow/transcript-and-notifications.md「The notification row」的 hole 一行、
- * 「The hole row's live state」）。从 WorkflowNotificationToolRow.tsx 拆出（max-lines 门）：同一套
+ * 留白通知行。从 WorkflowNotificationToolRow.tsx 拆出（max-lines 门）：同一套
  * ToolLayout 语法，笔图标，种类词按 run 投影的 `holes` 活翻转——
  *   run 在场且此 siteId 是 waiting → 「工作流留白 · 等待补全」，等待时长每 30 秒刷一次；
  *   run 在场且已 filled → 「留白已补全」；

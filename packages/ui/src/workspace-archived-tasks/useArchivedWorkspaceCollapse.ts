@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 
-const STORAGE_KEY = "zcode:archived-collapsed-workspaces:v1";
+// 老键存储手动收起项，不能反向解读为展开项。新出现的组（包括仅一组时）默认收起。
+const STORAGE_KEY = "zcode:archived-expanded-workspaces:v1";
 
 /** 折叠状态是本机 UI 偏好：重挂载后保留，但不写服务端设置（分组是展示层事实，不是配置）。 */
-function readCollapsedWorkspaceKeys(): Set<string> {
+function readExpandedWorkspaceKeys(): Set<string> {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return new Set();
@@ -17,20 +18,18 @@ function readCollapsedWorkspaceKeys(): Set<string> {
 }
 
 export function useArchivedWorkspaceCollapse() {
-  const [collapsedWorkspaceKeys, setCollapsedWorkspaceKeys] = useState<Set<string>>(
-    readCollapsedWorkspaceKeys,
-  );
+  const [expandedWorkspaceKeys, setExpandedWorkspaceKeys] = useState(readExpandedWorkspaceKeys);
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify([...collapsedWorkspaceKeys]));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify([...expandedWorkspaceKeys]));
     } catch {
       // 存储不可用（隐私模式/配额）只影响记忆折叠状态，不影响列表本身。
     }
-  }, [collapsedWorkspaceKeys]);
+  }, [expandedWorkspaceKeys]);
 
   const toggleWorkspaceCollapsed = useCallback((workspaceKey: string) => {
-    setCollapsedWorkspaceKeys((current) => {
+    setExpandedWorkspaceKeys((current) => {
       const next = new Set(current);
       if (next.has(workspaceKey)) next.delete(workspaceKey);
       else next.add(workspaceKey);
@@ -38,5 +37,5 @@ export function useArchivedWorkspaceCollapse() {
     });
   }, []);
 
-  return { collapsedWorkspaceKeys, toggleWorkspaceCollapsed };
+  return { expandedWorkspaceKeys, toggleWorkspaceCollapsed };
 }

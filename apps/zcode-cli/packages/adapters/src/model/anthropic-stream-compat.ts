@@ -124,30 +124,22 @@ function sanitizeJsonThinkingBlocks(value: Record<string, unknown>): {
     return { changed: false, value };
   }
 
-  const content = value.content.filter((block) => !isUnsignedThinkingBlock(block));
-  if (content.length === value.content.length) {
-    return { changed: false, value };
+  let content: unknown[] | undefined;
+  for (const [index, item] of value.content.entries()) {
+    const block = safeRecord(item);
+    if (block?.type !== "thinking" || typeof block.signature === "string") {
+      content?.push(item);
+      continue;
+    }
+
+    // SDK 要求 JSON thinking 必须带字符串签名；直接删掉整块会使工具前后的顺序
+    // 与 SSE 不一致。与请求投影一样用空串表示无签名，空壳不进入历史。
+    content ??= value.content.slice(0, index);
+    if (typeof block.thinking === "string" && block.thinking.length > 0) {
+      content.push({ ...block, signature: "" });
+    }
   }
-
-  return {
-    changed: true,
-    value: {
-      ...value,
-      content,
-    },
-  };
-}
-
-function isUnsignedThinkingBlock(value: unknown): boolean {
-  const block = safeRecord(value);
-  if (block?.type !== "thinking") {
-    return false;
-  }
-
-  // 部分 Anthropic-compatible 服务在非流式 JSON 中返回无签名
-  // thinking block。AI SDK 会按 Anthropic 原生 schema 校验 signature 并拒绝
-  // 整个响应；这里删除不可校验的思考块，保留 text/usage/stop_reason 继续解析。
-  return typeof block.signature !== "string" && typeof block.redactedData !== "string";
+  return content ? { changed: true, value: { ...value, content } } : { changed: false, value };
 }
 
 interface AnthropicStreamCompatState {
@@ -211,16 +203,30 @@ function emitFrame(
     return;
   }
 
-  if (decision !== true) {
-    controller.enqueue(encoder.encode(createSignatureDeltaFrame(decision, separator)));
+  if (decision === true) {
+    controller.enqueue(encoder.encode(`${frame}${separator}`));
+    return;
   }
-  controller.enqueue(encoder.encode(`${frame}${separator}`));
+
+  const delta = createDeltaFrame(decision, separator);
+  // SDK 只从 delta 读取正文和签名。正文要紧跟块起点，签名则必须在块结束前补齐。
+  const original = `${frame}${separator || "\n\n"}`;
+  const frames = decision.delta.type === "signature_delta" ? delta + original : original + delta;
+  controller.enqueue(encoder.encode(frames));
+}
+
+interface ExtraDelta {
+  index: number;
+  delta:
+    | { type: "text_delta"; text: string }
+    | { type: "thinking_delta"; thinking: string }
+    | { type: "signature_delta"; signature: string };
 }
 
 function decideFrame(
   frame: string,
   state: AnthropicStreamCompatState,
-): boolean | { index: number; signature: string } {
+): boolean | ExtraDelta {
   const data = readSseData(frame);
   if (data === undefined || data === "[DONE]") {
     return true;
@@ -252,6 +258,12 @@ function decideFrame(
     ) {
       state.pendingThinkingSignatures.set(index, block.signature);
     }
+    if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
+      return { index, delta: { type: "thinking_delta", thinking: block.thinking } };
+    }
+    if (block?.type === "text" && typeof block.text === "string" && block.text) {
+      return { index, delta: { type: "text_delta", text: block.text } };
+    }
 
     // Some Anthropic-compatible APIs expose provider-internal image tool results as
     // assistant-side bare tool_result blocks. AI SDK rejects that non-standard shape.
@@ -265,14 +277,14 @@ function decideFrame(
     state.pendingThinkingSignatures.delete(index);
   }
 
-  let missingSignatureDelta: { index: number; signature: string } | undefined;
+  let missingSignatureDelta: ExtraDelta | undefined;
   if (type === "content_block_stop") {
     const signature = state.pendingThinkingSignatures.get(index);
     state.pendingThinkingSignatures.delete(index);
     if (signature) {
       // 部分 Anthropic-compatible 服务把最终签名直接放在 thinking start，
       // 但 AI SDK 只从 signature_delta 读取签名；仅在缺少原生 delta 时补成标准事件。
-      missingSignatureDelta = { index, signature };
+      missingSignatureDelta = { index, delta: { type: "signature_delta", signature } };
     }
   }
 
@@ -286,17 +298,14 @@ function decideFrame(
   return missingSignatureDelta ?? true;
 }
 
-function createSignatureDeltaFrame(
-  value: { index: number; signature: string },
-  separator: string,
-): string {
+function createDeltaFrame(value: ExtraDelta, separator: string): string {
   const frameSeparator = separator || "\n\n";
   const lineEnding =
     frameSeparator === "\r\n\r\n" ? "\r\n" : frameSeparator === "\r\r" ? "\r" : "\n";
   const data = JSON.stringify({
     type: "content_block_delta",
     index: value.index,
-    delta: { type: "signature_delta", signature: value.signature },
+    delta: value.delta,
   });
   return `event: content_block_delta${lineEnding}data: ${data}${frameSeparator}`;
 }

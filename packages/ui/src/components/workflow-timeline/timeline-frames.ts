@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import type { TimelineStation } from "./timeline-model.js";
 import { fillContains, type HoleParents, type TimelineFill } from "./timeline-holes.js";
 import {
@@ -10,8 +11,7 @@ import {
 } from "./timeline-geometry.js";
 
 /**
- * 补全的框（docs/dynamic-workflow/presentation.md「Holes on the timeline」的「Filled with phases」与
- * 「The stroke」）：一根 1px 的线、圆角 8，围住一次补全写下的东西，只在指针落在它的头上（或键盘
+ * 补全的框：一根 1px 的线、圆角 8，围住一次补全写下的东西，只在指针落在它的头上（或键盘
  * 焦点在头上）时画出；补全接进 run 后的两秒里它自己画一遍。线是一笔：从上缘的起点出发、顺时针
  * 绕一圈回到起点——有头的补全起点是笔的 x（头是图例，线从名字的右端冒出来、收在笔上），没有头的
  * 从左上角起。纯几何，无 React、无 DOM。

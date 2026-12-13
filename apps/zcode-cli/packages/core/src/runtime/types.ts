@@ -270,6 +270,10 @@ export interface AgentRuntimeConfig {
    * 文件和命令执行仍只使用规范化后的 workingDirectory。
    */
   workspacePath?: string;
+  /** 初始项目；仅用于会话归属，不是工具 cwd。 */
+  ownerProjectPath?: string;
+  /** 由启动层核验执行目录与源项目的受管工作树关联，不能用前缀或 projectID 替代。 */
+  verifySessionDirectory?: (directory: string, project: string) => Promise<boolean>;
   /** 仅用于持久化隔离；文件与命令执行仍使用 workingDirectory。 */
   workspaceIdentity?: WorkspaceId;
   envInfo?: EnvInfo; // Optional, will be auto-detected if not provided

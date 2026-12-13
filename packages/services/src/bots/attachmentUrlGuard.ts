@@ -2,28 +2,7 @@ import { lookup as defaultDnsLookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 import { Agent, fetch as undiciFetch } from "undici";
 
-/**
- * Bot 入站附件的出站下载防护（SSRF）。
- *
- * 背景：webhook 渠道的入站 payload 里 `attachments[].downloadUrl` 完全由请求方控制
- * （providers/webhookProvider.ts:93-95 直接透传），botsService 又对它直接 `fetch`。
- * 微信渠道同理（providers/weixinProvider.ts:651）。这等于把「任意 URL 取回内容」
- * 暴露给能打到入站面的人 —— 可用来探测内网、读云元数据（169.254.169.254）、
- * 访问回环上的本机服务。
- *
- * 判据不是「字符串前缀黑名单」：`http://127.0.0.1` 可以被写成
- * `http://2130706433/`、`http://0x7f.1/`、`http://[::ffff:127.0.0.1]/`、
- * 或用一个解析到私网的域名绕过。因此本模块：
- *   1. 解析 URL，只允许 http/https；
- *   2. 对主机名做 DNS 解析，对解析出的每一个地址做网段判定（拒绝任一命中即拒绝）；
- *   3. 把解析结果 pin 到连接阶段（dispatcher 的 lookup），关闭「预检公网、实连私网」
- *      的 DNS rebinding 窗口；
- *   4. 不跟随重定向（每一跳都重新判定，避免重定向到内网）。
- *
- * 这套做法与本仓库既有的 `packages/desktop/src/main/desktopSaveFile.ts:17-135`
- * 同源（那边保护的是 renderer 触发的下载），此处按 bot 附件的场景复用同一判据。
- */
-
+// 入站下载地址不可信：每跳校验所有解析地址，再把结果绑定到连接，防止 DNS 重绑定。
 const BOT_ATTACHMENT_MAX_REDIRECTS = 3;
 
 /** 禁止的网段。与 desktopSaveFile.ts:18-45 同一份口径，便于两处一起审。 */
@@ -210,30 +189,13 @@ export async function resolveAllowedAttachmentAddresses(
   return addresses;
 }
 
-/**
- * 只校验、不下载：入站附件 URL 在交给任何 provider 自行下载、或通用下载路径之前，
- * 先过本模块的同一套判据。
- *
- * 为什么需要这个入口（S1）：botsService.resolveAttachmentBytes 原先是先调用
- * provider.downloadAttachment、再回退到本模块的 guarded 下载，而各 provider 的
- * 下载实现各自为政、没有统一判据——微信渠道的 downloadAttachment 曾是裸 fetch，
- * 使入站 payload 里的 downloadUrl 指向回环 / 内网 / 云元数据时被真实请求（SSRF：
- * 用「本地 127.0.0.1 探针 server + 真实回调投递」的判别实验复现过，修复前命中 1 次）。
- * 把校验收敛到 provider 路径之前这一处 choke point，任何 provider（含未来新增）的
- * 下载实现都先过同一道判据；provider 自身的下载仍应复用 fetchBotAttachmentFromUrl
- * 以同时获得超时与连接期 DNS pin（纵深第二层）。
- */
+/** 交给渠道前统一预检；渠道自行下载时仍需使用带连接期地址绑定的下载入口。 */
 export async function assertAllowedAttachmentUrl(rawUrl: string): Promise<void> {
   const url = parseAttachmentUrl(rawUrl);
   await resolveAllowedAttachmentAddresses(url);
 }
 
-/**
- * 校验并下载附件。返回 body 字节。
- *
- * 重定向不跟随（`redirect: "manual"`）：跟随会让「公网 URL 302 到内网」绕过首跳判定。
- * 每一跳都重新解析 + 重新判定，最多 `BOT_ATTACHMENT_MAX_REDIRECTS` 跳。
- */
+/** 禁用自动重定向，在跳数限制内逐跳解析和校验目标。 */
 export async function fetchBotAttachmentFromUrl(
   rawUrl: string,
   options: { signal?: AbortSignal; maxRedirects?: number } = {},

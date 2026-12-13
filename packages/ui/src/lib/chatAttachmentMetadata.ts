@@ -39,10 +39,6 @@ export function createClipboardTextAttachmentFilename(now: Date): string {
   return `pasted-text-${date}-${time}.txt`;
 }
 
-export function basenameFromPath(path: string): string {
-  return path.split(/[\\/]/u).filter(Boolean).pop() ?? path;
-}
-
 export function inferAttachmentMimeType(filename: string): string {
   const extension = filename.split(".").pop()?.toLocaleLowerCase() ?? "";
   if (extension === "md") return "text/markdown";
@@ -70,7 +66,8 @@ export function isTextLikeAttachment(attachment: { filename: string; mimeType: s
     return true;
   }
 
-  return /\.(cjs|conf|cpp|cs|css|csv|go|h|hpp|html|ini|java|js|json|jsx|log|md|mjs|py|rs|sh|sql|toml|ts|tsx|txt|xml|yaml|yml)$/iu.test(
+  // Web 无本地路径，漏掉 .mts/.cts 会导致源码附件没有内容可上传。
+  return /\.(cjs|conf|cpp|cs|css|csv|go|h|hpp|html|ini|java|js|json|jsx|log|md|mjs|py|rs|sh|sql|toml|[cm]?ts|tsx|txt|xml|yaml|yml)$/iu.test(
     attachment.filename,
   );
 }

@@ -16,6 +16,7 @@ export interface SessionSummaryDeriveExtra {
   createdAt: number;
   lastActivityAt: number;
   parentSessionId?: string;
+  lastOutcome?: SessionSummary["lastOutcome"];
 }
 
 const MAX_PREVIEW_CHARS = 120;
@@ -109,6 +110,7 @@ function summariesEqual(a: SessionSummary, b: SessionSummary): boolean {
     a.title === b.title &&
     a.titleSource === b.titleSource &&
     a.phase === b.phase &&
+    a.lastOutcome === b.lastOutcome &&
     a.sessionEnded === b.sessionEnded &&
     a.hasBackgroundWork === b.hasBackgroundWork &&
     // phase 翻转 / 结算 / 在跑子代理数变化永不被 conflation 吃掉；反之只改 node 的事件在这里判等
@@ -146,6 +148,9 @@ export class SessionsIndexProjection {
       ...extra,
     });
     const prev = this.summaries.get(summary.sessionId);
+    // hydration 与标题等事件也会更新摘要，空闲 phase 不能据此把上一次失败改写成成功。
+    const outcome = extra.lastOutcome ?? prev?.lastOutcome;
+    if (outcome) summary.lastOutcome = outcome;
     // 降级防御（stored→live 切换窗口）：冷恢复的 live 投影在 hydration 补齐
     // meta 之前 title 为空、record 时间可能被 resume 重置——store 种子里的
     // 稳定字段不得被降级值覆盖（否则侧栏表现为"原会话消失、冒出新任务"）。
@@ -178,7 +183,7 @@ export class SessionsIndexProjection {
       // 打开一个历史任务就会广播一帧「completedSuccess→draft」纯降级 delta，
       // UI 列表行状态被清空、对应 workspace 列表整体重查（表现为"点开任务列表重新加载"）。
       // phase/sessionEnded/goalStatus 同窗口同源，一并保基线。
-      if (summary.phase === "draft" && prev.phase !== "draft") {
+       if (summary.phase === "draft" && prev.phase !== "draft") {
         summary.phase = prev.phase;
         summary.sessionEnded = prev.sessionEnded;
         if (summary.goalStatus === undefined && prev.goalStatus !== undefined) {

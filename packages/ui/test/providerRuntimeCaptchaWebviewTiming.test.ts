@@ -13,7 +13,7 @@ import { RESOLVE_VERIFY_PARAM_SOURCE } from "../src/settings/manualClaimCaptchaP
  * 背景：v4 桌面求解路径曾用无 src 的 `<webview>` + 立即 `loadURL(url)` 的形态。
  * Electron 守卫在 attach 与首次 dom-ready 之前调用 webview 方法会同步抛
  * "The WebView must be attached to the DOM and the dom-ready event emitted
- * before this method can be called."（docs/api/webview-tag.md「The webview element
+ * before this method can be called."（Electron webview 文档「The webview element
  * must be loaded before using the methods」），该错误经编排器收敛成
  * `verify: The WebView must be attached...` 应答给 host，agent 侧因此
  * `headersApplied:false` → `RuntimeHeadersRefreshError` → `reason=unknown retryable=false`。

@@ -1,34 +1,12 @@
-/**
- * Layer 5: ProxyChannel —— 服务自动代理（杀手锏）
- *
- * 这是让 VS Code 开发者效率极高的关键抽象。
- *
- * 没有 ProxyChannel 时，你需要为每个服务手写 IServerChannel：
- *   class FileServiceChannel implements IServerChannel {
- *     call(ctx, command, arg) {
- *       switch (command) {
- *         case 'readFile': return this.service.readFile(arg[0]);
- *         case 'writeFile': return this.service.writeFile(arg[0], arg[1]);
- *         // ... 每个方法都要手动映射
- *       }
- *     }
- *   }
- *
- * 有了 ProxyChannel，一行代码搞定：
- *   const channel = ProxyChannel.fromService(fileService);
- *   // 自动把所有方法映射为 call，所有 on* 事件映射为 listen
- *
- * 客户端同样一行：
- *   const fileService = ProxyChannel.toService<IFileService>(channel);
- *   await fileService.readFile(uri);  // 就像调用本地方法！
- *
- * 原理：
- * - fromService: 遍历 service 的属性，方法 → call，on* 事件 → listen
- * - toService: 利用 ES6 Proxy 拦截属性访问，自动分派到 call/listen
- */
-
-import { Event, Emitter, IDisposable, DisposableStore } from "./foundation.js";
-import { IChannel, IServerChannel } from "./channels.js";
+/** Layer 5: 按名称把服务方法和事件映射到 channel.call / channel.listen。 */
+import {
+  type DisposableStore,
+  Event,
+  type IDisposable,
+  Relay,
+  toDisposable,
+} from "./foundation.js";
+import type { IChannel, IServerChannel } from "./channels.js";
 
 // ============================================================================
 // ProxyChannel
@@ -49,47 +27,65 @@ export namespace ProxyChannel {
   ): IServerChannel<TContext> {
     const handler = service as { [key: string]: unknown };
 
-    // 预缓存所有事件并 buffer
+    // 普通属性和 Proxy 的延迟属性走同一路径，读取事件时不订阅服务。
     const eventMap = new Map<string, Event<unknown>>();
-    for (const key in handler) {
-      if (isEvent(key) && !isDynamicEvent(key) && typeof handler[key] === "function") {
-        // 把事件 buffer 化：即使没人订阅，事件也不会丢失
-        eventMap.set(key, bufferEvent(handler[key] as Event<unknown>));
-      }
+    const active = disposables && new Set<IDisposable>();
+    let closed = false;
+    if (disposables && active) {
+      disposables.add({
+        dispose() {
+          closed = true;
+          eventMap.clear();
+          for (const subscription of active) subscription.dispose();
+        },
+      });
+    }
+
+    function scoped<T>(event: Event<T>): Event<T> {
+      if (!active) return event;
+      return (listener) => {
+        if (closed) return Event.None(listener);
+        const upstream = event((value) => {
+          if (!closed) listener(value);
+        });
+        // 仅保留活跃监听，不能让长寿命的 store 累积每次退订后的句柄。
+        const subscription = toDisposable(() => {
+          active.delete(subscription);
+          upstream.dispose();
+        });
+        // 同步首帧中可能已经销毁了作用域。
+        if (closed) subscription.dispose();
+        else active.add(subscription);
+        return subscription;
+      };
     }
 
     return {
-      listen<T>(_ctx: TContext, event: string, arg?: any): Event<T> {
-        // 先查缓存
+      listen<T>(_ctx: TContext, event: string, arg?: unknown): Event<T> {
+        if (closed) return Event.None;
         const cached = eventMap.get(event);
-        if (cached) {
-          return cached as Event<T>;
-        }
+        if (cached) return cached as Event<T>;
 
         const target = handler[event];
-        if (typeof target === "function") {
-          // 动态事件：onDynamicXxx(arg) 返回一个 Event
-          if (isDynamicEvent(event)) {
-            return target.call(handler, arg);
-          }
-          // 延迟发现的事件（Proxy 服务可能不会在 for-in 中出现）
-          if (isEvent(event)) {
-            eventMap.set(event, bufferEvent(handler[event] as Event<unknown>));
-            return eventMap.get(event) as Event<T>;
-          }
+        if (!isEvent(event) || typeof target !== "function") {
+          throw new Error(`Event not found: ${event}`);
+        }
+        if (isDynamicEvent(event)) {
+          // 动态事件的参数标识具体资源，不能按名称复用其他终端或任务的订阅。
+          return scoped<T>(target.call(handler, arg));
         }
 
-        throw new Error(`Event not found: ${event}`);
+        const relay = new Relay<unknown>();
+        relay.input = target.bind(handler);
+        const shared = scoped(relay.event);
+        eventMap.set(event, shared);
+        return shared as Event<T>;
       },
 
-      call<T>(_ctx: TContext, command: string, args?: any[]): Promise<T> {
+      call<T>(_ctx: TContext, command: string, args?: unknown[]): Promise<T> {
         const target = handler[command];
         if (typeof target === "function") {
-          let result = target.apply(handler, args || []);
-          if (!(result instanceof Promise)) {
-            result = Promise.resolve(result);
-          }
-          return result;
+          return Promise.resolve(target.apply(handler, args));
         }
         throw new Error(`Method not found: ${command}`);
       },
@@ -169,45 +165,4 @@ function isDynamicEvent(name: string): boolean {
     name.charCodeAt(9) >= 65 &&
     name.charCodeAt(9) <= 90
   );
-}
-
-/**
- * 缓冲事件：确保在订阅之前触发的事件不会丢失。
- * 未订阅时事件存入队列，一有订阅者就 flush。
- */
-function bufferEvent<T>(event: Event<T>): Event<T> {
-  let buffer: T[] = [];
-  let flushing = false;
-  let listener: IDisposable | undefined;
-
-  const emitter = new Emitter<T>({
-    onWillAddFirstListener: () => {
-      listener = event((e) => {
-        if (flushing) {
-          emitter.fire(e);
-        } else {
-          buffer.push(e);
-        }
-      });
-    },
-    onDidRemoveLastListener: () => {
-      listener?.dispose();
-      listener = undefined;
-      buffer = [];
-    },
-  });
-
-  // 一旦有订阅者，先 flush 缓冲区
-  const originalEvent = emitter.event;
-  return (listener_fn) => {
-    const disposable = originalEvent(listener_fn);
-    if (!flushing) {
-      flushing = true;
-      for (const item of buffer) {
-        emitter.fire(item);
-      }
-      buffer = [];
-    }
-    return disposable;
-  };
 }

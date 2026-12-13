@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  isSessionTerminalTransition,
+  resolveSessionTaskStatus,
   sessionsIndexReconcileParamsSchema,
   sessionsIndexReconcileResultSchema,
+  sessionSummarySchema,
 } from "../src/zcode-protocol-v4/sessions-index.js";
 import { V4_METHODS } from "../src/zcode-protocol-v4/transport.js";
 
@@ -27,6 +30,8 @@ test("route 常量：线上方法名固定为 v4/sessionsIndex/reconcile", () =>
 test("params：最小合法形状往返不改写内容", () => {
   const raw = { workspaceId: WORKSPACE, sessionIds: ["s1", "s2"] };
   assert.deepEqual(sessionsIndexReconcileParamsSchema.parse(raw), raw);
+  const deletion = { ...raw, checkDeletion: true };
+  assert.deepEqual(sessionsIndexReconcileParamsSchema.parse(deletion), deletion);
 });
 
 test("params：workspaceId 空串、空 sessionId、未知键、超限都必须拒绝", () => {
@@ -35,6 +40,7 @@ test("params：workspaceId 空串、空 sessionId、未知键、超限都必须�
   reject({ workspaceId: "", sessionIds: ["s1"] });
   reject({ workspaceId: WORKSPACE, sessionIds: [""] });
   reject({ workspaceId: WORKSPACE, sessionIds: ["s1"], extra: true });
+  reject({ workspaceId: WORKSPACE, sessionIds: ["s1"], checkDeletion: "false" });
   reject({ workspaceId: WORKSPACE });
   reject({ sessionIds: ["s1"] });
   // 边界：256 允许，257 拒绝。
@@ -64,6 +70,14 @@ test("result：两种分支往返；可选 lastOutcome 缺席时不伪造", () =
   };
   const parsed = sessionsIndexReconcileResultSchema.parse({ sessions: [missing, present] });
   assert.deepEqual(parsed, { sessions: [missing, present] });
+  const checked = { sessions: [{ ...present, canDelete: false }] };
+  assert.deepEqual(sessionsIndexReconcileResultSchema.parse(checked), checked);
+  assert.throws(() =>
+    sessionsIndexReconcileResultSchema.parse({ sessions: [{ ...missing, canDelete: true }] }),
+  );
+  assert.throws(() =>
+    sessionsIndexReconcileResultSchema.parse({ sessions: [{ ...present, canDelete: "true" }] }),
+  );
   const withOutcome = sessionsIndexReconcileResultSchema.parse({
     sessions: [{ ...present, deleted: true, lastOutcome: "interrupted" }],
   });
@@ -72,6 +86,52 @@ test("result：两种分支往返；可选 lastOutcome 缺席时不伪造", () =
     "interrupted",
   );
   assert.equal(withOutcome.sessions[0].exists ? withOutcome.sessions[0].deleted : null, true);
+});
+
+test("冷摘要与对账共用可缺省的三种结果，不从旧 phase 推导结果", () => {
+  const old = {
+    sessionId: "old",
+    workspaceId: WORKSPACE,
+    title: "历史",
+    phase: "completedSuccess",
+    sessionEnded: true,
+    hasBackgroundWork: false,
+    lastActivityAt: 20,
+    createdAt: 10,
+  };
+  assert.deepEqual(sessionSummarySchema.parse(old), old);
+  const idle = sessionSummarySchema.parse(old);
+  assert.equal(resolveSessionTaskStatus(idle), undefined);
+  assert.equal(resolveSessionTaskStatus(idle, "error"), "error");
+  assert.equal(resolveSessionTaskStatus(idle, "running"), undefined);
+  assert.equal(
+    resolveSessionTaskStatus({ ...idle, lastOutcome: "completed" }, "error"),
+    "completed",
+  );
+  assert.equal(
+    resolveSessionTaskStatus({ ...idle, phase: "running", lastOutcome: "error" }),
+    "running",
+  );
+  assert.equal(isSessionTerminalTransition("draft", idle.phase), false);
+  assert.equal(isSessionTerminalTransition("error", idle.phase), false);
+  assert.equal(isSessionTerminalTransition("running", idle.phase), true);
+  for (const lastOutcome of ["completed", "interrupted", "error"]) {
+    assert.equal(sessionSummarySchema.parse({ ...old, lastOutcome }).lastOutcome, lastOutcome);
+    const fact = {
+      sessionId: "s",
+      exists: true,
+      deleted: false,
+      title: "t",
+      titleSource: "generated",
+      createdAt: 10,
+      updatedAt: 20,
+      lastOutcome,
+    };
+    assert.deepEqual(sessionsIndexReconcileResultSchema.parse({ sessions: [fact] }).sessions, [
+      fact,
+    ]);
+  }
+  assert.throws(() => sessionSummarySchema.parse({ ...old, lastOutcome: "running" }));
 });
 
 test("result：exists:true 缺字段、exists:false 携带摘要字段、未知键都必须拒绝", () => {

@@ -24,6 +24,8 @@ export type McpFileFormat = "json";
 // Single MCP server configuration
 export interface McpServerConfig {
   type?: string; // Supports stdio, http, sse, streamableHttp, etc.
+  /** 连接隔离与声明所属的 scope 无关；只有显式 workspace 才允许跨会话复用。 */
+  isolation?: ZCodeAgentMcpServer["isolation"];
   url?: string; // HTTP/SSE server URL
   command?: string; // stdio server command
   args?: string[]; // stdio server arguments

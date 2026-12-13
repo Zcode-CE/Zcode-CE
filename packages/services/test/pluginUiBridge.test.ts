@@ -204,7 +204,7 @@ test("实例账号绑定：读取期间账号变化即拒绝并关闭", async ()
   let account = "v1";
   const bindings = createPluginUiAccountBindings({
     readAccount: async () => account,
-    open: async (params) => {
+    open: async () => {
       // 模拟 open 期间账号切换
       if (account === "v2") account = "v3";
       return { ...instance, token: "bound-" + account };

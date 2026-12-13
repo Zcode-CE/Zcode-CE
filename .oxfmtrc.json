@@ -5,6 +5,7 @@
     "THIRD-PARTY-NOTICES.md",
     "third-party/inventory.json",
     "third-party/upstream/**",
+    "packages/ui/src/shadcn-tailwind.css",
     "third-party/native-search/licenses/**",
     "third-party/runtime/*.txt"
   ]

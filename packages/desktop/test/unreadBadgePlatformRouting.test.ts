@@ -1,6 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { syncAppUnreadBadge } from "../src/main/unreadBadge.js";
+import {
+  countDistinctUnreadTasks,
+  parseWindowUnreadTasks,
+  syncAppUnreadBadge,
+} from "../src/main/unreadBadge.js";
+
+test("同一任务同时在两个窗口打开只计一次，关闭窗口仍保留另一窗口的未读", () => {
+  const local = JSON.stringify(["/project", "same"]);
+  const other = JSON.stringify(["other", "same"]);
+  const windows = new Map([
+    [1, [local, other]],
+    [2, [local]],
+  ]);
+  assert.equal(countDistinctUnreadTasks(windows), 2);
+  windows.delete(1);
+  assert.equal(countDistinctUnreadTasks(windows), 1);
+  assert.equal(parseWindowUnreadTasks([local, 2]), null);
+  assert.equal(parseWindowUnreadTasks(2), null);
+});
 
 /**
  * F6：未读角标的平台分流。

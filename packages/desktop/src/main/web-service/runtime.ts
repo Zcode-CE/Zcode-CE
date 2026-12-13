@@ -126,6 +126,7 @@ export function createWebServiceRuntime(options: WebServiceRuntimeOptions): {
     try {
       const query = input.token ? `?token=${encodeURIComponent(input.token)}` : "";
       const response = await fetchImpl(`${input.url.replace(/\/$/, "")}/api/server-info${query}`, {
+        redirect: "error",
         signal: AbortSignal.timeout(input.timeoutMs),
       });
       return response.status;

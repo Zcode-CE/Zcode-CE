@@ -149,10 +149,7 @@ test("记录里只有别的 userId 时，当前用户仍然引导", async () => 
   );
 });
 
-test("真实链路：任务存在时短路落决策，任务被删空后仍不引导", async () => {
-  // 这是本轮构造出来的真实链路（不再只是推断）：
-  // 真实的 TaskIndexRepo 提供 hasExistingLocalTask（与 node.ts 装配同义），
-  // 任务先被写入、再被标记 deleted，中间由 shouldOnboard 自己落下 existing_local_user 决策。
+test("归档任务也能跳过首次引导；删除后仅对已有决定的用户生效", async () => {
   const dir = await mkdtemp(join(tmpdir(), "zcode-onboarding-chain-"));
   setDataBaseDir(dir);
   const repo = new TaskIndexRepo(join(dir, "tasks-index.sqlite"));
@@ -161,7 +158,7 @@ test("真实链路：任务存在时短路落决策，任务被删空后仍不�
     let currentUserId = "A";
     const service = createOnboardingRecordService({
       loadUserId: async () => currentUserId,
-      hasExistingLocalTask: async () => (await repo.listTaskMetas({})).length > 0,
+      hasExistingLocalTask: () => repo.hasExistingTask(),
     });
     const now = Date.now();
     const meta = {
@@ -174,8 +171,8 @@ test("真实链路：任务存在时短路落决策，任务被删空后仍不�
       mode: "build" as const,
     };
 
-    // 1) 先有一次真实作答，建立带真实 deviceMid 的记录文件（与 appendRecord 的落盘形态一致）。
-    await repo.syncTaskMeta({ meta });
+    assert.equal(await service.shouldOnboard(), true);
+    await repo.syncTaskMeta({ meta, archived: true });
     await service.appendRecord(DEVICE_MID, {
       occupation: "engineer",
       interfaceMode: "coding",
@@ -184,7 +181,6 @@ test("真实链路：任务存在时短路落决策，任务被删空后仍不�
       completedAt: NOW,
     });
 
-    // 2) 换成存量用户 B：本机有任务 ⇒ 短路，并由服务自己写下 existing_local_user 决策。
     currentUserId = "B";
     assert.equal(await service.shouldOnboard(), false);
     const recordPath = join(dir, ".zcode", "v2", "onboarding-record.json");
@@ -194,16 +190,14 @@ test("真实链路：任务存在时短路落决策，任务被删空后仍不�
       "短路时必须落下 existing_local_user 决策",
     );
 
-    // 3) 本机任务被删空（用户删光任务 / 换数据目录都可能走到这里）。
     await repo.updateTaskState({
       workspacePath: "/tmp/ws",
       taskId: "t1",
       patch: { deleted: true },
     });
-    assert.equal((await repo.listTaskMetas({})).length, 0);
-
-    // 4) 修复前这里返回 true（同一个人被再弹一次）；修复后必须仍是 false。
     assert.equal(await service.shouldOnboard(), false);
+    currentUserId = "C";
+    assert.equal(await service.shouldOnboard(), true);
   } finally {
     repo.close();
     setDataBaseDir(null);

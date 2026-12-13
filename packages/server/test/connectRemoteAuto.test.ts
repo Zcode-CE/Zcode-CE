@@ -71,17 +71,18 @@ test("daemonTransport: disabled ⇒ 立即 stdio（回滚开关）", async () =>
 
 test("未安装 daemon ⇒ stdio，并把「装上可得常驻会话」作为回退原因", async () => {
   let daemonConnectCalls = 0;
-  const connection = await connectRemoteAuto(backend(true), {
+  const remote = backend(true);
+  remote.openTcpipChannel = async () => {
+    daemonConnectCalls += 1;
+    throw new Error("must not connect");
+  };
+  const connection = await connectRemoteAuto(remote, {
     connectStdio: async () => stdioConnection(),
     probeDaemon: async () => ({
       kind: "not-installed",
       serverRoot: "$HOME/.zcode/server",
       coreLogPath: "$HOME/.zcode/server/run/core.log",
     }),
-    connectDaemon: async () => {
-      daemonConnectCalls += 1;
-      throw new Error("must not connect");
-    },
   });
   assert.equal(daemonConnectCalls, 0, "未安装时不该尝试连接 daemon");
   assert.equal(connection.transport, "stdio");
@@ -129,10 +130,13 @@ test("daemon 连接失败（取票/升级等）⇒ 回退 stdio 且保留原因"
   assert.match(connection.daemonFallbackReason ?? "", /host capability/u);
 });
 
-test("旧版 daemon（准入版本不一致）⇒ 回退 stdio，原因码 daemon-incompatible", async () => {
+test("旧版 daemon ⇒ 回退前先上报版本差异，原因码 daemon-incompatible", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (...parts: string[]) => warnings.push(parts.join(" ")));
   let stdioCalls = 0;
   const connection = await connectRemoteAuto(backend(true), {
     connectStdio: async () => {
+      assert.match(warnings.join("\n"), /协议版本不一致.*期望 1.*远端为 2/u);
       stdioCalls += 1;
       return stdioConnection();
     },
@@ -173,4 +177,41 @@ test("daemon 起不来 ⇒ 回退 stdio，原因码 daemon-start-failed", async 
   });
   assert.equal(connection.transport, "stdio");
   assert.equal(connection.daemonFallbackCode, "daemon-start-failed");
+});
+
+test("取消优先于迟到的成功、失败或异常，不能再尝试 stdio", async () => {
+  for (const outcome of ["success", "failure", "error"]) {
+    const controller = new AbortController();
+    let closed = 0;
+    let fallback = 0;
+    const connecting = connectRemoteAuto(backend(true), {
+      signal: controller.signal,
+      probeDaemon: async () => ({
+        kind: "ready",
+        bin: "zcode-server",
+        serverRoot: "/server",
+        status: { state: "ready", installed: true, host: "127.0.0.1", port: 1 },
+      }),
+      connectDaemon: async () => {
+        controller.abort();
+        if (outcome === "error") throw new Error("transport closed");
+        if (outcome === "failure") return { available: false, kind: "unusable", reason: "closed" };
+        return {
+          available: true,
+          connection: {
+            ...stdioConnection(),
+            transport: "daemon",
+            dispose: () => closed++,
+          },
+        };
+      },
+      connectStdio: async () => {
+        fallback++;
+        return stdioConnection();
+      },
+    });
+    await assert.rejects(connecting, { name: "AbortError" });
+    assert.equal(fallback, 0);
+    assert.equal(closed, outcome === "success" ? 1 : 0);
+  }
 });

@@ -3,11 +3,11 @@
 // snapshot rows 里最后一个 assistant 轮的 ToolCallRow 适配回旧 TaskChatMessage 形态，
 // 复用 treemappingActivity 的既有解析规则，不复活 zcodeChatMessages。
 //
-// TreemappingPane 挂在 side pane（V4ConversationProvider 之外），因此自持一条
+// TreemappingPane 挂在 side pane（V4PaneConversationProvider 之外），因此自持一条
 // SessionDataLayer；pane 当前默认从侧边栏隐藏（workspaceSidePane sanitize 过滤
 // treemapping tab），该订阅只在 pane 真实挂载时才会建立。
 import { useEffect, useMemo, useState } from "react";
-import type { ConversationRow, ToolCallRow } from "@zcode/shared/zcode-protocol-v4";
+import { isLocalToolCallRow, type ConversationRow } from "@zcode/shared/zcode-protocol-v4";
 import type { TaskChatMessage } from "@/lib/taskChatMessageTypes.js";
 import { useServices } from "@/hooks/useServices.js";
 import { createAgentConversationTransport } from "@/v4/agentConversationTransport.js";
@@ -37,7 +37,7 @@ function buildTreemappingMessageFromRows(rows: readonly ConversationRow[]): Task
   }
 
   const turnRows = rows.filter((row) => row.turnId === lastAssistantTurnId);
-  const toolCallRows = turnRows.filter((row): row is ToolCallRow => row.kind === "toolCall");
+  const toolCallRows = turnRows.filter(isLocalToolCallRow);
   const streaming = turnRows.some(
     (row) =>
       ((row.kind === "assistantText" || row.kind === "reasoning") && row.state === "streaming") ||

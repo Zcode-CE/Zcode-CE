@@ -1,4 +1,5 @@
 /* eslint-disable max-lines */
+// Modified by ZCode: 补丁查询统一由 GitCommandProvider 加固，失败时不伪造未跟踪文件补丁。
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
@@ -1280,7 +1281,6 @@ export function createGitCliRepo(options?: { commandProvider?: GitCommandProvide
           cwd: resolution.repoRoot,
           args: [
             "diff",
-            "--no-ext-diff",
             "--no-color",
             "--binary",
             "--find-renames",
@@ -1309,8 +1309,8 @@ export function createGitCliRepo(options?: { commandProvider?: GitCommandProvide
       const diffResult = await commandProvider.run({
         cwd: resolution.repoRoot,
         args: staged
-          ? ["diff", "--cached", "--no-ext-diff", "--no-color", "--binary", "--", repoRelativePath]
-          : ["diff", "--no-ext-diff", "--no-color", "--binary", "--", repoRelativePath],
+          ? ["diff", "--cached", "--no-color", "--binary", "--", repoRelativePath]
+          : ["diff", "--no-color", "--binary", "--", repoRelativePath],
         timeoutMs: DEFAULT_GIT_DIFF_TIMEOUT_MS,
         maxOutputBytes: DEFAULT_GIT_DIFF_BYTES,
       });
@@ -1333,6 +1333,9 @@ export function createGitCliRepo(options?: { commandProvider?: GitCommandProvide
         return withDiffContents(parsedDiff, contents);
       }
 
+      // 探测失败或 diff 报错不等于文件未跟踪；此时不能把整个工作树文件展示成新增。
+      if (diffResult.exitCode !== 0 || diffResult.timedOut) return parsedDiff;
+
       // 未跟踪文件不会出现在 `git diff` 里，所以这里先生成一份稳定的单文件 patch。
       // 如果文件无法按文本预览，再退回 `--no-index`，继续兼容二进制等特殊场景。
       if (!(await fileExists(absolutePath))) {
@@ -1353,7 +1356,6 @@ export function createGitCliRepo(options?: { commandProvider?: GitCommandProvide
         args: [
           "diff",
           "--no-index",
-          "--no-ext-diff",
           "--no-color",
           "--binary",
           getGitNullDevicePath(),

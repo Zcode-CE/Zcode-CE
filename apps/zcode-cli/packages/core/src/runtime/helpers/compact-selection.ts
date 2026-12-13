@@ -49,7 +49,12 @@ export function selectCompactEntries(input: {
   const preservedGroups = groupsToPreserve > 0 ? split.groups.slice(-groupsToPreserve) : [];
 
   return {
-    entriesForSummary: [...split.prefixEntries, ...summaryGroups.flat()].map(cloneRuntimeEntry),
+    // 技能目录是按轮重建的请求前缀，不是要总结的对话。否则删除后立即压缩，
+    // 摘要模型仍会拿到上轮列表，甚至把它固化到下一次恢复可见的摘要中。
+    entriesForSummary: [
+      ...split.prefixEntries.filter((entry) => entry.metadata?.source !== "skills_listing"),
+      ...summaryGroups.flat(),
+    ].map(cloneRuntimeEntry),
     groupsPreserved: groupsToPreserve,
     preservedEntries: preservedGroups.flat().map(cloneRuntimeEntry),
     totalGroups: split.groups.length,

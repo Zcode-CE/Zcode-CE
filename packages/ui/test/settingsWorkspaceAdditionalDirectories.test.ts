@@ -5,6 +5,10 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { isSettingsSectionEnabled, resolveSettingsSection } from "../src/lib/settingsNavigation.js";
 import { SETTINGS_SECTIONS, createSettingsPageConfig } from "../src/settings/settingsPageConfig.js";
+import {
+  buildWorkspaceOptions,
+  resolveDirectoryTarget,
+} from "../src/settings/WorkspaceAdditionalDirectoriesSection.js";
 
 /**
  * 「工作区附加目录」分区的接线回归（X16）。
@@ -84,6 +88,37 @@ test("★中枢「运行」与「提升为全局」的 createSession 也带附�
       `${relative} 没从设置里取该工作区的目录`,
     );
   }
+});
+
+test("设置中的目录选择按身份固定，目标移除后不能改写同路径本机或把远端键当作主目录", () => {
+  const local = { key: "/project", label: "/project", remote: false };
+  const remote = { key: "remote-key", label: "/project", remote: true };
+  assert.equal(resolveDirectoryTarget([local, remote], remote.key, local.key), remote);
+  assert.equal(resolveDirectoryTarget([local], remote.key, local.key), null);
+  assert.equal(resolveDirectoryTarget([remote], null, null), null);
+  assert.equal(resolveDirectoryTarget([remote, local], null, local.key), local);
+});
+
+test("隐藏的当前标签不能靠附加目录选择器补回，也不能退回同路径本机", () => {
+  const local = {
+    workspaceKey: "/project",
+    workspacePath: "/project",
+    firstSeenAt: 1,
+    lastActivityAt: 2,
+    sessionCount: 1,
+    activeSessionCount: 1,
+    sources: ["task-index" as const],
+  };
+  const input = {
+    entries: [local],
+    activeKey: "remote-key",
+    activePath: "/project",
+  };
+  const hidden = buildWorkspaceOptions({ ...input, hiddenKeys: [input.activeKey] });
+  assert.equal(resolveDirectoryTarget(hidden, null, input.activeKey), null);
+  assert.equal(resolveDirectoryTarget(hidden, local.workspaceKey, input.activeKey)?.remote, false);
+  const reopened = buildWorkspaceOptions({ ...input, hiddenKeys: [] });
+  assert.equal(resolveDirectoryTarget(reopened, null, input.activeKey)?.remote, true);
 });
 
 test("★添加目录优先走多选，平台不支持时退回单选", () => {

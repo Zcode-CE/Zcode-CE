@@ -47,8 +47,7 @@ import {
   sortableKeyboardCoordinates,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import type { Locale, RemoteTarget, UserInfo, ZCodeTaskMeta } from "@zcode/shared";
-import { BUILTIN_MODEL_PROVIDER_IDS } from "@zcode/shared";
+import type { Locale, UserInfo, ZCodeTaskMeta } from "@zcode/shared";
 import {
   TID_CONVERSATION_NEW_TASK,
   TID_CONVERSATION_SECTION,
@@ -74,7 +73,7 @@ import {
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { logger } from "@/logger.js";
 import { NewTaskButtonGroup } from "@/NewTaskButtonGroup.js";
-import { selectWorkspaceZCodeState, useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
+import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { useZCodeStore } from "@/store/StoreProvider.js";
 import { useTabStore } from "@/store/TabStoreProvider.js";
 import { isWorkspaceReadOnly, isWorkspaceTab, type WorkspaceTabState } from "@/store/tabStore.js";
@@ -91,7 +90,6 @@ import {
   reorderSidebarPurposeSections,
 } from "@/lib/sidebarPurposeSectionPreferences.js";
 import { useShortcutCommandLabel } from "@/shortcuts/useShortcutBindings.js";
-import { setPendingSettingsSectionIntent } from "@/lib/settingsNavigation.js";
 import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
 import {
   increaseWorkspaceTaskVisibleLimit,
@@ -118,8 +116,7 @@ import { WorkspaceSidebarFooter } from "@/WorkspaceSidebarFooter.js";
 import { RemoteControlPanelHost } from "@/RemoteControlPanelHost.js";
 import { BotsDialog } from "@/BotsDialog.js";
 import { useRemoteControlWiring } from "@/hooks/useRemoteControlWiring.js";
-import { WorkspacePinnedTasksSection } from "@/WorkspacePinnedTasksSection.js";
-import { WorkspaceTimelineTasksSection } from "@/WorkspaceTimelineTasksSection.js";
+import { WorkspaceGlobalTasksSection } from "@/WorkspaceGlobalTasksSection.js";
 import { WorkspaceGroupedTasksSection } from "@/WorkspaceGroupedTasksSection.js";
 import { StickyGroupHeaderSlot } from "@/workspace-grouped-tasks/sticky-group-header-slot.js";
 import type { CreateTaskRequest } from "@/app-shell/types.js";
@@ -238,7 +235,6 @@ function resolveSidebarTaskViewMode(params: {
 
 export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   workspacePath,
-  workspaceRemoteSessionId,
   activePreviewPath,
   onSelectTask,
   onStartDraftInWorkspace,
@@ -250,9 +246,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   onOpenFolderFromWorkspaceMenu,
   onOpenRemoteWorkspace,
   theme,
-  onConnectRemote: _onConnectRemote,
-  onSelectRemoteProject: _onSelectRemoteProject,
-  onCancelRemoteProject: _onCancelRemoteProject,
   onReconnectRemoteWorkspace,
   onLogout,
   onLogin,
@@ -261,17 +254,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   remoteWorkspaceErrorByWorkspaceKey,
   reconnectingRemoteWorkspaceLogsByWorkspaceKey = EMPTY_RECONNECTING_REMOTE_WORKSPACE_LOGS_BY_WORKSPACE_KEY,
   isDesktop = false,
-  isMacDesktop: _isMacDesktop = false,
   isWindowsDesktop = false,
-  isSidebarVisible: _isSidebarVisible = true,
-  onToggleSidebar: _onToggleSidebar,
-  toggleSidebarShortcutLabel: _toggleSidebarShortcutLabel,
-  canGoBack: _canGoBack = false,
-  canGoForward: _canGoForward = false,
-  onGoBack: _onGoBack,
-  onGoForward: _onGoForward,
-  goBackShortcutLabel: _goBackShortcutLabel,
-  goForwardShortcutLabel: _goForwardShortcutLabel,
   onOpenCommandCenter,
   onOpenAutomations,
   onOpenPluginStore,
@@ -280,7 +263,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   onFileTreeOpenChange,
 }: {
   workspacePath: string;
-  workspaceRemoteSessionId?: string;
   activePreviewPath?: string | null;
   onSelectTask: (
     targetWorkspacePath: string,
@@ -298,13 +280,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   onOpenFolderFromWorkspaceMenu: () => void;
   onOpenRemoteWorkspace?: () => void;
   theme: Theme;
-  onConnectRemote: (options: RemoteTarget, requestId?: string) => Promise<string>;
-  onSelectRemoteProject: (
-    sessionId: string,
-    path: string,
-    localWorkspacePath?: string,
-  ) => Promise<void>;
-  onCancelRemoteProject: (sessionId: string) => Promise<void>;
   onReconnectRemoteWorkspace: (workspaceKey: string) => Promise<void>;
   onLogout?: () => void;
   onLogin?: () => void;
@@ -313,17 +288,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   remoteWorkspaceErrorByWorkspaceKey: Record<string, string>;
   reconnectingRemoteWorkspaceLogsByWorkspaceKey?: Record<string, RemoteConnectionLogEntry[]>;
   isDesktop?: boolean;
-  isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
-  isSidebarVisible?: boolean;
-  onToggleSidebar?: () => void;
-  toggleSidebarShortcutLabel?: string;
-  canGoBack?: boolean;
-  canGoForward?: boolean;
-  onGoBack?: () => void;
-  onGoForward?: () => void;
-  goBackShortcutLabel?: string;
-  goForwardShortcutLabel?: string;
   onOpenCommandCenter: () => void;
   onOpenAutomations?: () => void;
   onOpenPluginStore?: () => void;
@@ -352,7 +317,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     [onSelectTask],
   );
   const { openCodingPlanUpgrade } = useCodingPlanUpgradeDialog();
-  const bumpTaskListVersion = useZCodeSessionStore((state) => state.bumpTaskListVersion);
   const workspaceIdentity = useTabStore((state) => {
     if (!state.activeTabId) {
       return undefined;
@@ -410,9 +374,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
       buildWorkspaceSidebarRows({
         tabs: persistedProjectWorkspaceTabs,
         registryEntries: registryEntriesForRows,
+        hiddenKeys: registry.hiddenKeys,
         showAll: showAllRegistryRows,
       }),
-    [persistedProjectWorkspaceTabs, registryEntriesForRows, showAllRegistryRows],
+    [
+      persistedProjectWorkspaceTabs,
+      registry.hiddenKeys,
+      registryEntriesForRows,
+      showAllRegistryRows,
+    ],
   );
   // 行的两类渲染：有真 tab 的走可拖拽行；纯注册表行只借用同一套行渲染，
   // 绝不写回 tab store / 设置（见 workspaceSidebarRows.ts 文件头）。
@@ -429,8 +399,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     [registry.entries, registryEntriesForRows],
   );
   // 展开全部 / 全部收起覆盖本次列出的所有行（含纯注册表行），否则注册表行的展开态无从批量切换。
-  const workspacePaths = useMemo(
-    () => workspaceRows.map((row) => row.workspacePath),
+  const workspaceKeys = useMemo(
+    () => workspaceRows.map((row) => row.workspaceKey),
     [workspaceRows],
   );
   const runtimeStateInputs = useMemo(
@@ -447,9 +417,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   );
   const runtimeStates = useWorkspaceRuntimeStates(runtimeStateInputs);
   const areAllWorkspaceGroupsExpanded = useMemo(
-    () =>
-      workspacePaths.length > 0 && workspacePaths.every((path) => expandedWorkspacePaths.has(path)),
-    [expandedWorkspacePaths, workspacePaths],
+    () => workspaceKeys.length > 0 && workspaceKeys.every((key) => expandedWorkspacePaths.has(key)),
+    [expandedWorkspacePaths, workspaceKeys],
   );
   const [showArchivedTasks, setShowArchivedTasks] = useState(false);
   const [archivedActionsContainer, setArchivedActionsContainer] = useState<HTMLDivElement | null>(
@@ -868,7 +837,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
       // Web 远程控制从全局 task 入口进入远端 workspace 时，会先按
       // workspaceIdentity 写入 activeTaskId；如果侧栏仍然只读 path-only 桶，
       // 当前任务高亮会丢失，也会把后续选择误判成未激活。
-      selectWorkspaceZCodeState(state, workspacePath, workspaceIdentity).activeTaskId,
+      state.workspaces[buildTaskWorkspaceKey(workspacePath, workspaceIdentity)]?.activeTaskId ??
+      null,
   );
 
   useEffect(() => {
@@ -1026,12 +996,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     }
     if (purposeSectionPreferences.projectsExpanded && areAllWorkspaceGroupsExpanded) {
       handleProjectSectionOpenChange(false);
-      collapseAllWorkspaceTabs(workspacePaths);
+      collapseAllWorkspaceTabs(workspaceKeys);
       return;
     }
 
     handleProjectSectionOpenChange(true);
-    expandAllWorkspaceTabs(workspacePaths);
+    expandAllWorkspaceTabs(workspaceKeys);
   }, [
     areAllWorkspaceGroupsExpanded,
     areAllToggleableGroupedTaskGroupsOpen,
@@ -1043,7 +1013,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     purposeSectionPreferences.projectsExpanded,
     taskOrganizeBy,
     toggleableGroupedTaskGroupIds,
-    workspacePaths,
+    workspaceKeys,
   ]);
   useEffect(() => {
     // Group 视图会在切换后的下一轮子组件渲染里回传 group ids。
@@ -1470,9 +1440,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
             >
               {workspaceTaskToolbar()}
               {shouldShowPinnedTasks ? (
-                // 归档切换主任务区时不应隐藏 pinned。
-                // pinned 是全局置顶区，归档态保持置顶区可见。
-                <WorkspacePinnedTasksSection
+                <WorkspaceGlobalTasksSection
+                  view="pinned"
                   workspaceTabs={workspaceTabs}
                   activeWorkspacePath={workspacePath}
                   activeWorkspaceIdentity={workspaceIdentity}
@@ -1494,7 +1463,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                     activeWorkspaceIdentity={workspaceIdentity}
                     activeTaskId={activeTaskId}
                     sortBy={taskSortBy}
-                    onSelectTask={onSelectTask}
+                    onSelectTask={handleTaskRowSelect}
                   />
                 ) : taskViewMode === "grouped" ? (
                   <WorkspaceGroupedTasksSection
@@ -1502,7 +1471,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                     activeWorkspacePath={workspacePath}
                     activeWorkspaceIdentity={workspaceIdentity}
                     activeTaskId={activeTaskId}
-                    onSelectTask={onSelectTask}
+                    onSelectTask={handleTaskRowSelect}
                     onCreateTask={onCreateTask}
                     onOpenFileTree={(target) => {
                       setFileTreeTarget(target);
@@ -1517,11 +1486,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                     onOpenAutomations={handleOpenAutomationsMain}
                   />
                 ) : taskViewMode === "unread" ? (
-                  // 未读集合与侧栏蓝点/角标同一事实来源（task meta.unreadAt），不另建计数。
-                  <WorkspaceTimelineTasksSection
-                    onlyUnread
-                    groupByDate={false}
-                    emptyMessage={intl.formatMessage({ id: "taskList.noUnreadTasks" })}
+                  <WorkspaceGlobalTasksSection
+                    view="unread"
                     workspaceTabs={workspaceTabs}
                     activeWorkspacePath={workspacePath}
                     activeWorkspaceIdentity={workspaceIdentity}
@@ -1530,7 +1496,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                     onSelectTask={handleTaskRowSelect}
                   />
                 ) : taskViewMode === "timeline" ? (
-                  <WorkspaceTimelineTasksSection
+                  <WorkspaceGlobalTasksSection
+                    view="timeline"
                     workspaceTabs={workspaceTabs}
                     activeWorkspacePath={workspacePath}
                     activeWorkspaceIdentity={workspaceIdentity}
@@ -1655,7 +1622,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                                         const rowTaskItems =
                                           taskGroup?.items ?? EMPTY_WORKSPACE_TASK_ITEMS;
                                         const isActiveWorkspace =
-                                          row.workspacePath === workspacePath;
+                                          row.workspaceKey ===
+                                          buildTaskWorkspaceKey(workspacePath, workspaceIdentity);
 
                                         // 有真 tab 的行保持可拖拽/可移除；纯注册表行不是 tab，
                                         // 不可拖拽（无 dnd-kit 绑定）、不可移除，点开才启动 runtime。
@@ -1667,14 +1635,14 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                                             isExpanded={resolveWorkspaceDragExpanded({
                                               activeDragId: activeWorkspaceDragId,
                                               expanded: expandedWorkspacePaths.has(
-                                                row.workspacePath,
+                                                row.workspaceKey,
                                               ),
                                               tabId: row.tab.id,
                                             })}
                                             activateTab={activateTab}
                                             closeTab={closeTab}
                                             toggleWorkspaceExpanded={toggleWorkspaceExpanded}
-                                            onSelectTask={onSelectTask}
+                                            onSelectTask={handleTaskRowSelect}
                                             onStartDraftInWorkspace={onStartDraftInWorkspace}
                                             taskItems={rowTaskItems}
                                             taskListLoading={taskLoading}
@@ -1713,12 +1681,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                                             tab={renderTab}
                                             isActiveWorkspace={isActiveWorkspace}
                                             isExpanded={expandedWorkspacePaths.has(
-                                              row.workspacePath,
+                                              row.workspaceKey,
                                             )}
                                             activateTab={activateTab}
                                             closeTab={closeTab}
                                             toggleWorkspaceExpanded={toggleWorkspaceExpanded}
-                                            onSelectTask={onSelectTask}
+                                            onSelectTask={handleTaskRowSelect}
                                             onStartDraftInWorkspace={onStartDraftInWorkspace}
                                             taskItems={rowTaskItems}
                                             taskListLoading={taskLoading}
@@ -1863,18 +1831,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                                 </ControlHintTooltip>
                               }
                             >
-                              <WorkspaceTimelineTasksSection
+                              <WorkspaceGlobalTasksSection
+                                view="conversation"
                                 workspaceTabs={conversationWorkspaceTabs}
                                 activeWorkspacePath={workspacePath}
                                 activeWorkspaceIdentity={workspaceIdentity}
                                 activeTaskId={activeTaskId}
                                 taskSortBy={taskSortBy}
-                                groupByDate={false}
-                                // conversation backing workspace 只是内部执行路径；用户文案改成“任务”不改变 purpose 语义。
-                                taskRowVariant="default"
-                                emptyMessage={intl.formatMessage({
-                                  id: "workspaceSidebar.noConversations",
-                                })}
                                 onSelectTask={handleTaskRowSelect}
                               />
                             </WorkspacePurposeSection>
@@ -1914,8 +1877,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
             user={user}
             workspacePath={workspacePath}
             workspaceIdentity={workspaceIdentity}
-            workspaceRemoteSessionId={workspaceRemoteSessionId}
-            activeTaskId={activeTaskId}
             isDesktop={isDesktop}
           />
           {/* 面板宿主与入口渲染在同一棵树里 ⇒ "点入口 ⇒ 打开面板"不依赖任何全局状态。 */}
@@ -1924,8 +1885,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
             open={remoteControlOpen}
             onOpenChange={setRemoteControlOpen}
           />
-          {/* Bot 管理面（ce.5）：挂在与面板宿主同一棵树——onEnable 的落点。
-              开闭状态在 wiring 层（宿主）持有，切页/关面板不丢（133 报告 B1）。 */}
           <BotsDialog
             open={remoteControl.botsDialogOpen}
             onOpenChange={remoteControl.setBotsDialogOpen}

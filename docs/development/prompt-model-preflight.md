@@ -1,4 +1,4 @@
-# Prompt 模型准入（X2 最小片）
+# Prompt 模型准入
 
 ## 1. 问题
 
@@ -7,21 +7,38 @@
 
 ## 2. 规则
 
-- `preflightPromptTurn` 在任何 admission 之前执行：
+- `preflightPromptTurn` 在 Core 接收输入前执行。V4 `CommandInbox` 仍按会话串行处理命令、按
+  `commandId` 去重。网关可以先登记待处理输入，handler 拒绝时由网关取消登记并返回失败原因。
   - 恢复告警（`restoreWarning`）仍按既有逻辑重评：宿主能给出可用目标就清除过期告警，否则拒绝；
   - 普通 Selection（`selectionScope !== "execution"`）必须在宿主 `listModels()` 的目录里存在，
     否则抛 `V4PromptRejectedError("modelUnavailable", ...)` —— 后台不再有机会静默失败；
-  - execution Selection 暂不在这里校验：CE 尚未搬 `selectionFallback` 子系统，严格校验会误拒
-    仍可在 Core 退回原模型的加速输入。这条差异是**有意的**，等 fallback 落地再收紧。
-  - `requireQueue` 的输入按普通 Selection 预检（排队提升时模型可能已变化，但那属于提升边界）。
-- 准入失败不修改 turn 生命周期、不消耗输入；成功后才进入原有 sendInput/admission 流程。
+  - 单次执行的 `execution` Selection 不按常驻目录校验。独立提交的 `requireQueue` 输入仍按普通
+    Selection 预检；提升队列项是另一次准入。
+- 编辑和重试先从当前投影取得原始用户输入。编辑替换正文，保留附件缺省与显式清空的区别；
+  重试保留原始正文和来源。只接受本次编辑携带、属于本会话且未过期的加速卡，不能复用历史凭据。
+  没有可用卡的历史加速输入和缺少模型的旧输入按会话常驻模型预检。
+
+```text
+桌面实时 / Web 恢复 → 同一 V4 命令 → 投影解析最新目标 → 准备附件与重发参数 → 模型预检
+    → 编辑按需停止旧执行 → 可选文件撤销 → Core 提交会话分支切换 → 消费已检查的输入
+    → Core 接收文本或继续原目标命令 → 网关返回 ACK；两端仍按各自的事件流更新
+```
+
+- 在停止旧执行、写文件和切分支前核对会话记录及投影目标。等待期间会话关闭或替换、目标失效、
+  用户输入来源或重试的回复锚点变化，均不能继续操作旧目标。组合撤销在文件事务的提交回调中
+  再核对；失败由该事务补偿。预检拒绝或取消不得停止旧执行、改写文件、切分支或发送输入。
+- 预检结果只用于本次命令，不持久化、不跨命令重放。切分支后不重新读取目录或重建原输入。
+  只有编辑文本遇到 Core 明确拒绝抢占的时序冲突，才以同一输入标识强制入队一次；不重复启动模型。
+  其他拒绝不再投递。`forkAssistant` 不切换父会话分支，不经过重发流程。
 
 ## 3. 验收
 
-- 不可用普通 Selection：`preflightPromptTurn` 在 ACK 前拒绝，`reasonCode = modelUnavailable`；
+- 普通模型不可用时，预检在接收前拒绝，ACK 返回 `reasonCode = modelUnavailable`。桌面和 Web 提示改选模型；窄屏也应能直接读到恢复动作，无需展开详情。
 - 可用 Selection、execution Selection：放行；
 - 过期 restoreWarning 且宿主报告可用目标：清除告警后放行；
-- 根 `typecheck` / `typecheck:cli` / `lint` 与 bootstrap 测试通过。
+- `editUserQuery` 与 `retryTurn` 对不可用模型保留历史；成功只预检一次，按各自锚点切换并重发；
+- 预检期间取消或来源变化、组合撤销提交时失去会话，均不切分支、不误发；
+- 编辑与 Core 收尾竞态仍能原子入队；普通拒绝不重复请求，目标命令不降级成文本。
 
 ## 4. 未做 / 未验证
 
@@ -30,6 +47,4 @@
   `/highspeed/draw` 调用）；`ModelExecutionContext` 也没有 fallback 字段，core 没有「同一 Turn
   内换模型继续」的行为。它必须随 Highspeed 功能整体决策，而不是作为 X2 的附庸；在功能未引入前，
   预检对 execution Selection 保持宽松是唯一不误伤的选择。
-- destructive edit/retry 的「branch cut 前预检、提交后直接消费」上游拆分为 `startPreflightedPromptTurn`，
-  CE 当前仍在提交后走完整 `startPromptTurn`（会再次预检）；待编辑重发链路需要时再拆；
 - 真实 provider 下模型列表缺失/竞态未实机复现。

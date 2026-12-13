@@ -1,14 +1,5 @@
-/* eslint-disable max-lines -- ProviderSettingsCard 集中维护 Bot 凭据、二维码和绑定状态机展示；后续拆分 provider 子组件后移除。 */
-import {
-  CircleAlert,
-  Clock3,
-  Copy,
-  ExternalLink,
-  KeyRound,
-  LoaderCircle,
-  QrCode,
-  Unlink,
-} from "lucide-react";
+// Modified by ZCode: 共享扫码注册展示，区分渠道连接和组件加载失败。
+import { Clock3, Copy, ExternalLink, KeyRound, LoaderCircle, QrCode, Unlink } from "lucide-react";
 import QRCode from "qrcode";
 import { useEffect, useState, type ReactNode } from "react";
 import type { BotConfig, BotServiceStatus } from "@zcode/shared";
@@ -18,6 +9,7 @@ import { Input } from "@/components/ui/input.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { SettingsGroupCard, SettingsRow } from "@/settings/SettingsPageParts.js";
 import { PrivateDeliveryRetry } from "@/BotsDialog/PrivateDeliveryRetry.js";
+import { FeishuConnectionError } from "./FeishuConnectionError.js";
 import { cn } from "@/components/lib/utils.js";
 import { logger } from "@/logger.js";
 import type { BindCodeState, FeishuRegistrationState, WeixinRegistrationState } from "./shared.js";
@@ -176,8 +168,7 @@ export function ProviderSettingsCard({
       : intl.formatMessage({
           id: `bots.botTokenDescription.${bot.provider}`,
         });
-  const hasActiveFeishuRegistration = feishuRegistration?.botId === bot.id;
-  const hasActiveWeixinRegistration = weixinRegistration?.botId === bot.id;
+  const registration = isFeishuLike ? feishuRegistration : isWeixin ? weixinRegistration : null;
   const showBindCode = bindCode?.botId === bot.id;
 
   let control: ReactNode = null;
@@ -224,7 +215,7 @@ export function ProviderSettingsCard({
         onSaveSecret={onSaveSecret}
       />
     );
-  } else if ((isFeishuLike && !hasSecret) || (isWeixin && !hasSecret)) {
+  } else if ((isFeishuLike || isWeixin) && !hasSecret) {
     const loading = isWeixin ? weixinRegistrationLoading : feishuRegistrationLoading;
     control = (
       <Button
@@ -253,50 +244,9 @@ export function ProviderSettingsCard({
   }
 
   if (isFeishuLike && hasRuntimeError) {
-    const errorCode = runtime.message?.match(/\b\d{7,}\b/)?.[0];
     detail = (
       <DetailPanel>
-        <div className="flex items-start gap-2">
-          <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
-          <div className="min-w-0 flex-1">
-            <div className="text-ui-base font-medium text-foreground">
-              {intl.formatMessage({
-                id: isConnected
-                  ? bot.provider === "lark"
-                    ? "bots.runtime.larkConnectionInterrupted"
-                    : "bots.runtime.feishuConnectionInterrupted"
-                  : bot.provider === "lark"
-                    ? "bots.runtime.cannotConnectLark"
-                    : "bots.runtime.cannotConnectFeishu",
-              })}
-            </div>
-            <div className="mt-1 text-ui-base leading-5 text-foreground-subtle">
-              {intl.formatMessage({
-                id: isConnected
-                  ? bot.provider === "lark"
-                    ? "bots.runtime.larkConnectionRecoverySuggestion"
-                    : "bots.runtime.feishuConnectionRecoverySuggestion"
-                  : "bots.runtime.connectionBlocksBinding",
-              })}
-            </div>
-            <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-ui-base leading-5">
-              {errorCode ? (
-                <>
-                  <dt className="text-foreground-subtle">
-                    {intl.formatMessage({ id: "bots.runtime.errorCode" })}
-                  </dt>
-                  <dd className="min-w-0 break-all font-mono text-foreground">{errorCode}</dd>
-                </>
-              ) : null}
-              <dt className="text-foreground-subtle">
-                {intl.formatMessage({ id: "bots.runtime.errorDetail" })}
-              </dt>
-              <dd className="min-w-0 break-words text-foreground">
-                {runtime.message ?? intl.formatMessage({ id: "bots.runtime.unknownError" })}
-              </dd>
-            </dl>
-          </div>
-        </div>
+        <FeishuConnectionError runtime={runtime} bound={isConnected} />
       </DetailPanel>
     );
   } else if (showBindCode) {
@@ -369,70 +319,44 @@ export function ProviderSettingsCard({
         </div>
       </DetailPanel>
     );
-  } else if (hasActiveFeishuRegistration) {
+  } else if (registration?.botId === bot.id) {
+    const pending = registration.status === "pending" || registration.status === "scanned";
+    const hintId =
+      "domain" in registration
+        ? `bots.feishuRegistrationScanHint.${registration.domain}`
+        : "bots.weixinRegistrationScanHint";
+    const statusId = isWeixin
+      ? `bots.weixinRegistration.${registration.status}`
+      : pending
+        ? "common.loading"
+        : `bots.feishuRegistration.${registration.status}`;
     detail = (
       <DetailPanel>
         <div className="flex flex-wrap items-start justify-center gap-4">
-          {feishuRegistration.qrDataUrl ? (
+          {registration.qrDataUrl ? (
             <img
-              src={feishuRegistration.qrDataUrl}
-              alt={intl.formatMessage({ id: "bots.feishuRegistrationQrAlt" })}
-              className="size-40 shrink-0 rounded-lg border border-border bg-surface p-2"
-            />
-          ) : null}
-          <div className="min-w-52 flex-1 space-y-3 text-ui-base text-foreground-subtle">
-            <div>
-              {intl.formatMessage({
-                id: `bots.feishuRegistrationScanHint.${feishuRegistration.domain}`,
+              src={registration.qrDataUrl}
+              alt={intl.formatMessage({
+                id: isWeixin ? "bots.weixinRegistrationQrAlt" : "bots.feishuRegistrationQrAlt",
               })}
-            </div>
-            <div className="rounded-md bg-surface px-2 py-1 font-mono text-foreground">
-              {feishuRegistration.userCode}
-            </div>
-            <div>
-              {feishuRegistration.status === "pending" ? (
-                <span className="inline-flex items-center gap-1">
-                  <LoaderCircle className="size-3 animate-spin" />
-                  {intl.formatMessage({ id: "common.loading" })}
-                </span>
-              ) : (
-                (feishuRegistration.message ??
-                intl.formatMessage({
-                  id: `bots.feishuRegistration.${feishuRegistration.status}`,
-                }))
-              )}
-            </div>
-          </div>
-        </div>
-      </DetailPanel>
-    );
-  } else if (hasActiveWeixinRegistration) {
-    detail = (
-      <DetailPanel>
-        <div className="flex flex-wrap items-start justify-center gap-4">
-          {weixinRegistration.qrDataUrl ? (
-            <img
-              src={weixinRegistration.qrDataUrl}
-              alt={intl.formatMessage({ id: "bots.weixinRegistrationQrAlt" })}
               className="size-40 shrink-0 rounded-lg border border-border bg-surface p-2"
             />
           ) : null}
           <div className="min-w-52 flex-1 space-y-3 text-ui-base text-foreground-subtle">
-            <div>{intl.formatMessage({ id: "bots.weixinRegistrationScanHint" })}</div>
+            <div>{intl.formatMessage({ id: hintId })}</div>
+            {"userCode" in registration ? (
+              <div className="rounded-md bg-surface px-2 py-1 font-mono text-foreground">
+                {registration.userCode}
+              </div>
+            ) : null}
             <div>
-              {weixinRegistration.status === "pending" ||
-              weixinRegistration.status === "scanned" ? (
+              {pending ? (
                 <span className="inline-flex items-center gap-1">
                   <LoaderCircle className="size-3 animate-spin" />
-                  {intl.formatMessage({
-                    id: `bots.weixinRegistration.${weixinRegistration.status}`,
-                  })}
+                  {intl.formatMessage({ id: statusId })}
                 </span>
               ) : (
-                (weixinRegistration.message ??
-                intl.formatMessage({
-                  id: `bots.weixinRegistration.${weixinRegistration.status}`,
-                }))
+                (registration.message ?? intl.formatMessage({ id: statusId }))
               )}
             </div>
           </div>
@@ -462,7 +386,6 @@ export function ProviderSettingsCard({
                     {runtime.deliveryError}
                   </div>
                   {runtime.deliveryRetryId ? (
-                    // F8 消费侧: 投递失败时的重试入口(服务面 IBotsService 7 个 Bot 方法就绪后接线)
                     <PrivateDeliveryRetry
                       key={runtime.deliveryRetryId}
                       botId={bot.id}

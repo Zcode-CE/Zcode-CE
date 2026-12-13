@@ -264,7 +264,6 @@ export interface WorkbenchShellBinding {
   activeSelectionSideChatSessionId?: string | null;
   provider?: ZCodeProvider;
   onSessionCreated?: (sessionId: string) => void;
-  onSessionDeleted?: () => void;
   draftComposerHeader?: ReactNode;
   onPrimaryDraftDropTargetControllerChange?: (
     controller: ConversationDropTargetController | null,
@@ -358,7 +357,6 @@ export function WorkbenchLeafPane({
 }: WorkbenchLeafPaneProps) {
   const [dropSide, setDropSide] = useState<PaneSplitSide | null>(null);
   const isPrimary = paneId === V4_PRIMARY_PANE_ID;
-  const isGroupPrimary = isPrimary && Boolean(primaryBinding);
   const scope = useMemo<PaneWorkspaceScope>(() => {
     if (!isPrimary && binding) {
       return binding.workspaceScope;
@@ -391,21 +389,6 @@ export function WorkbenchLeafPane({
   const handleClosePane = useCallback(() => {
     onClosePane(paneId);
   }, [onClosePane, paneId]);
-  const handleSessionDeleted = useCallback(() => {
-    if (isGroupPrimary) {
-      // group primary 删除过去只关闭布局，shell 仍指向已删除 session。
-      // accepted 后必须先解散 group，再让 shell 回当前 workspace draft；secondary
-      // 仅恢复普通 session 身份，不能在这里被隐式提升。
-      handleClosePane();
-      shell.onSessionDeleted?.();
-      return;
-    }
-    if (isPrimary) {
-      shell.onSessionDeleted?.();
-      return;
-    }
-    handleClosePane();
-  }, [handleClosePane, isGroupPrimary, isPrimary, shell.onSessionDeleted]);
   const handleBindSession = useCallback(
     (createdSessionId: string) => {
       const shouldSyncShellActive = onBindSession(paneId, createdSessionId) !== false;
@@ -560,7 +543,6 @@ export function WorkbenchLeafPane({
           isDesktop={shell.isDesktop}
           provider={isPrimary && isShellWorkspace ? shell.provider : undefined}
           onSessionCreated={handleSessionCreated}
-          onSessionDeleted={handleSessionDeleted}
           focused={focused}
           onSplitRight={canSplit && onSplit ? handleSplitRight : undefined}
           onSplitDown={canSplit && onSplit ? handleSplitDown : undefined}

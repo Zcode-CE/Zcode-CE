@@ -6,13 +6,11 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
 } from "react";
-import type { PanelImperativeHandle } from "react-resizable-panels";
 
 import { TID_APP_HEADER } from "@zcode/shared";
 // 保活：workspace tab 真正关闭时，按 workspaceKey 回收 side pane terminal 的常驻 PTY/xterm。
 // 对称下侧 Terminal.tsx 的 openWorkspaceKeys 回收。
 import { sidePaneTerminalSessionRegistry } from "@/terminal/sidePaneTerminalSessionRegistry.js";
-import { V4ChatPane } from "@/v4/V4ChatPane.js";
 import { V4WorkspaceChatArea } from "@/v4/V4WorkspaceChatArea.js";
 import {
   V4SplitPaneEntryProvider,
@@ -70,7 +68,6 @@ import {
   resolveWorkspaceShellWindowChromeClass,
 } from "@/app-shell/workspaceShellWindowChrome.js";
 import { cn } from "@/components/lib/utils.js";
-import { Button } from "@/components/ui/button.js";
 import { ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable.js";
 import { toast } from "@/components/ui/toast.js";
 import { getGitDirtyFileCount } from "@/git-branch-switcher/display.js";
@@ -251,10 +248,8 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
   onCreateTask,
   onCreateConversationTask,
   onResolveConversationWorkspace,
-  onOpenWorkspace,
   onOpenFolderFromWorkspaceMenu,
   onOpenRemoteWorkspace,
-  onCreateScratchWorkspace,
   allowOpenWorkspace = true,
   allowRemoteWorkspace = true,
   remoteWorkspaceSessions = EMPTY_REMOTE_WORKSPACE_SESSIONS,
@@ -310,7 +305,6 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
   browserRestoreUrls,
   taskNativeSessionLogFile,
   taskSessionFile,
-  testMessages,
   conversationFindActiveIndex,
   conversationFindNavigationRequestId,
   conversationFindQuery,
@@ -336,9 +330,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
   handleBrowserPageMetadataChange,
   handleToggleSidebar,
   handleToggleTerminal,
-  handleToggleBrowser,
   handleOpenBrowserTab,
-  handleOpenTreemapping,
   handleOpenWhiteboard,
   handleOpenDeveloperTools,
   handleOpenTerminalTab,
@@ -1348,23 +1340,6 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
       workspaceTabs,
     ],
   );
-  const handleV4SessionDeleted = useCallback(() => {
-    if (activeTaskId) {
-      for (const tab of sidePaneState?.tabs ?? []) {
-        if (tab.type === "selection-side-chat" && tab.parentSessionId === activeTaskId) {
-          handleCloseSidePaneTab(tab.id);
-        }
-      }
-    }
-    handleStartDraftInWorkspaceInChat(workspaceAbsPath, workspaceIdentity);
-  }, [
-    activeTaskId,
-    handleCloseSidePaneTab,
-    handleStartDraftInWorkspaceInChat,
-    sidePaneState?.tabs,
-    workspaceAbsPath,
-    workspaceIdentity,
-  ]);
   const handleOpenMarkdownFileLink = useCallback(
     async (target: WorkspacePathOpenRequest) => {
       if (workspaceReadOnlyReason && target.serviceScope !== "base-local") {
@@ -1684,7 +1659,6 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                   <WorkflowRunOpenProvider onOpenRun={handleOpenSidebarWorkflowRun}>
                     <WorkspaceSidebar
                       workspacePath={workspaceAbsPath}
-                      workspaceRemoteSessionId={workspaceRemoteSessionId}
                       activePreviewPath={activePreviewPath}
                       onSelectTask={handleSelectTaskInChat}
                       onStartDraftInWorkspace={handleCreateProjectDraft}
@@ -1696,9 +1670,6 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                       onOpenFolderFromWorkspaceMenu={onOpenFolderFromWorkspaceMenu}
                       onOpenRemoteWorkspace={onOpenRemoteWorkspace}
                       theme={theme}
-                      onConnectRemote={onConnectRemote}
-                      onSelectRemoteProject={onSelectRemoteProject}
-                      onCancelRemoteProject={onCancelRemoteProject}
                       onReconnectRemoteWorkspace={onReconnectRemoteWorkspace}
                       reconnectingRemoteWorkspaceKeys={reconnectingRemoteWorkspaceKeys}
                       remoteWorkspaceErrorByWorkspaceKey={remoteWorkspaceErrorByWorkspaceKey}
@@ -1709,17 +1680,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                       onLogin={onLogin}
                       user={user}
                       isDesktop={isDesktop}
-                      isMacDesktop={isMacDesktop}
                       isWindowsDesktop={isWindowsDesktop}
-                      isSidebarVisible={isSidebarVisible}
-                      onToggleSidebar={handleToggleSidebar}
-                      toggleSidebarShortcutLabel={toggleSidebarShortcutLabel}
-                      canGoBack={canPrimaryNavigationBack}
-                      canGoForward={canTaskNavForward}
-                      onGoBack={primaryNavigationBack}
-                      onGoForward={handleTaskNavForward}
-                      goBackShortcutLabel={goBackShortcutLabel}
-                      goForwardShortcutLabel={goForwardShortcutLabel}
                       onOpenCommandCenter={handleOpenCommandCenter}
                       onOpenAutomations={handleOpenAutomations}
                       automationsActive={workspaceMainView === "automations"}
@@ -1819,7 +1780,6 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                           className="border-b"
                         >
                           <WorkspaceHeader
-                            reserveWindowControls={!isSidePaneVisible}
                             variant={activeTaskId === null ? "draft" : "task"}
                             draftDropTargetController={
                               activeTaskId === null ? draftHeaderDropTargetController : undefined
@@ -1851,9 +1811,6 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                             isMacDesktop={isMacDesktop}
                             isMacFullscreen={isMacFullscreen}
                             isWindowsDesktop={isWindowsDesktop}
-                            windowsWindowControlsRightPaddingPx={
-                              windowsWindowControlsRightPaddingPx
-                            }
                             isDesktop={isDesktop}
                             // 窄屏（手机浏览器/远控）的头部简化：复活既有的 simplifyForNarrowRemote
                             // —— 上游为窄屏远控写的这条开关在本仓库此前恒为 false（调用方随移动壳被删除），
@@ -1864,15 +1821,11 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                             isSidePaneOpen={isSidePaneOpen}
                             onRefreshGit={handleRefreshGit}
                             onToggleTerminal={handleToggleTerminal}
-                            onToggleBrowser={handleToggleBrowser}
                             onToggleSidePane={handleToggleSidePane}
                             toggleSidePaneShortcutLabel={toggleSidePaneShortcutLabel}
                             onReloadSession={handleReloadSession}
                             reloadSessionDisabled={workspaceSessionActionDisabled}
                             reloadSessionPending={reloadSessionPending}
-                            onCreateTask={handleCreateTaskInChat}
-                            onOpenWorkspace={onOpenWorkspace}
-                            allowOpenWorkspace={allowOpenWorkspace}
                           />
                         </ScopedErrorBoundary>
                       ) : null}
@@ -1990,7 +1943,6 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                                   }
                                   provider={activeTaskProvider ?? undefined}
                                   onSessionCreated={handleV4SessionCreated}
-                                  onSessionDeleted={handleV4SessionDeleted}
                                   draftComposerHeader={draftComposerHeader}
                                   onPrimaryDraftDropTargetControllerChange={
                                     setDraftHeaderDropTargetController

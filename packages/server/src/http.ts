@@ -6,9 +6,8 @@ import type { IncomingMessage } from "node:http";
 import { basename, extname, relative, resolve, sep } from "node:path";
 import { hostname } from "node:os";
 import { Hono, type Context } from "hono";
-import { serve } from "@hono/node-server";
-import { createNodeWebSocket } from "@hono/node-ws";
-import type { WebSocket } from "ws";
+import { serve, upgradeWebSocket } from "@hono/node-server";
+import { WebSocketServer, type WebSocket } from "ws";
 import {
   Emitter,
   VSBuffer,
@@ -32,6 +31,7 @@ import {
   formatLogPrefix,
   formatZodError,
   remoteTargetSchema,
+  REMOTE_CONTROL_REVOKED_CLOSE_CODE,
   SERVER_REMOTE_PROTOCOL_VERSION,
   ZCODE_RPC_HOST_CAPABILITY_HEADER,
   ZCODE_VERSION,
@@ -52,7 +52,6 @@ import {
 import type { AuthTokenSource } from "./authToken.js";
 import {
   createAuthThrottle,
-  parseTrustedProxies,
   resolveClientAddress,
   type AuthThrottle,
   type TrustedProxyRange,
@@ -67,7 +66,6 @@ import {
 import { createAuditLog, type AuditLog } from "./auditLog.js";
 import {
   createRemoteControlConnectionRegistry,
-  REMOTE_CONTROL_REVOKED_CLOSE_CODE,
   type RemoteControlConnectionRegistry,
 } from "./remoteControlConnections.js";
 import { createAuthTokenRotation, type AuthTokenRotation } from "./authToken.js";
@@ -246,12 +244,9 @@ export interface HttpServerOptions {
   spaFallback?: boolean;
   staticRoot?: string;
   workspaces?: ServerRemoteWorkspaceInfo[];
-  /**
-   * 跨源合法部署的白名单（反代在不同域名/端口时）。空 = 只接受同源。
-   * 来源：`ZCODE_SERVER_TRUSTED_ORIGINS`（逗号分隔），解析在 entry-http.ts。
-   */
+  /** 附加可信来源。TLS 代理转发到 HTTP 时，即使域名相同也需登记外部 HTTPS 来源。 */
   trustedOrigins?: string[];
-  /** 随 https 请求下发 HSTS。默认 false —— HSTS 一旦下发就无法回退（见 local-setup.md）。 */
+  /** 仅安全连接可发送 HSTS；本 HTTP 入口由 TLS 终结代理设置此头。 */
   hsts?: boolean;
   /** CSP 模式：默认 report-only（观察期），见 webExposureGuard.ts 的说明。 */
   cspMode?: "report-only" | "enforce" | "off";
@@ -331,48 +326,34 @@ function fallbackServerWorkspaces(): ServerRemoteWorkspaceInfo[] {
   ];
 }
 
-/**
- * server-info 的 workspaces（M1.3）——**由服务端注册表驱动**。
- *
- * 为什么改：client 启动时用 `workspaces[0]` 作为初始 workspace。此前它只会是
- * `ZCODE_SERVER_WORKSPACE`/cwd —— 手机打开服务后落在一个跟用户无关的目录，而真实数据侧有
- * 50+ 个 workspace（见 docs/development/workspace-registry.md §1）。现在取注册表默认视图的
- * 首项（最近活跃），与侧栏口径一致。
- *
- * 三条硬约束：
- * ① **只读**：这里不得启动任何 Agent runtime（§3.1 架构不变式）；
- * ② **不改变显式声明**：`options.workspaces` 仍优先（server-core 与测试的显式契约）；
- * ③ **失败不炸**：注册表读失败（库缺失/被锁）时回落到 cwd 并告警 —— server-info 同时承担
- *    web 启动期的鉴权探测，让它 500 会把「授权问题」和「注册表问题」混成一件事。
- */
+/** 注册表只提供首屏候选。探测失败不能中断鉴权，列出候选不启动 Agent。 */
 async function resolveServerWorkspaces(
   options: HttpServerOptions,
   services: ServiceCollection,
-): Promise<ServerRemoteWorkspaceInfo[]> {
-  if (options.workspaces) {
-    return options.workspaces;
-  }
+): Promise<Pick<ServerRemoteInfo, "workspaces" | "workspaceSource">> {
+  if (options.workspaces) return { workspaces: options.workspaces, workspaceSource: "explicit" };
   const registry = services.getOptional(IWorkspaceRegistryService);
-  if (!registry) {
-    return fallbackServerWorkspaces();
-  }
-  try {
-    const { defaultView } = await registry.listWorkspaceRegistry();
-    if (defaultView.length === 0) {
-      return fallbackServerWorkspaces();
+  if (registry) {
+    try {
+      const { defaultView } = await registry.listWorkspaceRegistry();
+      if (defaultView.length > 0) {
+        return {
+          workspaceSource: "registry",
+          workspaces: defaultView.map((entry) => ({
+            path: entry.workspacePath,
+            label: basename(entry.workspacePath) || entry.workspacePath,
+            ...(entry.workspaceIdentity ? { workspaceIdentity: entry.workspaceIdentity } : {}),
+          })),
+        };
+      }
+    } catch (error) {
+      warn(
+        "读取工作区注册表失败，server-info 回落到 ZCODE_SERVER_WORKSPACE/cwd：" +
+          (error instanceof Error ? error.message : String(error)),
+      );
     }
-    return defaultView.map((entry) => ({
-      path: entry.workspacePath,
-      label: basename(entry.workspacePath) || entry.workspacePath,
-      ...(entry.workspaceIdentity ? { workspaceIdentity: entry.workspaceIdentity } : {}),
-    }));
-  } catch (error) {
-    warn(
-      "读取工作区注册表失败，server-info 回落到 ZCODE_SERVER_WORKSPACE/cwd：" +
-        (error instanceof Error ? error.message : String(error)),
-    );
-    return fallbackServerWorkspaces();
   }
+  return { workspaceSource: "fallback", workspaces: fallbackServerWorkspaces() };
 }
 
 async function createServerInfo(
@@ -387,7 +368,7 @@ async function createServerInfo(
     version: ZCODE_VERSION,
     protocolVersion: SERVER_REMOTE_PROTOCOL_VERSION,
     authRequired: options.authRequired ?? Boolean(readTrimmedEnv("ZCODE_SERVER_TOKEN")),
-    workspaces: await resolveServerWorkspaces(options, services),
+    ...(await resolveServerWorkspaces(options, services)),
     capabilities: {
       desktopContinuous: true,
       websocketRpc: true,
@@ -518,13 +499,7 @@ export function buildPlainHttpPeerWarning(params: {
   ].join("\n");
 }
 
-/**
- * 对端地址（**可信代理**口径，见 authThrottle.ts 的模块注释）。
- *
- * 修改前这里**无条件**采信 `X-Forwarded-For` 首跳，理由是「伪造只会多打一次告警」——
- * 那条理由在只有告警时成立，但一旦按地址做限流，XFF 就成了攻击者自选的键。
- * 现在只有 socket 对端落在 `trustedProxies` 里才采信 XFF，且从右往左取第一个不可信地址。
- */
+/** 直连与代理请求共用限流、审计和连接清单的地址解析规则。 */
 function resolvePeerAddress(
   c: Context,
   trustedProxies: readonly TrustedProxyRange[],
@@ -537,20 +512,11 @@ function resolvePeerAddress(
   });
 }
 
-/**
- * 校验候选令牌并**在有令牌来源时**种 cookie。
- *
- * 与修改前的差别：不再拿一个字符串做字面比较，而是委托 `AuthTokenSource`（支持多条令牌 +
- * 热重载 + 常量时间比较）。`source.enabled === false`（显式 `--no-token`）时不种 cookie ——
- * 修改前若 `authToken` 为空则整段令牌中间件不挂载，因此「空令牌却种 cookie」不可能发生；
- * 这里保持同一语义，避免出现「看似有鉴权、实则任何令牌都能种上」的假象。
- */
-function hasValidLiteToken(c: Context, source: AuthTokenSource): boolean {
+/** 有效查询令牌优先并设置 Cookie，否则仍可使用已有 Cookie。 */
+function hasValidLiteToken(c: Context, source: AuthTokenSource, candidate?: string): boolean {
   if (!source.enabled) {
     return false;
   }
-  const url = new URL(c.req.url);
-  const candidate = url.searchParams.get("token") ?? undefined;
   if (candidate !== undefined && source.verify(candidate)) {
     c.header("Set-Cookie", buildLiteTokenCookie(candidate, isSecureRequest(c)));
     return true;
@@ -613,10 +579,7 @@ export const ROUTE_POLICY: readonly RoutePolicyEntry[] = [
     path: "/bot/**",
     prefix: true,
     policy: "public",
-    note:
-      "IM 机器人入站回调（它有自己的凭据：x-zcode-bot-secret，逐 bot 存储于 credentialService）。" +
-      "本登记不授予任何访问权 —— ROUTE_POLICY 不驱动运行期路由（matchesRoutePolicy 无调用点），" +
-      "访问权在 botIngress.ts 的 gate 内（默认不注册 = 未启用时 404）",
+    note: "机器人回调不使用工作台令牌，由 botIngress 独立检查渠道、密钥和限流。",
   },
   {
     path: "/assets/**",
@@ -625,21 +588,6 @@ export const ROUTE_POLICY: readonly RoutePolicyEntry[] = [
     note: "静态资源（JS/CSS/字体），无业务数据",
   },
 ];
-
-function matchesRoutePolicy(entry: RoutePolicyEntry, pathname: string): boolean {
-  if (entry.prefix) {
-    // `/api` 前缀同时要覆盖精确的 `/api` 本身（历史上这条曾落到 SPA fallback）。
-    const base = entry.path.endsWith("/") ? entry.path.slice(0, -1) : entry.path;
-    if (base.endsWith("/**")) {
-      return pathname.startsWith(base.slice(0, -3) + "/");
-    }
-    return pathname === base || pathname.startsWith(base + "/");
-  }
-  if (entry.path.startsWith("/ws/remote/")) {
-    return pathname.startsWith("/ws/remote/");
-  }
-  return pathname === entry.path;
-}
 
 /**
  * 需要令牌的路径前缀。
@@ -876,7 +824,6 @@ export function createHttpServer(
   options: HttpServerOptions = {},
 ) {
   const app = new Hono();
-  const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
   const hostCapabilities = createHostCapabilityStore();
 
   // 唯一所有者：默认值与 fail-closed 判定都在这里，入口只负责从环境读取「是否显式指定」。
@@ -893,14 +840,7 @@ export function createHttpServer(
       }
     : undefined;
   const tokenSource = options.tokenSource ?? explicitTokenSource;
-  /**
-   * 令牌轮换能力：只有"令牌来自文件"时才有意义。
-   *
-   * 为什么必须排除显式 env 令牌：reload 按设计只替换"文件那一部分"，
-   * ZCODE_SERVER_AUTH_TOKEN 不随重载变化（authToken.ts 文件头）。
-   * 若那种部署也放行轮换，端点会返回 200 而旧令牌仍然可用 —— 正是要避免的安全错觉。
-   * 这里在构造阶段就判定，运行期只判"有没有"（单一判据，不会两处不一致）。
-   */
+  // 轮换替换完整的令牌文件并重载，不会撤销独立的环境令牌或断开已有连接。
   const tokenRotation =
     options.tokenRotation ??
     (options.tokenFilePath &&
@@ -941,14 +881,7 @@ export function createHttpServer(
   const throttle =
     options.throttle ??
     createAuthThrottle({ warn: (address, message) => warn(message + "（" + address + "）") });
-  // bot 入站面的独立限流桶（spec §4.2）。为什么不共用既有的 throttle：
-  //   ① 共享会造出一条今天不存在的跨面拒绝服务 —— 令牌面的封禁闸门是 app.use("*")
-  //      且不看路径，实测「3 次 /api 失败后 GET /tasks 与 POST /bot/webhook 都变 403」；
-  //      若共用，则「有人暴力猜 bot secret」会连带封掉该地址的 /api/** 与 SPA 壳。
-  //   ② 两个凭据空间（lite token / bot secret）的失败互不携带信息，合并计数是把
-  //      两个独立威胁模型混成一个计数器。
-  //   ③ 反代/隧道后所有客户端共用一个对端地址 ⇒ 共享桶下「别人扫我」会让我的机器人掉线。
-  // 阈值与口径复用 createAuthThrottle 默认值（10 次 / 5 分钟 ⇒ 封 15 分钟），不新造。
+  // 两类凭据必须独立计数，机器人密钥试错不能封禁工作台，反之亦然。
   const botIngressThrottle =
     options.botIngressThrottle ??
     createAuthThrottle({
@@ -965,14 +898,7 @@ export function createHttpServer(
   }
   const maxConcurrentConnections =
     options.maxConcurrentConnections ?? DEFAULT_MAX_CONCURRENT_CONNECTIONS;
-  /**
-   * 当前活跃的 WebSocket 连接 —— 连接面（谁连着）的唯一真相源。
-   *
-   * 修改前这里是一个只服务并发上限计数的 Map：它存的 role/peer/authenticated/startedAt
-   * 四个字段没有任何读取点（全仓只读 .size），而 /api/server-info 也不含连接 ——
-   * 于是"已连设备清单 / 断开某人"在服务端没有数据可依（spec §2.2）。
-   * 现在同一份状态既供并发上限、又供连接面 API，不再有第二份连接状态。
-   */
+  // 连接管理接口与握手并发上限共用一份活跃连接清单。
   const connectionRegistry = createRemoteControlConnectionRegistry();
   // 运行期暴露面告警：只在首次遇到「非回环对端 + 非 TLS」时提示一次（不拒绝请求）。
   let plainHttpPeerWarned = false;
@@ -1090,17 +1016,14 @@ export function createHttpServer(
   // 只挂这一条，不再单独挂 /bot。
   app.use("/bot/*", botIngressGate);
 
-  // 每个请求的鉴权上下文：对端地址 + 是否已记过一次失败。
-  // 用 WeakMap 而不是可变闭包变量：闭包变量会在并发请求间串味（同一个中间件实例服务所有请求）。
-  const perRequestAuth = new WeakMap<
-    Context,
-    { peer?: string; failureRecorded: boolean; authenticated?: boolean; tokenLabel?: string }
-  >();
+  // 请求通过令牌校验后，沿用同一份对端地址和标签记录 WebSocket 连接。
+  const perRequestAuth = new WeakMap<Context, { peer?: string; tokenLabel?: string }>();
   if (tokenSource?.enabled) {
     app.use("*", async (c, next) => {
-      const pathname = new URL(c.req.url).pathname;
+      const url = new URL(c.req.url);
+      const pathname = url.pathname;
       const peer = resolvePeerAddress(c, trustedProxies);
-      // ⓪ 限流闸门：被封禁的地址在做任何校验之前就被拒（按地址计数 ⇒ 暴力破解被截断）。
+      // 封禁先于路径和令牌校验，静态页也会被拒绝。
       const gate = throttle.check(peer);
       if (!gate.allowed) {
         warn(
@@ -1117,40 +1040,30 @@ export function createHttpServer(
           403,
         );
       }
-      const validToken = hasValidLiteToken(c, tokenSource);
+      const candidate = url.searchParams.get("token") ?? undefined;
+      const validToken = hasValidLiteToken(c, tokenSource, candidate);
       if (!isTokenProtectedPath(pathname) || validToken) {
         if (validToken) {
-          // 成功即清零：正常用户的偶发输错不会累积到阈值（阈值只拦持续失败的暴力破解）。
           throttle.recordSuccess(peer);
+          if (c.req.header("upgrade")?.toLowerCase() === "websocket") {
+            const tokenLabel = tokenSource.labelFor(
+              candidate ?? parseCookieHeader(c.req.header("cookie")).get(zcodeLiteTokenCookieName),
+            );
+            perRequestAuth.set(c, { peer, tokenLabel });
+          }
         }
-        // 令牌**标签**（不是令牌）随请求上下文带下去，供连接级审计（`audit:ws-open`）使用。
-        const tokenLabel =
-          validToken && tokenSource
-            ? tokenSource.labelFor(
-                new URL(c.req.url).searchParams.get("token") ??
-                  parseCookieHeader(c.req.header("cookie")).get(zcodeLiteTokenCookieName),
-              )
-            : undefined;
-        perRequestAuth.set(c, {
-          ...(peer ? { peer } : {}),
-          failureRecorded: false,
-          authenticated: validToken,
-          ...(tokenLabel ? { tokenLabel } : {}),
-        });
         await next();
         return;
       }
-      // ① 鉴权失败：计数 + 可观测（修改前这条链路上没有任何失败记录，入侵完全静默）。
+      // 令牌失败直接终结请求，不会再进入 /ws/host 的票据检查。
       const banned = throttle.recordFailure(peer);
-      perRequestAuth.set(c, { ...(peer ? { peer } : {}), failureRecorded: true });
       // 审计：鉴权失败（**不写令牌、不写查询串** —— 只写路径与解析后的对端地址）。
       audit.record({
         kind: "audit:auth-failure",
         peer: peer ?? "unknown",
         method: c.req.method,
         path: pathname,
-        reason: isTokenProtectedPath(pathname) ? "令牌无效或缺失" : "未授权路径",
-        ...(banned ? {} : {}),
+        reason: "令牌无效或缺失",
       });
       if (banned) {
         // 审计：封禁（与失败分开记一条，便于只看封禁事件）。
@@ -1171,10 +1084,7 @@ export function createHttpServer(
           "，对端=" +
           (peer ?? "unknown"),
       );
-      // ② 反代形态下的**误伤风险**必须说出来：未声明可信代理时，反代后的所有客户端都表现为
-      //    回环地址 ⇒ 一个客户端的失败会把这唯一一个计数桶封掉，整台机器（含正常用户）
-      //    在封禁期内全部 403。这不是「不可能发生」，而是「配了反代却没配
-      //    ZCODE_SERVER_TRUSTED_PROXIES」时的默认现象，所以必须给出可操作的修法。
+      // 未登记的本机代理会让所有访问者共用回环地址的计数。
       if (banned && isLoopbackHost(peer ?? "") && trustedProxies.length === 0) {
         warn(
           "注意：被封禁的是回环地址，且未配置 ZCODE_SERVER_TRUSTED_PROXIES —— " +
@@ -1310,28 +1220,14 @@ export function createHttpServer(
     }
   });
 
-  /**
-   * 组装连接级审计上下文。
-   *
-   * 在 `createEvents(c)` 里调用（那时还能拿到 Hono `Context`）：令牌标签 / 是否已鉴权来自
-   * 令牌中间件写下的 `perRequestAuth`；对端地址用与限流**同一口径**重新解析（可信代理规则）。
-   */
   const buildConnectionAuditContext = (c: Context): ConnectionAuditContext => {
-    const requestUrl = new URL(c.req.url);
-    const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
-    const peer =
-      resolveClientAddress({
-        socketAddress: env?.incoming?.socket?.remoteAddress,
-        forwardedFor: c.req.header("x-forwarded-for"),
-        trustedProxies,
-      }) ?? "unknown";
     const auth = perRequestAuth.get(c);
     return {
       audit,
       connections: connectionRegistry,
-      peer: auth?.peer ?? peer,
-      path: requestUrl.pathname,
-      authenticated: auth?.authenticated ?? !tokenSource?.enabled,
+      peer: auth?.peer ?? resolvePeerAddress(c, trustedProxies) ?? "unknown",
+      path: new URL(c.req.url).pathname,
+      authenticated: Boolean(auth) || !tokenSource?.enabled,
       // User-Agent 是连接清单的字段之一（spec §6.4）。它是客户端自述、可伪造，
       // 所以只作展示与排障用，绝不参与任何判定。缺失时写空串（契约要求它是 string）。
       userAgent: c.req.header("user-agent") ?? "",
@@ -1365,11 +1261,11 @@ export function createHttpServer(
   app.use("/ws/host", async (c, next) => {
     const capability = c.req.header(ZCODE_RPC_HOST_CAPABILITY_HEADER);
     if (!hostCapabilities.consume(capability)) {
-      // 票据失败也要计数：有效令牌 + 反复猜票据同样是鉴权暴力破解的一种形态。
-      // 只在令牌层没记过时补记，避免同一请求被计两次。
-      const auth = perRequestAuth.get(c);
-      if (tokenSource?.enabled && !auth?.failureRecorded) {
-        throttle.recordFailure(auth?.peer ?? resolvePeerAddress(c, trustedProxies));
+      // 到这里的请求已通过令牌中间件，票据失败单独计一次。
+      if (tokenSource?.enabled) {
+        throttle.recordFailure(
+          perRequestAuth.get(c)?.peer ?? resolvePeerAddress(c, trustedProxies),
+        );
       }
       return c.json({ error: "Invalid or expired host capability" }, 401);
     }
@@ -1454,7 +1350,8 @@ export function createHttpServer(
     });
   }
 
-  const server = serve({ fetch: app.fetch, hostname: host, port }, () => {
+  const websocket = { server: new WebSocketServer({ noServer: true }) };
+  const server = serve({ fetch: app.fetch, hostname: host, port, websocket }, () => {
     const address = server.address();
     const listenPort = typeof address === "object" && address ? address.port : port;
     // 打印真实 bind 地址：此前用 options.host 兜底成 "localhost"，
@@ -1519,37 +1416,16 @@ export function createHttpServer(
     if (proxySignalWarning) warn(proxySignalWarning);
   });
 
-  // WebSocket 的来源校验必须挂在 **HTTP 升级事件**上，而不是 Hono 中间件里：
-  // @hono/node-ws 的升级适配器只取响应状态码、自己拼一条 Content-Length: 0 的响应，
-  // 在 fetch 层返回的 403 会把响应体与安全响应头一起丢掉（实测见 webOriginGuard.test.ts）。
-  // 因此这里先于 injectWebSocket 挂自己的 upgrade 监听：拒绝的直接写 socket 并结束，
-  // 放行的**不处理**（不消费 socket），交给随后注册的 node-ws 监听器正常升级。
   const upgradeGuardWarned = new Set<string>();
   /** 连接上限告警只打一次（这是"持续被拒"的稳定状态，不该刷屏）。 */
   let connectionLimitWarned = false;
-  // 被本 gate 拒绝的升级请求要在 socket 上留标记：@hono/node-ws 的监听器随后仍会被调用，
-  // 它会往已 end 的 socket 再写一次响应（实测崩法：ERR_STREAM_WRITE_AFTER_END）。
-  // 所以 gate **之后**注册的每个 upgrade 监听器都被包一层「已拒绝就跳过」。
-  const rejectedUpgradeSockets = new WeakSet<Duplex>();
+  // Node 不会因前一个监听器结束 socket 而停止分发。用单入口串行检查，
+  // 拒绝时既不会二次写响应，也不会进入路由消耗一次性 Host 票据。
   type UpgradeListener = (request: IncomingMessage, socket: Duplex, head: Buffer) => void;
-  const installGuardedUpgradeListener = (listener: UpgradeListener): void => {
-    server.on("upgrade", (request, socket, head) => {
-      if (rejectedUpgradeSockets.has(socket)) {
-        return;
-      }
-      listener(request, socket, head);
-    });
-  };
-  const wrapPendingUpgradeListeners = (): void => {
-    for (const listener of server.listeners("upgrade")) {
-      server.removeListener("upgrade", listener);
-      installGuardedUpgradeListener(listener as UpgradeListener);
-    }
-  };
-  // Host 白名单与来源校验一样必须在**这一层**做：`/ws` 的升级请求绕过 Hono 中间件链里的响应通道，
-  // 中间件里返回的 403 会被 node-ws 的适配器丢掉响应体与响应头（A-1 的实测教训）。
+  const adapters = server.listeners("upgrade") as UpgradeListener[];
+  server.removeAllListeners("upgrade");
   const upgradeHostRejected = new Set<string>();
-  server.on("upgrade", (request, socket) => {
+  server.on("upgrade", (request, socket, head) => {
     const pathname = new URL(request.url ?? "/", "http://placeholder").pathname;
     // ① Host 白名单（G6）：先于来源判定 —— rebinding 的请求 Host 是攻击者的域名，
     //    而它的 Origin 与 Host 自洽，只有这一步能拦住。
@@ -1579,7 +1455,6 @@ export function createHttpServer(
         path: pathname,
         reason: "Host 不在白名单（DNS rebinding 防护，WebSocket 升级）",
       });
-      rejectedUpgradeSockets.add(socket);
       rejectUpgrade({
         socket,
         reason: hostDecision.reason ?? "Host not allowed",
@@ -1611,7 +1486,6 @@ export function createHttpServer(
         connections: connectionRegistry.size(),
         maxConnections: maxConcurrentConnections,
       });
-      rejectedUpgradeSockets.add(socket);
       rejectUpgrade({
         socket,
         reason:
@@ -1632,11 +1506,11 @@ export function createHttpServer(
         originHeader: request.headers.origin,
         hostHeader: request.headers.host,
         protocol: "http:",
-        requestUrl: "http://" + (request.headers.host ?? "placeholder") + (request.url ?? "/"),
       },
       trustedOrigins,
     );
     if (decision.allowed) {
+      for (const upgrade of adapters) upgrade.call(server, request, socket, head);
       return;
     }
     audit.record({
@@ -1657,7 +1531,6 @@ export function createHttpServer(
           "）",
       );
     }
-    rejectedUpgradeSockets.add(socket);
     rejectUpgrade({
       socket,
       reason: decision.reason ?? "Cross-site WebSocket upgrade rejected",
@@ -1667,10 +1540,6 @@ export function createHttpServer(
       },
     });
   });
-
-  // injectWebSocket 注册的 node-ws 监听器同样要包一层，否则被拒的 socket 会被它二次写入。
-  injectWebSocket(server);
-  wrapPendingUpgradeListeners();
 
   return server;
 }

@@ -79,7 +79,6 @@ import type {
   ZCodeWorkspaceHookTrustGrantResult,
   ZCodeWorkspaceMcpTrustResult,
   WorkspaceMcpTrustDecision,
-  ZCodeAutomationBotDeliveryTarget,
 } from "@zcode/shared";
 import type {
   ClientHello,
@@ -319,8 +318,6 @@ export interface ZCodeAgentSendPromptParamsBase extends ZCodeAgentSessionTarget 
   expectedProviderRevision?: string;
   runtimeProviderHeaders?: Record<string, string>;
   toolDenylist?: string[];
-  /** Bot 来源 turn 的稳定回推地址；只在当前 turn 内供 CronCreate 读取。 */
-  botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
 }
 
 export type ZCodeAgentSendPromptParams = ZCodeAgentSendPromptParamsBase &
@@ -388,32 +385,10 @@ export interface ZCodeAgentRespondSessionRuntimePreferencesParams {
     | { status: "failed"; message: string };
 }
 
-/**
- * 渲染层对 `providerRuntimeHeaders.request` 的应答（对齐官方 respondProviderRuntimeHeaders）。
- *
- * 入参形状与 `ZCodeProviderRuntimeHeadersRequestParams` 同源：渲染层只需把 host 广播的
- * request 原样回传（requestId/sessionId/workspace 用于定位 pending），再加上 response。
- * `response.runtimeProviderHeaders` 里只有白名单内的阿里云验证码头会被 host 合并进
- * `requestAuth.headers`，渲染层不能借此注入任意请求头。
- */
-/**
- * 「本会话具备渲染验证码能力」的声明通道参数（spec §4.4 的第二道判据）。
- *
- * 形态是 dynamic event 而不是方法：订阅即声明、退订即撤销。
- *
- * 为什么必须是事件通道（而不是返回 IDisposable 的方法）：
- * RPC 的 toService 把普通方法名包成 async 并走 channel.call，返回值经 serialize() 的
- * JSON 路径，函数会被静默丢弃 ⇒ 客户端拿到 Promise（未 await 时）或纯对象，
- * cleanup 里 .dispose() 抛 "d.dispose is not a function"。
- * 事件通道的 disposable 由 channelClient 在客户端本地构造，不跨 RPC，因此可用。
- * 同一坑在 useWorkspaceServices.tsx 的注释里有前例：onAgentRuntimeRestarted 曾被误判成
- * RPC 方法并返回 Promise，释放订阅时触发 Promise.dispose 崩溃。
- *
- * 计数语义由 Emitter 的 first/last listener 承担：多个订阅者 = 多个声明者，
- * 只有最后一个退订才真正撤销能力。
- */
+/** 通过 dynamic event 声明能力，退订句柄留在客户端，不跨 RPC 序列化。 */
 export interface ZCodeAgentSessionCaptchaCapabilityParams extends ZCodeAgentSessionTarget {}
 
+/** 原请求标识关联应答；Host 只合并白名单内的验证码头，不接受界面提供的账号材料。 */
 export interface ZCodeAgentRespondProviderRuntimeHeadersParams {
   requestId: string;
   sessionId: string;
@@ -766,7 +741,7 @@ export interface IZCodeAgentService {
   getPluginReferenceCatalog(
     params: ZCodeAgentPluginReferenceCatalogParams,
   ): Promise<ZCodePluginsReferenceCatalogResult>;
-  /** Composer Skill 引用 catalog；带 sessionId 时读取该 runtime 的冻结快照。 */
+  /** Composer Skill 引用 catalog；带 sessionId 时经该 runtime 的技能端口查询当前目录。 */
   getSkillReferenceCatalog(
     params: ZCodeAgentSkillReferenceCatalogParams,
   ): Promise<ZCodeSkillsReferenceCatalogResult>;
@@ -884,9 +859,8 @@ export interface IZCodeAgentService {
   /**
    * 声明本会话具备渲染/求解验证码的能力（spec §4.4）。
    *
-   * 订阅即声明、退订即撤销。host 只在 start-plan 转发前检查该声明，
-   * 缺失即快速失败——因为请求没有 host 侧超时，转发给一个不能求解的订阅者
-   * 只会让它悬挂到 CLI 侧 180s。
+   * 订阅即声明、退订即撤销。Host 转发前检查该声明；最后一个声明者离开时，
+   * 立即结束同工作区、同会话中仍待界面验证的请求，不打断已开始的账号解析。
    *
    * 语义边界：声明只表达「我能求解」，不校验实际能力；host 不缓存任何验证码凭据。
    * 事件载荷为 never：该通道不承载业务数据，订阅动作本身就是全部语义。
@@ -907,8 +881,8 @@ export interface IZCodeAgentService {
   /**
    * @deprecated 旧协议订阅面（session/subscribe + session/event + state.updated）。
    * task-index syncer 已迁 v4 sessions-index/workspace-config 帧；
-   * 仅剩 zcodeTaskServiceAdapter.onDynamicTaskEvent（replayable 读路径）消费。
-   * 写路径已收敛 v4 命令面；本订阅是读路径投影源。
+   * zcodeTaskServiceAdapter.onDynamicTaskEvent 用于读路径投影，
+   * ProviderRuntimeHeadersCaptchaAttachment 通过该通道接收验证码请求。
    */
   onDynamicSessionEvent(params: ZCodeAgentSessionSubscribeParams): Event<ZCodeAgentServiceEvent>;
   // ── v4 conversation 通道（竖切）──
@@ -1007,7 +981,7 @@ export interface IZCodeAgentService {
    * 不恢复会话运行实例；旧 CLI 不提供该能力时缺席，调用方按能力探测跳过。
    */
   reconcileSessionsIndexV4?(
-    params: ZCodeAgentWorkspaceTarget & { sessionIds: string[] },
+    params: ZCodeAgentWorkspaceTarget & { sessionIds: string[]; checkDeletion?: boolean },
   ): Promise<SessionsIndexReconcileResult>;
   // ── sessions-index 通道（列表活性）──
   subscribeSessionsIndexV4(

@@ -1,3 +1,4 @@
+// Modified by ZCode: 隔离 SSH 认证轮次与取消，限制交互式凭据；区分 SFTP 通道中断与写入失败，保留命令中断状态。
 /* eslint-disable max-lines -- SSH backend 集中维护连接、exec、SFTP 上传和 fallback 进度链路；集中维护以避免拆分引入远端连接回归。 */
 import { Client as SSHClient } from "ssh2";
 import type { ConnectConfig } from "ssh2";
@@ -19,7 +20,10 @@ import {
   normalizeRemotePlatform,
   resolveRemotePlatform,
 } from "@zcode/server/remote/detectEnv.js";
-import { createCloseEventController } from "@zcode/server/remote/closeEvent.js";
+import {
+  createCloseEventController,
+  resolveRemoteExitCode,
+} from "@zcode/server/remote/closeEvent.js";
 import {
   buildPosixShellExecCommand,
   quotePosixShellArg,
@@ -28,7 +32,9 @@ import {
 import {
   buildSSHConnectConfig,
   createKeyboardInteractiveResponder,
+  createPasswordAuthHandler,
   normalizeSSHConnectError,
+  SSHAuthenticationError,
 } from "@zcode/server/remote/sshAuth.js";
 import {
   createSSHUploadProgressReporter,
@@ -48,7 +54,12 @@ export interface SSHBackendOptions {
   agent?: string;
 }
 
-type SSHUploadFailureKind = "sftp-session" | "sftp-write" | "local-read" | "aborted";
+type SSHUploadFailureKind =
+  | "sftp-session"
+  | "sftp-write"
+  | "sftp-channel-closed"
+  | "local-read"
+  | "aborted";
 
 type SSHUploadFailure = Error & {
   uploadFailureKind?: SSHUploadFailureKind;
@@ -76,10 +87,6 @@ function markSSHUploadFailure(
   return normalizedError;
 }
 
-function shouldLogSSHDebugMessage(message: string): boolean {
-  return !/\bCHANNEL_(?:DATA|EXTENDED_DATA|WINDOW_ADJUST)\b/u.test(message);
-}
-
 function createUploadAbortError(): Error {
   const error = new Error("Remote upload canceled");
   error.name = "AbortError";
@@ -90,45 +97,21 @@ function throwIfUploadAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw createUploadAbortError();
 }
 
+interface PendingSSHConnection {
+  promise: Promise<void>;
+  fail: (error: Error) => void;
+}
+
 export class SSHBackend implements IRemoteBackend {
-  private client: SSHClient;
-  private connected = false;
+  private client = new SSHClient();
+  private state: "initial" | "ready" | "closed" | "disposed" | PendingSSHConnection = "initial";
   private readonly config: ConnectConfig;
   private homeDirPromise: Promise<string> | null = null;
   private execUploadOnly = false;
-  private disposed = false;
-  private hasEverConnected = false;
-  private disconnectReported = false;
   private readonly disconnectEmitter = new Emitter<RemoteDisconnectEvent>();
   readonly onDidDisconnect = this.disconnectEmitter.event;
 
-  private readonly onClientError = (error: unknown): void => {
-    if (this.disposed) {
-      // ssh2 在 ready timeout 后销毁 socket 时，close/end 阶段可能再次发出 error。
-      // dispose 期间保留监听器只为吸收这类迟到事件，不能再向上层重复报告或触发未捕获异常。
-      return;
-    }
-    const normalizedError = normalizeSSHConnectError(error);
-    // ready 之后如果底层连接抖动，ssh2 仍会发出 "error" 事件。
-    // 若没有常驻监听，Node 会把它当成未捕获异常直接抛出，可能导致 host 进程崩溃。
-    // 这里先记录错误详情再上报断连；上层收到断连后会退出 host，反过来会丢掉真实 error 文案。
-    console.error("[ssh] client error:", normalizedError);
-    this.reportDisconnect("error", normalizedError);
-  };
-
-  private readonly onClientClose = (): void => {
-    this.reportDisconnect("close");
-  };
-
-  private readonly onClientEnd = (): void => {
-    this.reportDisconnect("end");
-  };
-
   constructor(options: SSHBackendOptions) {
-    this.client = new SSHClient();
-    this.client.on("error", this.onClientError);
-    this.client.on("close", this.onClientClose);
-    this.client.on("end", this.onClientEnd);
     this.config = buildSSHConnectConfig({
       host: options.host,
       port: options.port,
@@ -138,82 +121,86 @@ export class SSHBackend implements IRemoteBackend {
       password: options.password,
       agent: options.agent,
     });
-    if (resolveZCodeRuntimeEnv(process.env) === "development") {
-      this.config.debug = (message: string) => {
-        // SSH ready 超时只暴露 client-timeout 时无法判断卡在 TCP、协商还是认证。
-        // 仅开发环境输出 ssh2 握手细节；CHANNEL_DATA / EXTENDED_DATA 是命令 stdout/stderr 数据包，
-        // 下载阶段会按 chunk 高频刷屏，过滤掉它们，避免连接窗口和 electron 日志被底层传输事件淹没。
-        if (!shouldLogSSHDebugMessage(message)) {
-          return;
-        }
-        console.debug(`[ssh2] ${message}`);
-      };
-    }
-    if (typeof options.password === "string" && options.password.length > 0) {
-      // `ssh2` 类型定义遗漏了 keyboard-interactive 事件，但运行时确实支持。
-      // 这里局部转成 EventEmitter 接口，避免为了一个事件把整段代码降级到 any。
-      (
-        this.client as unknown as {
-          on(event: string, listener: (...args: unknown[]) => void): void;
-        }
-      ).on(
-        "keyboard-interactive",
-        createKeyboardInteractiveResponder(options.password) as unknown as (
-          ...args: unknown[]
-        ) => void,
-      );
-    }
   }
 
   private assertNotDisposed(): void {
-    if (this.disposed) {
+    if (this.state === "disposed") {
       throw new Error("SSH backend 已释放，无法重新建立连接");
     }
   }
 
   private async ensureConnected(): Promise<void> {
-    // 连接取消会先释放 backend，但迟到的 deploy/cleanup continuation 仍可能
-    // 调用 ensureConnected。ssh2 Client 支持 end 后再次 connect，必须在 backend 边界阻止旧凭据复活。
     this.assertNotDisposed();
-    if (this.connected) return;
-    return new Promise((resolve, reject) => {
-      const handleReady = () => {
-        this.client.off("error", handleConnectError);
-        if (this.disposed) {
-          // dispose 与 ssh2 ready 可能交错；迟到的 ready 若重新标记 connected，
-          // 后续 detect 会继续使用已取消连接的旧凭据。再次关闭 socket，并让原调用失败。
-          this.client.end();
-          reject(new Error("SSH backend 已释放，无法重新建立连接"));
-          return;
-        }
-        this.connected = true;
-        this.hasEverConnected = true;
-        this.disconnectReported = false;
-        resolve();
-      };
-      const handleConnectError = (error: unknown) => {
-        this.client.off("ready", handleReady);
-        reject(normalizeSSHConnectError(error));
-      };
-      this.client.once("ready", handleReady);
-      this.client.once("error", handleConnectError);
-      this.client.connect(this.config);
+    if (this.state === "ready") return;
+    if (typeof this.state === "object") return this.state.promise;
+
+    // 窗口 Host 重连时沿用 backend，但不能复用 ssh2 Client：上一轮 socket 的
+    // error/end/close 可能晚于下一轮 connect，甚至误拒绝新一轮等待者。
+    if (this.state === "closed") this.client = new SSHClient();
+    const client = this.client;
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((onReady, onError) => {
+      resolve = onReady;
+      reject = onError;
     });
-  }
+    const fail = (error: Error) => {
+      detachAuth();
+      this.state = "closed";
+      reject(error);
+      client.destroy();
+    };
+    const ready = () => {
+      detachAuth();
+      this.state = "ready";
+      resolve();
+    };
+    const changePassword = () =>
+      fail(new SSHAuthenticationError("SSH 认证失败：请先通过其他 SSH 客户端修改密码"));
+    const respond = this.config.password
+      ? createKeyboardInteractiveResponder(this.config.password, fail)
+      : undefined;
+    const detachAuth = () => {
+      client.off("ready", ready);
+      client.off("change password", changePassword);
+      if (respond) client.off("keyboard-interactive", respond);
+    };
 
-  private reportDisconnect(reason: RemoteDisconnectReason, error?: Error): void {
-    const shouldReport =
-      !this.disposed && !this.disconnectReported && (this.connected || this.hasEverConnected);
+    const disconnected = (reason: RemoteDisconnectReason, cause?: unknown) => {
+      if (client !== this.client || this.state === "closed" || this.state === "disposed") return;
+      const error = reason === "error" ? normalizeSSHConnectError(cause) : undefined;
+      // ssh2 收到标头后可能只发 end/close，同时清除握手超时。必须主动结束认证。
+      if (this.state !== "ready") {
+        fail(error ?? new Error("SSH 认证完成前连接已关闭"));
+        return;
+      }
+      this.state = "closed";
+      this.homeDirPromise = null;
+      if (error) client.destroy();
+      this.disconnectEmitter.fire(error ? { reason, error } : { reason });
+    };
 
-    this.connected = false;
-    this.homeDirPromise = null;
-
-    if (!shouldReport) {
-      return;
+    this.state = { promise, fail };
+    // 常驻 error 监听保留到 client 被回收，吸收取消、断开后的迟到错误，避免 Host 崩溃。
+    client.on("error", (error) => disconnected("error", error));
+    client.once("end", () => disconnected("end"));
+    client.once("close", () => disconnected("close"));
+    client.once("ready", ready);
+    if (respond) {
+      this.config.authHandler = createPasswordAuthHandler(this.config);
+      client.on("keyboard-interactive", respond);
+      client.once("change password", changePassword);
     }
-
-    this.disconnectReported = true;
-    this.disconnectEmitter.fire(error ? { reason, error } : { reason });
+    if (resolveZCodeRuntimeEnv(process.env) === "development") {
+      // ssh2 的原始 debug 包含服务器文本、地址和错误详情，只记录可信的阶段。
+      client.once("handshake", () => console.debug("[ssh] 密钥交换完成"));
+    }
+    try {
+      client.connect(this.config);
+    } catch (error) {
+      fail(normalizeSSHConnectError(error));
+    }
+    return promise;
   }
 
   async detect(): Promise<RemoteEnvironment> {
@@ -232,6 +219,10 @@ export class SSHBackend implements IRemoteBackend {
     return { platform, arch };
   }
 
+  /**
+   * 每次 SFTP 上传只认首个终态：写流先 close → 成功；通道先 close → 失败；先取消 → AbortError。
+   * 只有建会话或写入报错才可回退 exec；通道中断和取消都不能让本次或后续上传降级。
+   */
   async upload(
     localPath: string,
     remotePath: string,
@@ -295,17 +286,15 @@ export class SSHBackend implements IRemoteBackend {
           if (code !== 0) {
             console.warn(`[ssh] exec channel failed: code=${code}`);
           }
-          onClose.fire(code ?? 0);
+          onClose.fire(code);
         };
 
         // ssh2 channels may fire 'exit' before 'close', or sometimes
         // only one of them. Listen to both to be safe.
-        channel.on("exit", (code: number | null) => {
-          fireOnce(code ?? 0);
-        });
-        channel.on("close", () => {
-          fireOnce(0);
-        });
+        const finish = (code?: number | null, signal?: string) =>
+          fireOnce(resolveRemoteExitCode(code, signal));
+        channel.on("exit", finish);
+        channel.on("close", finish);
 
         resolve({
           stdin: channel.stdin,
@@ -403,12 +392,11 @@ export class SSHBackend implements IRemoteBackend {
         // ssh2 在短命令场景下可能先发 exit，再异步派发 stdout data。
         // 不能在 exit 事件直接 finish：会把后续 data 丢掉，导致 platform/arch 偶发识别为空。
         // 这里改为只在 close 统一收尾，并优先使用 exit 记录的真实退出码，避免误判成功。
-        channel.on("exit", (code: number | null) => {
-          exitCode = code ?? 0;
+        channel.on("exit", (code: number | null, signal?: string) => {
+          exitCode = resolveRemoteExitCode(code, signal);
         });
-        channel.on("close", (code: number | null) => {
-          const resolvedCode = exitCode ?? code ?? 0;
-          finish(resolvedCode);
+        channel.on("close", (code?: number | null, signal?: string) => {
+          finish(exitCode ?? resolveRemoteExitCode(code, signal));
         });
       });
     });
@@ -477,7 +465,6 @@ export class SSHBackend implements IRemoteBackend {
         const writeStream = sftp.createWriteStream(resolvedRemotePath);
         let transferredBytes = 0;
         let settled = false;
-        let suppressFollowupStreamErrors = false;
 
         const resolveOnce = () => {
           if (settled) {
@@ -497,7 +484,6 @@ export class SSHBackend implements IRemoteBackend {
           }
           settled = true;
           options?.signal?.removeEventListener("abort", abortOnce);
-          suppressFollowupStreamErrors = true;
           // SFTP 失败后如果不立刻停掉本地 read stream，它仍会继续把文件读到 100%，
           // UI 就会在已经切到 exec pipe 之后还刷出一串虚假的 `[sftp] upload progress`。
           // 这里在失败瞬间主动停掉两端 stream，保证第一种上传方式的进度日志立即停止。
@@ -531,14 +517,23 @@ export class SSHBackend implements IRemoteBackend {
           reportProgress(transferredBytes, false);
         });
         writeStream.on("close", resolveOnce);
-        writeStream.on("error", (error: Error) => {
-          if (settled || suppressFollowupStreamErrors) {
-            return;
+        // 断线时 ssh2 先 destroy 写流再回调 WRITE 错误，Node 可能丢弃该错误；
+        // SFTP CLOSE 又等不到回复，写流也不发 close。直接监听通道，不能让部署一直等写流。
+        // 正常完成和取消都先置 settled 再调用 sftp.end()，不会把清理产生的 close 当作断线。
+        sftp.once("close", () => {
+          if (!settled) {
+            rejectOnce(
+              undefined,
+              "sftp-channel-closed",
+              `SFTP channel closed before ${uploadLabel} finished uploading`,
+            );
           }
+        });
+        writeStream.on("error", (error: Error) => {
           rejectOnce(error, "sftp-write", `Failed to write ${resolvedRemotePath} over SFTP`);
         });
         readStream.on("error", (error: Error) => {
-          if (settled || suppressFollowupStreamErrors) {
+          if (settled) {
             return;
           }
           console.error(
@@ -633,18 +628,13 @@ export class SSHBackend implements IRemoteBackend {
   }
 
   dispose(): void {
-    if (this.disposed) {
-      return;
+    if (this.state === "disposed") return;
+    const state = this.state;
+    if (typeof state === "object") {
+      state.fail(new Error("SSH backend 已释放，无法重新建立连接"));
     }
-    this.disposed = true;
-    // 首次握手失败后，ssh2 可能在 socket end/close 之后继续发出 error。
-    // dispose 后保留 onClientError 作为 no-op sink，不能按 end/close 事件时序提前移除，
-    // 否则迟到事件会逃逸为 uncaughtException，让共享 Window Host 连带退出其它 workspace。
-    // client 只由当前 backend 持有，监听器会随 client 一起回收；此处优先保证退役阶段不崩溃。
-    this.client.off("close", this.onClientClose);
-    this.client.off("end", this.onClientEnd);
-    this.client.end();
-    this.connected = false;
+    this.state = "disposed";
+    if (state === "ready") this.client.end();
     this.disconnectEmitter.dispose();
   }
 }

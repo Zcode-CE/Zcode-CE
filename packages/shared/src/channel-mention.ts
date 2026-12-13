@@ -1,3 +1,4 @@
+// Modified by ZCode: 提及解析后复用正文校验空白与长度。
 import { zcodeProtocolTraceSchema } from "./zcode-protocol/trace.js";
 import { z } from "zod";
 
@@ -115,7 +116,8 @@ export function resolveChannelReplyParts(
     if (!target) throw new Error("Unknown channel mention reference");
     return target;
   });
-  if (!channelContentText(resolved).trim() || channelContentText(resolved).length > 2000)
+  const text = channelContentText(resolved);
+  if (!text.trim() || text.length > 2000)
     throw new Error("Channel reply must contain 1–2000 characters");
   return resolved;
 }

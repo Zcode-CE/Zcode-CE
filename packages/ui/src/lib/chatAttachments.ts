@@ -1,4 +1,5 @@
 /* oxlint-disable eslint(max-lines) -- Composer 附件的收集、恢复和序列化必须共享同一套 MIME/大小边界。 */
+// Modified by ZCode: 对齐上游 82a618d4 的十项草稿上限及 TypeScript 附件分类，保留 CE 的上传路由。
 import { nanoid } from "nanoid";
 import {
   VIDEO_INPUT_MAX_BYTES,
@@ -12,7 +13,6 @@ import {
   OversizedInlineVideoAttachmentError,
 } from "@/lib/chatAttachmentErrors.js";
 import {
-  basenameFromPath,
   countClipboardTextLines,
   createClipboardTextAttachmentFilename,
   inferAttachmentMimeType,
@@ -32,7 +32,7 @@ export {
   shouldPreferSpreadsheetClipboardText,
 } from "@/lib/chatAttachmentMetadata.js";
 
-export const MAX_CHAT_ATTACHMENTS = 8;
+export const MAX_CHAT_ATTACHMENTS = 10;
 const LONG_PASTE_TEXT_ATTACHMENT_CHAR_THRESHOLD = 15 * 1024;
 const INLINE_IMAGE_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 const INLINE_VIDEO_ATTACHMENT_MAX_BYTES = Math.min(
@@ -58,9 +58,25 @@ export interface ChatComposerAttachment {
 
 const PDF_MIME_TYPE = "application/pdf";
 
-function normalizeComposerMimeType(mimeType: string): string {
+function normalizeComposerMimeType(mimeType: string, filename: string): string {
   const normalized = mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  // TypeScript 与 MPEG-TS 扩展名重叠；系统给出的 video/* 会让源码误进视频画廊和模型视频块。
+  if (normalized.startsWith("video/") && /\.[cm]?ts$/iu.test(filename)) {
+    return inferAttachmentMimeType(filename);
+  }
   return normalized === PDF_MIME_TYPE ? PDF_MIME_TYPE : mimeType;
+}
+
+/** 各入口按草稿实际占位取本批前几项，超额项不分配预览 URL。 */
+export function prepareChatComposerAttachments<T>(
+  currentCount: number,
+  selected: readonly T[],
+  prepare: (input: T) => ChatComposerAttachment,
+): ChatComposerAttachment[] {
+  const count = Math.min(selected.length, MAX_CHAT_ATTACHMENTS - currentCount);
+  const items: ChatComposerAttachment[] = [];
+  for (let i = 0; i < count; i++) items.push(prepare(selected[i]!));
+  return items;
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -84,27 +100,21 @@ export function createChatComposerAttachment(
   file: File,
   localPath?: string,
 ): ChatComposerAttachment {
-  const mimeType = normalizeComposerMimeType(file.type || inferAttachmentMimeType(file.name));
-  return {
+  const mimeType = normalizeComposerMimeType(
+    file.type || inferAttachmentMimeType(file.name),
+    file.name,
+  );
+  const attachment: ChatComposerAttachment = {
     id: nanoid(),
-    file,
+    ...(localPath ? { localPath } : { file }),
     filename: file.name,
-    localPath,
     mimeType,
-    objectUrl: URL.createObjectURL(file),
     sizeBytes: file.size,
   };
-}
-
-export function createChatComposerPathAttachment(localPath: string): ChatComposerAttachment {
-  const filename = basenameFromPath(localPath);
-  return {
-    id: nanoid(),
-    filename,
-    localPath,
-    mimeType: inferAttachmentMimeType(filename),
-    sizeBytes: 0,
-  };
+  if (isMediaChatComposerAttachment(attachment) || isPdfChatComposerAttachment(attachment)) {
+    attachment.objectUrl = URL.createObjectURL(file);
+  }
+  return attachment;
 }
 
 export function createClipboardTextPathComposerAttachment(
@@ -142,6 +152,7 @@ export async function serializeChatComposerAttachment(
 ): Promise<ZCodePromptAttachment> {
   const mimeType = normalizeComposerMimeType(
     attachment.mimeType || inferAttachmentMimeType(attachment.filename),
+    attachment.filename,
   );
   if (mimeType.startsWith("image/")) {
     if (!attachment.localPath && attachment.sizeBytes > INLINE_IMAGE_ATTACHMENT_MAX_BYTES) {
@@ -154,12 +165,8 @@ export async function serializeChatComposerAttachment(
       });
     }
 
-    if (
-      attachment.localPath &&
-      (!attachment.file || attachment.sizeBytes > INLINE_IMAGE_ATTACHMENT_MAX_BYTES)
-    ) {
-      // 大图片如果在 renderer 里转 base64，会同时放大内存和 RPC payload。
-      // 有真实本地路径时改交给 agent 的图片读取链路，它已有 20MiB 等阈值和降级策略。
+    if (attachment.localPath) {
+      // 草稿预览所用的文件不应额外转成 base64；桌面路径与预览字节是两条独立链路。
       return {
         kind: "image",
         filename: attachment.filename,
@@ -175,7 +182,6 @@ export async function serializeChatComposerAttachment(
       filename: attachment.filename,
       mimeType,
       dataBase64,
-      ...(attachment.localPath ? { localPath: attachment.localPath } : {}),
       sizeBytes: attachment.sizeBytes,
     };
   }

@@ -1,3 +1,4 @@
+// Modified by ZCode: 归并 botsService.ts 的帮助、选项和权限展示文案（zai-org/ZCode aac47556，Apache-2.0）。
 import type { Locale } from "@zcode/shared";
 
 export type BotMessageLocale = Extract<Locale, "zh-CN" | "en-US">;
@@ -25,6 +26,9 @@ const messages = {
     bindSuccess: "绑定成功。发送 **/帮助** 查看可用命令。",
     weixinActivatedWelcome: "微信 Bot 已激活。发送 **/帮助** 查看命令，或直接描述你要做的事。",
     helpTitle: "ZCode 机器人命令：",
+    helpGroup: "@当前机器人提交需求；/answer 回答自己发起请求中的问题。",
+    selectionRemote: "[远端]",
+    selectionCurrent: "当前",
     helpHelp: "**/帮助** — 查看这份说明",
     helpBind: "**/bind <code>** — 绑定当前聊天",
     helpStatus: "**/状态** — 查看工作区、模型和任务状态",
@@ -75,6 +79,18 @@ const messages = {
     permissionHandled: "权限请求已处理。",
     permissionDenied: "已拒绝权限请求。",
     permissionSubmitted: "已提交权限响应。",
+    permissionAllowOnce: "允许",
+    permissionAllowAlways: "始终允许",
+    permissionRejectOnce: "拒绝",
+    permissionRejectAlways: "始终拒绝",
+    permissionAllowOnceDescription: "仅允许这一次",
+    permissionRejectOnceDescription: "这次先拒绝",
+    "permissionAllowAlways.command": "后续相同命令不再询问",
+    "permissionAllowAlways.file": "后续相同文件操作不再询问",
+    "permissionAllowAlways.generic": "后续相同权限请求不再询问",
+    "permissionRejectAlways.command": "后续相同命令也会直接拒绝",
+    "permissionRejectAlways.file": "后续相同文件操作也会直接拒绝",
+    "permissionRejectAlways.generic": "后续相同权限请求也会直接拒绝",
     elicitationExpired: "问答请求已过期，请在 zcode UI 中处理。",
     elicitationHandled: "问答请求已处理。",
     elicitationSubmitted: "已提交问答响应。",
@@ -158,6 +174,9 @@ const messages = {
     weixinActivatedWelcome:
       "Weixin bot is active. Send **/help** to see commands, or describe what you want to do.",
     helpTitle: "ZCode bot commands:",
+    helpGroup: "Mention this bot to submit a request. /answer answers your active question.",
+    selectionRemote: "[Remote]",
+    selectionCurrent: "current",
     helpHelp: "**/help** — Show this guide",
     helpBind: "**/bind <code>** — Bind this chat",
     helpStatus: "**/status** — Show workspace, model, and task status",
@@ -208,6 +227,18 @@ const messages = {
     permissionHandled: "Permission request has already been handled.",
     permissionDenied: "Permission request denied.",
     permissionSubmitted: "Permission response submitted.",
+    permissionAllowOnce: "Allow",
+    permissionAllowAlways: "Always Allow",
+    permissionRejectOnce: "Deny",
+    permissionRejectAlways: "Always Deny",
+    permissionAllowOnceDescription: "Allow this time only",
+    permissionRejectOnceDescription: "Reject this time",
+    "permissionAllowAlways.command": "Do not ask again for the same command",
+    "permissionAllowAlways.file": "Do not ask again for the same file operation",
+    "permissionAllowAlways.generic": "Do not ask again for the same permission request",
+    "permissionRejectAlways.command": "Always reject the same command",
+    "permissionRejectAlways.file": "Always reject the same file operation",
+    "permissionRejectAlways.generic": "Always reject the same permission request",
     elicitationExpired: "This question request has expired. Please handle it in the zcode UI.",
     elicitationHandled: "Question request has already been handled.",
     elicitationSubmitted: "Question response submitted.",
@@ -288,9 +319,10 @@ export function normalizeBotMessageLocale(locale: Locale | undefined): BotMessag
 export function formatBotMessage(
   locale: Locale | undefined,
   id: BotMessageId,
-  values: MessageValues = {},
+  values?: MessageValues,
 ): string {
   let message: string = messages[normalizeBotMessageLocale(locale)][id];
+  if (values === undefined) return message;
   for (const [key, value] of Object.entries(values)) {
     message = message.replaceAll(`{${key}}`, String(value ?? ""));
   }

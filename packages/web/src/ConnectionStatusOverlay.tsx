@@ -1,25 +1,9 @@
 import { useEffect, useState } from "react";
 import { buildUnauthorizedMessage } from "./authProbe.js";
 
-/**
- * 运行期连接状态覆盖层（仅网页端使用）。
- *
- * 三种真实状态，绝不混说：
- * - reconnecting：连接断了正在退避重连（网络层问题）；
- * - failed：自动重连预算用尽，给手动重试；
- * - unauthorized：服务在运行、但拒绝我们（401/403）—— 这是授权问题，不再显示
- *   「正在重连（第 N 次）」，而是给出「怎么拿到带 token 的链接」的可照做文案，且不自动重试
- *   （401 不会自愈）。文案与启动期未授权屏共用 authProbe.buildUnauthorizedMessage。
- *
- * 文案按 navigator.language 二选一，沿用 web 入口既有做法（WebBootstrapErrorScreen），
- * 以避免为此改动 packages/ui 的 i18n 资源。
- */
-export type ConnectionOverlayPhase =
-  | "connecting"
-  | "connected"
-  | "reconnecting"
-  | "failed"
-  | "unauthorized";
+import type { ConnectionPhase } from "./connectionRecovery.js";
+
+export type ConnectionOverlayPhase = ConnectionPhase | "unauthorized";
 
 export function ConnectionStatusOverlay({
   phase,
@@ -41,36 +25,40 @@ export function ConnectionStatusOverlay({
 
   const unauthorized = phase === "unauthorized";
   const failed = phase === "failed";
+  const disconnected = phase === "disconnected";
   const title = unauthorized
     ? isChinese
       ? "未授权：这台服务器需要访问令牌"
       : "Unauthorized: this server requires an access token"
-    : failed
+    : disconnected
       ? isChinese
-        ? "无法连接服务器"
-        : "Cannot reach the server"
-      : isChinese
-        ? "连接已中断，正在重连"
-        : "Connection lost, reconnecting";
+        ? "远控面板已断开此连接"
+        : "Disconnected by the remote control panel"
+      : failed
+        ? isChinese
+          ? "无法连接服务器"
+          : "Cannot reach the server"
+        : isChinese
+          ? "连接已中断，正在重连"
+          : "Connection lost, reconnecting";
   const detail = unauthorized
     ? buildUnauthorizedMessage(isChinese, globalThis.location?.origin ?? "")
-    : failed
+    : disconnected
       ? isChinese
-        ? "自动重连已停止。请确认服务仍在运行，然后重试。"
-        : "Automatic reconnection stopped. Check that the server is still running, then retry."
-      : isChinese
-        ? "正在尝试第 " + (attempt + 1) + " 次。恢复后本页会自动继续，无需刷新。"
-        : "Attempt " +
-          (attempt + 1) +
-          " in progress. This page resumes automatically once the connection is back.";
+        ? "自动重连已停止。"
+        : "Automatic reconnection has stopped."
+      : failed
+        ? isChinese
+          ? "自动重连已停止。请确认服务仍在运行，然后重试。"
+          : "Automatic reconnection stopped. Check that the server is still running, then retry."
+        : isChinese
+          ? "正在尝试第 " + (attempt + 1) + " 次。恢复后本页会自动继续，无需刷新。"
+          : "Attempt " +
+            (attempt + 1) +
+            " in progress. This page resumes automatically once the connection is back.";
 
   return (
-    // 覆盖层承担两点职责（缺一就会变成「看起来可用、点了没反应」）：
-    // 1) 状态条本身：断线/失败/未授权三种真实状态，文案不混说；
-    // 2) 阻断指针：整层铺满视口（半透明底 + 不透明状态条），让被覆盖的应用确实不可交互。
-    //    旧实现只有 56px 的顶部条：应用头部按钮（y=14..42）被它盖住点不到，而其余区域
-    //    照旧可点却是死交互 —— 手机用户会以为是自己点错（task-22 审计 §2.5 实测）。
-    // 未授权态「不渲染应用内容」由 WebAppRoot 的 session && !unauthorized 保证，与本层无关。
+    // 断线时覆盖整个视口，避免用户操作仍在屏幕上的失效工作台。
     <div
       data-testid="web-connection-overlay"
       data-connection-phase={phase}
@@ -115,7 +103,7 @@ export function ConnectionStatusOverlay({
         />
         <span style={{ fontWeight: 500 }}>{title}</span>
         <span style={{ opacity: 0.85 }}>{detail}</span>
-        {unauthorized || failed ? (
+        {unauthorized || failed || disconnected ? (
           <button
             type="button"
             data-testid="web-connection-retry"
@@ -131,7 +119,7 @@ export function ConnectionStatusOverlay({
               cursor: "pointer",
             }}
           >
-            {isChinese ? "重试" : "Retry"}
+            {disconnected ? (isChinese ? "重新连接" : "Reconnect") : isChinese ? "重试" : "Retry"}
           </button>
         ) : null}
       </div>

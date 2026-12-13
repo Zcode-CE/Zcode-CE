@@ -14,10 +14,8 @@ import { toast } from "@/components/ui/toast.js";
 import { getVisibleTaskMetas, useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { buildTaskEntityKey, buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
 import {
+  beginTaskRead,
   markTaskQueryCacheScopesStale,
-  reconcileTaskQueryCacheUnread,
-  rollbackTaskQueryCacheUnread,
-  setTaskQueryCacheUnreadOverlay,
   useTaskQueryCacheStore,
 } from "@/store/taskQueryCacheStore.js";
 import { taskNavigationTargetExists } from "@/lib/taskNavigationTarget.js";
@@ -144,14 +142,7 @@ export function useWorkspaceTaskNavigation({
       );
 
       if (shouldClearUnread) {
-        // unread 之前只在 useTaskRestore 的 resumeTask 后持久化清除。
-        // 当用户再次点击当前 task 时，不会重新走 restore，磁盘里的 unreadAt 就会残留，
-        // 表现成“已经点开看过了，但重启 app 后又回到未读”。
-        // 这里把显式选择 task 也视为已读入口，保证同一条 task 重复进入时也能清掉持久化未读状态。
-        // v4 任务行已由 query cache 渲染，只更新旧 Zustand unread map
-        // 不会让蓝点重渲染。先对精确 entity key 加字段级 overlay，服务端回包
-        // 后再 reconcile；期间的旧 membership 刷新也不能把蓝点写回来。
-        setTaskQueryCacheUnreadOverlay(targetTask, undefined);
+        // 只有精确路由可用才能开始已读事务，离线不能把未读临时改成已读。
         const targetServices = resolvedRemoteSessionId
           ? (getRemoteWorkspaceSession(resolvedRemoteSessionId)?.services ?? null)
           : isRemoteWorkspace
@@ -160,30 +151,30 @@ export function useWorkspaceTaskNavigation({
         if (!targetServices) {
           // 远程 workspace 断开时不能按相同 workspacePath 回退到
           // 其他 remote session 或本地 base services，否则会把另一个工作区的未读状态清掉。
-          rollbackTaskQueryCacheUnread(targetTask, previousUnreadAt);
           logger.warn(
             `[App] 选择 task 时跳过未读持久化，远程 workspace 未连接 workspace=${targetWorkspacePath} taskId=${taskId}`,
           );
         } else {
-          void targetServices.zcodeTaskService
-            .setTaskUnread({
-              ...targetTask,
-              unread: false,
-              expectedUnreadAt,
-            })
-            .then((meta) => {
-              reconcileTaskQueryCacheUnread(targetTask, meta.unreadAt);
-              bumpTaskListMembershipVersion();
-            })
-            .catch((error: unknown) => {
-              rollbackTaskQueryCacheUnread(targetTask, previousUnreadAt);
-              markTaskQueryCacheScopesStale([targetTask]);
-              bumpTaskListMembershipVersion();
-              logger.warn(
-                `[App] 选择 task 时清除未读状态失败 workspace=${targetWorkspacePath} taskId=${taskId}:`,
-                error instanceof Error ? error.message : String(error),
-              );
-            });
+          const finishRead = beginTaskRead(targetTask, expectedUnreadAt);
+          if (finishRead) {
+            void targetServices.zcodeTaskService
+              .setTaskUnread({ ...targetTask, unread: false, expectedUnreadAt })
+              .then((meta) => {
+                // CAS 未命中时服务返回当前版本，不能误清新消息。
+                finishRead(meta.unreadAt);
+              })
+              .catch((error: unknown) => {
+                finishRead(previousUnreadAt ?? expectedUnreadAt);
+                logger.warn(
+                  `[App] 选择 task 时清除未读状态失败 workspace=${targetWorkspacePath} taskId=${taskId}:`,
+                  error instanceof Error ? error.message : String(error),
+                );
+              })
+              .finally(() => {
+                markTaskQueryCacheScopesStale([targetTask]);
+                bumpTaskListMembershipVersion();
+              });
+          }
         }
       }
 
@@ -295,7 +286,11 @@ export function useWorkspaceTaskNavigation({
       }
 
       // 目标 task 已被删除，从历史中清理并继续尝试
-      removeTaskFromNavHistory(currentEntry.taskId);
+      removeTaskFromNavHistory(
+        currentEntry.workspacePath,
+        currentEntry.taskId,
+        currentEntry.workspaceIdentity,
+      );
       entry = taskNavGoBack();
     }
 
@@ -380,7 +375,11 @@ export function useWorkspaceTaskNavigation({
         return;
       }
 
-      removeTaskFromNavHistory(currentEntry.taskId);
+      removeTaskFromNavHistory(
+        currentEntry.workspacePath,
+        currentEntry.taskId,
+        currentEntry.workspaceIdentity,
+      );
       entry = taskNavGoForward();
     }
 

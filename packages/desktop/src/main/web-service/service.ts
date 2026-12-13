@@ -1,12 +1,15 @@
+import { isIPv4 } from "node:net";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { dirname } from "node:path";
+import type { WebServiceConnectionInfoPayload } from "@zcode/shared";
 import {
   ensureWebServiceDir,
   readWebServiceState,
   removeWebServiceState,
   writeWebServiceState,
 } from "./state.js";
-import { buildWebServiceUrl, probeWebService, type WebServiceProbeResult } from "./probe.js";
-import { ensureWebServiceToken } from "./token.js";
+import { buildWebServiceUrl, type WebServiceProbeResult } from "./probe.js";
+import { ensureWebServiceToken, readWebServiceToken } from "./token.js";
 
 /**
  * 本地 Web 服务的编排层（契约 §1/§3/§6）。
@@ -79,6 +82,10 @@ export interface WebServiceChildHandle {
   onExit: (listener: (code: number | null, signal: NodeJS.Signals | null) => void) => void;
 }
 
+type NetworkAddresses = NodeJS.Dict<
+  Pick<NetworkInterfaceInfo, "address" | "family" | "internal">[]
+>;
+
 export interface WebServiceControllerDeps {
   statePath: string;
   tokenPath: string;
@@ -96,6 +103,7 @@ export interface WebServiceControllerDeps {
     env: Record<string, string>;
   }) => WebServiceChildHandle;
   probe: () => Promise<WebServiceProbeResult>;
+  networkInterfaces?: () => NetworkAddresses;
   /** 选一个空闲端口；`preferred` 可用时应当原样返回它。 */
   pickFreePort: (preferred: number) => Promise<number>;
   /**
@@ -128,17 +136,34 @@ export interface WebServiceController {
   status: () => Promise<WebServiceStatus>;
   start: (options?: { scope?: "loopback" | "lan"; port?: number }) => Promise<WebServiceStatus>;
   stop: () => Promise<WebServiceStatus>;
-  connectionInfo: () => Promise<{ url: string; linkWithToken: string } | null>;
+  connectionInfo: () => Promise<WebServiceConnectionInfoPayload | null>;
 }
 
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
   return (
-    normalized === "127.0.0.1" ||
+    (normalized.startsWith("127.") && isIPv4(normalized)) ||
     normalized === "::1" ||
     normalized === "[::1]" ||
     normalized === "localhost"
   );
+}
+
+/** 通配监听不代表公网地址适合派发。优先普通网卡，保留私网虚拟网卡供用户选择。 */
+function privateAddresses(host: string, interfaces: NetworkAddresses): string[] {
+  const preferred = new Set<string>();
+  const virtual = new Set<string>();
+  const wildcard = host === "0.0.0.0" || host === "::" || host === "[::]";
+  for (const [name, entries] of Object.entries(interfaces)) {
+    const secondary = /^(docker|br-|veth|virbr|vmnet|vboxnet|utun|tun|tap|vEthernet)/i.test(name);
+    for (const { address, family, internal } of entries ?? []) {
+      if (internal || family !== "IPv4" || (!wildcard && address !== host)) continue;
+      if (!isIPv4(address) || !/^(10|172\.(1[6-9]|2\d|3[01])|192\.168)\./.test(address)) continue;
+      (secondary ? virtual : preferred).add(address);
+    }
+  }
+  for (const address of virtual) preferred.add(address);
+  return [...preferred];
 }
 
 function statusFromProbe(probe: WebServiceProbeResult): WebServiceStatus {
@@ -273,7 +298,7 @@ export function createWebServiceController(deps: WebServiceControllerDeps): WebS
       ZCODE_SERVER_AUTH_TOKENS_FILE: deps.tokenPath,
       ...(deps.staticRoot ? { ZCODE_WEB_STATIC_ROOT: deps.staticRoot } : {}),
       ...(deps.workspacePath ? { ZCODE_SERVER_WORKSPACE: deps.workspacePath } : {}),
-      ...(deps.childEnv ?? {}),
+      ...deps.childEnv,
     };
 
     let child: WebServiceChildHandle;
@@ -364,13 +389,23 @@ export function createWebServiceController(deps: WebServiceControllerDeps): WebS
     return { state: "stopped", adopted: false, loopback: isLoopbackHost(record.host) };
   };
 
-  const connectionInfo = async (): Promise<{ url: string; linkWithToken: string } | null> => {
+  const connectionInfo = async (): Promise<WebServiceConnectionInfoPayload | null> => {
     const current = await status();
-    if (current.state !== "running" || !current.host || !current.port) return null;
-    const token = await ensureWebServiceToken(deps.tokenPath);
-    const url = buildWebServiceUrl(current.host, current.port);
-    // 令牌**只**经这条通道交给渲染进程（契约 §5 约定）；status 与日志里都不出现它。
-    return { url, linkWithToken: `${url}/?token=${encodeURIComponent(token)}` };
+    const { host, port } = current;
+    if (current.state !== "running" || !host || !port) return null;
+    // 读面不能生成令牌：文件被移走时新令牌未被服务加载，派发出去也无法登录。
+    const token = await readWebServiceToken(deps.tokenPath);
+    if (!token) return null;
+    const [first, ...others] = current.loopback
+      ? [host]
+      : privateAddresses(host, (deps.networkInterfaces ?? networkInterfaces)());
+    if (!first) return null;
+    const query = `/?token=${encodeURIComponent(token)}`;
+    const link = (address: string) => {
+      const url = buildWebServiceUrl(address, port);
+      return { url, linkWithToken: url + query };
+    };
+    return others.length ? { ...link(first), alternatives: others.map(link) } : link(first);
   };
 
   return { status, start, stop, connectionInfo };

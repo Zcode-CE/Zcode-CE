@@ -3,6 +3,7 @@ import {
   captureCredentialGeneration,
   createSystemCredentialCipher,
   deleteUnreadableCredentialValues,
+  loadManyCredentialValues,
   mutateCredentialRecordLocked,
   readCredentialRecordWithMigration,
   recoverUnreadableCredentialValue,
@@ -10,6 +11,8 @@ import {
   type CredentialCipher,
   type CredentialRecordTarget,
   type DeleteUnreadableCredentialOptions,
+  type UnreadableCredential,
+  type UpdateCredentialValuesOptions,
 } from "@zcode/shared/credential-security";
 import {
   readRawCredentialRecord,
@@ -47,12 +50,7 @@ export interface SharedZCodeCredentialStoreOptions extends SharedZCodeCredential
 export type SharedDeleteUnreadableOptions = DeleteUnreadableCredentialOptions;
 
 /** updateMany 的整组 CAS 选项（与 Host 侧 UpdateManyOptions 同义，SPEC §7.1）。 */
-export interface SharedCredentialUpdateOptions {
-  /** 整组期望值（明文；null = 必须不存在）。任一键不等就一个都不写。 */
-  expected?: Readonly<Record<string, string | null>>;
-  /** 锁内复核调用方前提；抛错即放弃提交且不写盘。 */
-  assertCurrent?: () => void;
-}
+export type SharedCredentialUpdateOptions = UpdateCredentialValuesOptions;
 
 export interface SharedZCodeCredentialStore {
   readonly filePath: string;
@@ -76,7 +74,10 @@ export interface SharedZCodeCredentialStore {
     options?: SharedDeleteUnreadableOptions,
   ): Promise<boolean>;
   load(key: string): Promise<string | null>;
-  loadMany(keys: readonly string[]): Promise<Record<string, string | null>>;
+  loadMany(
+    keys: readonly string[],
+    unreadable?: Map<string, UnreadableCredential>,
+  ): Promise<Record<string, string | null>>;
   onDidChange?(listener: () => void | Promise<void>): () => void;
   /** 读取并修复单个不可读键；assertCurrent 在锁内复核调用方前提，抛错即不写盘。 */
   recoverUnreadable(key: string, assertCurrent: () => void): Promise<string | null>;
@@ -274,17 +275,11 @@ export function createSharedZCodeCredentialStore(
       return await cipher.decrypt(rawValue);
     },
 
-    async loadMany(keys: readonly string[]): Promise<Record<string, string | null>> {
-      const validatedKeys = keys.map(validateCredentialKey);
-      const rawCredentials = await readCredentialRecordWithMigration(recordTarget);
-      return Object.fromEntries(
-        await Promise.all(
-          validatedKeys.map(async (key) => {
-            const rawValue = rawCredentials[key];
-            return [key, rawValue === undefined ? null : await cipher.decrypt(rawValue)] as const;
-          }),
-        ),
-      );
+    async loadMany(
+      keys: readonly string[],
+      unreadable?: Map<string, UnreadableCredential>,
+    ): Promise<Record<string, string | null>> {
+      return loadManyCredentialValues(recordTarget, keys.map(validateCredentialKey), unreadable);
     },
 
     onDidChange(listener: () => void | Promise<void>): () => void {
@@ -376,9 +371,9 @@ export function createSharedZCodeCredentialStore(
     ): Promise<boolean> {
       const validatedChanges = validateCredentialChanges(changes);
       const committed = await updateCredentialValuesMany(recordTarget, validatedChanges, {
+        ...options,
         expected:
           options.expected === undefined ? undefined : validateCredentialChanges(options.expected),
-        assertCurrent: options.assertCurrent,
       });
       if (committed && Object.keys(validatedChanges).length > 0) {
         await notifyChangeListeners();

@@ -1,3 +1,4 @@
+// Modified by ZCode: 自上游 zai-org/ZCode 82a618d4（Apache-2.0）移植长描述技能支持，复用共享扫描策略。
 /* eslint-disable max-lines -- skill 发现 + 校验 + 状态 + 通用目录管理在同一服务里聚合，分层后跳转成本更高 */
 import { access, appendFile, cp, mkdir, realpath, rm, readFile, readdir } from "node:fs/promises";
 import { existsSync, type Dirent } from "node:fs";
@@ -15,7 +16,9 @@ import type {
   SkillsListResult,
   SkillsCapability,
 } from "@zcode/shared";
-import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS } from "@zcode/shared";
+import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS, getSkillDescriptionTruncation } from "@zcode/shared";
+import { readSkillFile, resolveSkillWorkspace } from "@zcode/shared/skill-path-policy";
+import { resolveSettingsSkillSources } from "./skillSources.js";
 import type { ISkillsService } from "./skills.js";
 import { SKILL_FILE_NAME, walkSkillMarkdownPaths } from "./skillDiscoveryWalk.js";
 import { readInstalledPluginRoots } from "#src/plugins/installedPluginRoots.js";
@@ -41,7 +44,6 @@ const SKILL_META_FILE_NAME = "_meta.json";
 const SKILL_SETTINGS_DIR = join(resolveUserHomeDir(), ".zcode", "v2");
 const SKILL_CLI_SETTINGS_DIR = join(resolveUserHomeDir(), ".zcode", "cli");
 const SKILL_CLI_CONFIG_FILE = join(SKILL_CLI_SETTINGS_DIR, "config.json");
-const GIT_MARKER = ".git";
 const HOME_PREFIX = "~/";
 const ZCODE_OFFICIAL_PLUGIN_MARKETPLACE = "zcode-plugins-official";
 const ZCODE_INLINE_PLUGIN_MARKETPLACE = "inline";
@@ -49,8 +51,6 @@ const ZCODE_PLUGIN_MANIFEST_PATH = join(".zcode-plugin", "plugin.json");
 const CLAUDE_PLUGIN_MANIFEST_PATH = join(".claude-plugin", "plugin.json");
 const CODEX_PLUGIN_MANIFEST_PATH = join(".codex-plugin", "plugin.json");
 
-/** 对齐 apps/zcode-cli/packages/adapters/src/skills/index.ts:19 */
-const MAX_DESCRIPTION_LENGTH = 1024;
 function resolveUserHomeDir() {
   const envHome = process.env.HOME?.trim() || process.env.USERPROFILE?.trim();
   return envHome && envHome.length > 0 ? envHome : homedir();
@@ -65,7 +65,7 @@ function getWorkspaceZcodeSkillRoot(workspacePath: string): string {
   return join(workspacePath, ".zcode", "skills");
 }
 
-/** 兼容目录: workspace 级 `.agents/skills`, 仅在同层 `.zcode/skills` 没读到技能时 fallback。 */
+/** 兼容目录: workspace 级 `.agents/skills`。 */
 function getWorkspaceAgentsSkillRoot(workspacePath: string): string {
   return join(workspacePath, ".agents", "skills");
 }
@@ -78,146 +78,6 @@ function getUserZcodeSkillRoot(): string {
 /** 兼容目录: 用户级 `~/.agents/skills`。 */
 function getUserAgentsSkillRoot(): string {
   return join(resolveUserHomeDir(), ".agents", "skills");
-}
-
-function normalizeSkillNameKey(name: string): string {
-  return name.trim().toLowerCase();
-}
-
-async function readSkillNameKey(skillPath: string): Promise<string> {
-  const fallbackName = basename(dirname(skillPath));
-  try {
-    const parsed = readFrontmatter(await readFile(skillPath, "utf-8"));
-    const rawName = parsed.hasFrontmatter ? parsed.name.trim() : fallbackName;
-    return normalizeSkillNameKey(rawName || fallbackName);
-  } catch {
-    return normalizeSkillNameKey(fallbackName);
-  }
-}
-
-async function collectSkillNameKeysInRoot(rootPath: string): Promise<Set<string>> {
-  const nameKeys = new Set<string>();
-  if (!(await exists(rootPath))) {
-    return nameKeys;
-  }
-  const diagnostics: SkillDiagnostic[] = [];
-  for (const skillPath of await collectSkillMarkdownPaths(rootPath, diagnostics)) {
-    nameKeys.add(await readSkillNameKey(skillPath));
-  }
-  return nameKeys;
-}
-
-async function isUserAgentsSkillCoveredByZcode(params: {
-  skillPath: string;
-  rootPath: string;
-  userZcodeSkillNameKeys: Set<string>;
-}): Promise<boolean> {
-  const { skillPath, rootPath, userZcodeSkillNameKeys } = params;
-  if (rootPath !== getUserAgentsSkillRoot()) {
-    return false;
-  }
-  if (await exists(join(getUserZcodeSkillRoot(), basename(dirname(skillPath)), SKILL_FILE_NAME))) {
-    return true;
-  }
-  return userZcodeSkillNameKeys.has(await readSkillNameKey(skillPath));
-}
-
-/**
- * 从 workspacePath 向上走到 worktree 根（含 .git 标记），把每一层的
- * `.zcode/skills` 与 `.agents/skills` 都收集起来。
- * 对齐 apps/zcode-cli/packages/adapters/src/skills/roots.ts:60-72。
- * 找不到 .git 时退回 workspacePath 自身。
- */
-async function resolveAncestorWorkspaceRoots(workspacePath: string): Promise<string[]> {
-  const worktreeRoot = await findWorktreeRoot(workspacePath);
-  const baseDirectories: string[] = [];
-  if (!worktreeRoot) {
-    baseDirectories.push(workspacePath);
-  } else {
-    let current = workspacePath;
-    while (true) {
-      baseDirectories.push(current);
-      if (current === worktreeRoot || current === dirname(current)) {
-        break;
-      }
-      current = dirname(current);
-    }
-  }
-  const roots: string[] = [];
-  for (const dir of baseDirectories) {
-    // Agent runtime 会合并扫描两个 workspace skill 根。UI 之前把 `.agents`
-    // 当成 `.zcode` 的 fallback，导致同层 `.zcode` 只要有一个技能，`/`、`$` 和设置页
-    // 就会整根漏掉 `.agents` 技能，形成“模型可执行但 UI 无法引用”的发现语义分裂。
-    roots.push(getWorkspaceZcodeSkillRoot(dir));
-    roots.push(getWorkspaceAgentsSkillRoot(dir));
-  }
-  return roots;
-}
-
-async function findWorktreeRoot(workingDirectory: string): Promise<string | null> {
-  let current = workingDirectory;
-  while (true) {
-    if (await exists(join(current, GIT_MARKER))) return current;
-    const parent = dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-}
-
-function dedupeRoots(paths: string[]): string[] {
-  const roots = new Set<string>();
-  for (const path of paths) {
-    roots.add(path);
-  }
-  return [...roots];
-}
-
-function normalizeScanRootPath(path: string): string {
-  return path.replaceAll("\\", "/").replace(/\/+$/, "");
-}
-
-/**
- * 去掉会被「已存在」的更深层扫描根完全覆盖的祖先目录。
- * 同一目录被不同路径形式扫到时，同一 SKILL.md 会因路径字符串不同重复出现。
- * 若子目录尚不存在，仍保留父目录以兼容非标准布局。
- */
-async function filterNestedScanRoots(paths: string[]): Promise<string[]> {
-  const existing = new Set<string>();
-  for (const path of paths) {
-    if (await exists(path)) {
-      existing.add(normalizeScanRootPath(path));
-    }
-  }
-  const normalized = paths.map((path) => normalizeScanRootPath(path));
-  return paths.filter((path, index) => {
-    const current = normalized[index] ?? normalizeScanRootPath(path);
-    if (!existing.has(current)) {
-      return true;
-    }
-    return !normalized.some((other, otherIndex) => {
-      if (otherIndex === index || !existing.has(other)) {
-        return false;
-      }
-      return other.startsWith(`${current}/`);
-    });
-  });
-}
-
-async function dedupeScanRootsByRealpath(paths: string[]): Promise<string[]> {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const path of await filterNestedScanRoots(paths)) {
-    let canonical = normalizeScanRootPath(path);
-    if (await exists(path)) {
-      canonical = normalizeScanRootPath(await realpath(path).catch(() => path));
-    }
-    if (seen.has(canonical)) {
-      continue;
-    }
-    seen.add(canonical);
-    result.push(path);
-  }
-  return result;
 }
 
 function hashStableIdPart(value: string): string {
@@ -476,14 +336,15 @@ function readFrontmatterString(value: unknown): string {
   return String(value);
 }
 
-async function readSkillMetadata(skillPath: string): Promise<SkillMetadata | undefined> {
+async function readSkillMetadata(
+  skillPath: string,
+  root: SkillRootDescriptor,
+): Promise<SkillMetadata | undefined> {
   const metaPath = join(dirname(skillPath), SKILL_META_FILE_NAME);
-  const raw = await readFile(metaPath, "utf-8").catch(() => null);
-  if (!raw) {
-    return undefined;
-  }
   try {
-    const parsed = JSON.parse(raw) as unknown;
+    const file = await readSkillFile(metaPath, { path: root.rootPath, boundary: root.boundary });
+    if (!file) return undefined;
+    const parsed = JSON.parse(file.bytes.toString("utf8")) as unknown;
     if (!isObjectRecord(parsed)) {
       return undefined;
     }
@@ -520,68 +381,36 @@ function normalizeSkillConfigPath(path: string): string {
   return path.replaceAll("\\", "/");
 }
 
-// 只用于列表展示：config.json 损坏时按空配置展示技能，不影响浏览。写入走 writeSkillEnabledMap。
-async function readCliConfigFile(): Promise<Record<string, unknown>> {
-  try {
-    const raw = await readFile(SKILL_CLI_CONFIG_FILE, "utf-8");
-    const parsed = JSON.parse(raw) as unknown;
-    return isObjectRecord(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readSkillEnabledMapFromConfig(config: Record<string, unknown>): Record<string, boolean> {
-  const skillsConfig = isObjectRecord(config.skills) ? config.skills : {};
-  const result: Record<string, boolean> = {};
-  for (const [path, value] of Object.entries(skillsConfig)) {
-    if (isObjectRecord(value) && typeof value.enable === "boolean") {
-      result[normalizeSkillConfigPath(path)] = value.enable;
-    }
-  }
-  return result;
-}
-
-async function readSkillEnabledMap(): Promise<Record<string, boolean>> {
-  return readSkillEnabledMapFromConfig(await readCliConfigFile());
-}
-
-/**
- * 根因：旧实现写入前用 readCliConfigFile 读取，读失败或 JSON 损坏时返回空对象，再用 writeFile
- * 整文件写回，config.json 里的 MCP 服务器、plugin.dirs 等其他配置会被冲掉；writeFile 也不是原子写。
- * 修法：改用 updateJsonObjectFile——文件损坏时报错不写，写前重读，只改 skills 字段，原子替换。
- */
-async function writeSkillEnabledMap(next: Record<string, boolean>): Promise<void> {
-  await updateJsonObjectFile(SKILL_CLI_CONFIG_FILE, (current) => {
-    const config = { ...current };
-    const skillsConfig = isObjectRecord(config.skills) ? { ...config.skills } : {};
-    for (const [path, enable] of Object.entries(next).sort(([left], [right]) =>
-      left.localeCompare(right),
-    )) {
-      // 技能开关之前分散在 workspace/provider/context 状态文件，导致同一技能在不同入口表现不一致。
-      // 现在只按 SKILL.md 路径写入 CLI config 的 skills 字段，避免额外迁移或旧文件副作用。
-      const normalizedPath = normalizeSkillConfigPath(path);
-      if (enable) {
-        // 开启态是默认值，不应落盘成 `{ enable: true }`；删除 override 才能跟随插件/默认配置变化。
-        delete skillsConfig[normalizedPath];
-      } else {
-        skillsConfig[normalizedPath] = { enable };
+/** 原子修改目标开关，不能把项目禁用、全局禁用或整张旧表写回用户层。 */
+async function writeSkillEnabled(skill: SkillSummary, enabled: boolean): Promise<void> {
+  await updateJsonObjectFile(SKILL_CLI_CONFIG_FILE, (config) => {
+    const canonical = normalizeSkillConfigPath(skill.path);
+    if (enabled) {
+      const source = normalizeSkillConfigPath(skill.sourcePath ?? skill.path);
+      for (const section of ["skill", "skills"]) {
+        const overrides = config[section];
+        if (!isObjectRecord(overrides)) continue;
+        for (const path of Object.keys(overrides)) {
+          const key = normalizeSkillConfigPath(path);
+          if (key === canonical || key === source) delete overrides[path];
+        }
+        if (!Object.keys(overrides).length) delete config[section];
       }
-    }
-    if (Object.keys(skillsConfig).length > 0) {
-      config.skills = skillsConfig;
     } else {
-      delete config.skills;
+      const skills = isObjectRecord(config.skills) ? config.skills : {};
+      skills[canonical] = { enable: false };
+      config.skills = skills;
     }
     return config;
   });
 }
 
 interface SkillRootDescriptor {
+  boundary?: string;
   scope: SkillScope;
   rootPath: string;
   pluginName?: string;
@@ -771,8 +600,10 @@ function resolvePluginSkillRoots(params: {
   return roots;
 }
 
-async function resolvePluginSkillRootDescriptors(): Promise<SkillRootDescriptor[]> {
-  const config = readPluginConfigFromConfig(await readCliConfigFile());
+async function resolvePluginSkillRootDescriptors(
+  userConfig: Record<string, unknown>,
+): Promise<SkillRootDescriptor[]> {
+  const config = readPluginConfigFromConfig(userConfig);
   if (!config.enabled) {
     return [];
   }
@@ -843,65 +674,43 @@ async function discoverSkills(params: {
   includeUserSkills: boolean;
   provider: ZCodeProvider;
 }): Promise<DiscoverResult> {
-  const workspaceRoots = dedupeRoots(await resolveAncestorWorkspaceRoots(params.workspacePath));
-  const roots: SkillRootDescriptor[] = workspaceRoots.map((rootPath) => ({
-    scope: "workspace" as const,
-    rootPath,
-  }));
-  if (params.includeUserSkills) {
-    // 用户级技能是全局资源，`.zcode/skills` 里只要存在一个技能就截断
-    // `.agents/skills` 会导致外部 Agent 的全局技能在导入后从设置页消失。
-    roots.push({
-      scope: "user" as const,
-      rootPath: getUserZcodeSkillRoot(),
-    });
-    roots.push({
-      scope: "user" as const,
-      rootPath: getUserAgentsSkillRoot(),
-    });
+  let sources;
+  try {
+    sources = await resolveSettingsSkillSources(
+      params.workspacePath,
+      resolveUserHomeDir(),
+      SKILL_CLI_CONFIG_FILE,
+      params.includeUserSkills,
+    );
+  } catch (error) {
+    return {
+      skills: [],
+      diagnostics: [
+        {
+          code: "skill_read_failed",
+          severity: "error",
+          message: error instanceof Error ? error.message : "Cannot read skill configuration",
+        },
+      ],
+    };
   }
-  roots.push(...(await resolvePluginSkillRootDescriptors()));
+  const roots: SkillRootDescriptor[] = sources.roots.map(({ scope, path, boundary }) => ({
+    scope: scope === "project" ? "workspace" : "user",
+    rootPath: path,
+    boundary,
+  }));
+  roots.push(...(await resolvePluginSkillRootDescriptors(sources.userConfig)));
 
   const diagnostics: SkillDiagnostic[] = [];
   const skills: SkillSummary[] = [];
   const seenSkillPaths = new Set<string>();
-  const userZcodeSkillNameKeys = params.includeUserSkills
-    ? await collectSkillNameKeysInRoot(getUserZcodeSkillRoot())
-    : new Set<string>();
-  const scanRootPaths = await dedupeScanRootsByRealpath(roots.map((root) => root.rootPath));
-  const rootByPath = new Map(roots.map((root) => [root.rootPath, root]));
-
-  for (const rootPath of scanRootPaths) {
-    const root = rootByPath.get(rootPath);
-    if (!root) {
-      continue;
-    }
-    if (!(await exists(root.rootPath))) {
-      continue;
-    }
-
-    const skillPaths = await collectSkillMarkdownPaths(root.rootPath, diagnostics);
+  for (const root of roots) {
+    if (!(await exists(root.rootPath))) continue;
+    const skillPaths = await collectSkillMarkdownPaths(root, diagnostics);
     for (const skillPath of skillPaths) {
-      if (
-        await isUserAgentsSkillCoveredByZcode({
-          skillPath,
-          rootPath: root.rootPath,
-          userZcodeSkillNameKeys,
-        })
-      ) {
-        continue;
-      }
-      const canonicalSkillPath = await realpath(skillPath).catch(() => skillPath);
-      if (seenSkillPaths.has(canonicalSkillPath)) {
-        continue;
-      }
-      seenSkillPaths.add(canonicalSkillPath);
-      if (!(await exists(skillPath))) {
-        continue;
-      }
-      let markdown: string;
+      let file;
       try {
-        markdown = await readFile(skillPath, "utf-8");
+        file = await readSkillFile(skillPath, { path: root.rootPath, boundary: root.boundary });
       } catch (error) {
         diagnostics.push({
           code: "skill_read_failed",
@@ -911,7 +720,10 @@ async function discoverSkills(params: {
         });
         continue;
       }
-      const parsed = readFrontmatter(markdown);
+      if (!file || seenSkillPaths.has(file.canonical)) continue;
+      const canonicalSkillPath = file.canonical;
+      seenSkillPaths.add(canonicalSkillPath);
+      const parsed = readFrontmatter(file.bytes.toString("utf8"));
       const skillFolderName = basename(dirname(skillPath));
 
       // name 校验只要求非空；大小写/下划线等是其它 skill 生态的合法显示名，不应产出噪音诊断。
@@ -929,22 +741,14 @@ async function discoverSkills(params: {
       }
 
       const description = parsed.hasFrontmatter ? parsed.description.trim() : "";
-      if (description.length > MAX_DESCRIPTION_LENGTH) {
-        diagnostics.push({
-          code: "skill_description_too_long",
-          severity: "error",
-          message: `Skill description is too long (>${MAX_DESCRIPTION_LENGTH}): ${resolvedName}`,
-          path: skillPath,
-          skillName: resolvedName,
-        });
-        continue;
-      }
+      const truncation = getSkillDescriptionTruncation(description, resolvedName, skillPath);
+      if (truncation) diagnostics.push(truncation.diagnostic);
 
       // frontmatter 扩展字段通常来自不同 skill 生态的元信息。
       // 这些字段不影响 ZCode 读取 name/description，继续报 warning 只会制造无操作价值的噪音。
 
       const body = parsed.body.trim();
-      const metadata = await readSkillMetadata(skillPath);
+      const metadata = await readSkillMetadata(skillPath, root);
       skills.push({
         id: buildSkillId({
           provider: params.provider,
@@ -953,7 +757,7 @@ async function discoverSkills(params: {
           path: canonicalSkillPath,
         }),
         name: resolvedName,
-        description,
+        description: truncation?.description ?? description,
         body,
         // SkillSummary.path 之前存的是技能目录，前端在生成 skill mention 链接时拿不到标准文件路径，
         // 最终只能得到 `[$skill](.../skill-dir)` 这种不完整引用。这里直接返回 `SKILL.md` 文件路径，
@@ -962,7 +766,10 @@ async function discoverSkills(params: {
         // 原始扫描路径（未 realpath）。软链技能删除时用它定位链接本体，避免误删目标目录。
         sourcePath: skillPath,
         scope: root.scope,
-        enabled: true,
+        enabled:
+          sources.enabled &&
+          !sources.disabledPaths.has(skillPath) &&
+          !sources.disabledPaths.has(canonicalSkillPath),
         ...(root.pluginName ? { pluginName: root.pluginName } : {}),
         ...(root.pluginId ? { pluginId: root.pluginId } : {}),
         ...(metadata ? { metadata } : {}),
@@ -970,26 +777,20 @@ async function discoverSkills(params: {
     }
   }
 
-  skills.sort((left, right) => {
-    const byName = left.name.localeCompare(right.name);
-    if (byName !== 0) {
-      return byName;
-    }
-    const byScope = left.scope.localeCompare(right.scope);
-    return byScope !== 0 ? byScope : left.path.localeCompare(right.path);
-  });
+  // 稳定排序保留同名项的根优先级，不能按 scope 字符串顺序改变实际激活项。
+  skills.sort((left, right) => left.name.localeCompare(right.name));
 
   return { skills, diagnostics };
 }
 
 async function collectSkillMarkdownPaths(
-  rootPath: string,
+  root: SkillRootDescriptor,
   diagnostics: SkillDiagnostic[],
 ): Promise<string[]> {
-  // 复用共享的有界遍历：支持分组目录，但排除 node_modules 等内容目录、限制深度、对软链按 realpath 去重，
-  // 避免 Windows junction / 巨型依赖目录把单次扫描放大到数十秒。
   const discovered = new Set<string>();
-  for await (const skillPath of walkSkillMarkdownPaths(rootPath, {
+  for await (const skillPath of walkSkillMarkdownPaths(root.rootPath, {
+    boundary: root.boundary,
+    directOnly: root.scope !== "plugin",
     onError: (path, error) => {
       diagnostics.push({
         code: "skill_scan_failed",
@@ -1012,16 +813,6 @@ function resolveCapabilities(options?: SkillsServiceOptions): SkillsCapability {
   return { userScopeAvailable: false, userScopeReason: "desktop_only" };
 }
 
-function attachEnabledState(
-  skills: SkillSummary[],
-  enabledByPath: Record<string, boolean>,
-): SkillSummary[] {
-  return skills.map((skill) => ({
-    ...skill,
-    enabled: enabledByPath[normalizeSkillConfigPath(skill.path)] ?? true,
-  }));
-}
-
 export function createSkillsService(options?: SkillsServiceOptions): ISkillsService {
   let writeQueue = Promise.resolve();
 
@@ -1039,9 +830,8 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
         includeUserSkills: capability.userScopeAvailable,
         provider,
       });
-      const enabledByPath = await readSkillEnabledMap();
       return {
-        skills: attachEnabledState(discovered, enabledByPath),
+        skills: discovered,
         capability,
         diagnostics,
       };
@@ -1068,9 +858,7 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
         if (!skill) {
           throw new Error(`Skill not found: ${params.skillId}`);
         }
-        const enabledByPath = await readSkillEnabledMap();
-        enabledByPath[normalizeSkillConfigPath(skill.path)] = params.enabled;
-        await writeSkillEnabledMap(enabledByPath);
+        await writeSkillEnabled(skill, params.enabled);
       };
 
       const queued = writeQueue.then(runUpdate, runUpdate);
@@ -1095,7 +883,7 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
         provider: params.provider,
       });
       const activatedSkills = skills.filter(
-        (skill) => skill.enabled && mentionedSkillNames.has(skill.name),
+        (skill) => skill.enabled && mentionedSkillNames.delete(skill.name),
       );
       if (activatedSkills.length === 0) {
         return { prompt: params.prompt, activatedSkillNames: [] };
@@ -1205,7 +993,11 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
 
       // 安全护栏：删除是 `rm -rf` 目录的破坏性操作，仅允许命中受控技能根。
       // 收集工作区各层级（沿 worktree 向上）的 .zcode/skills 与 .agents/skills，外加用户级两根。
-      const allowedRootCandidates = await resolveAncestorWorkspaceRoots(params.workspacePath);
+      const workspace = await resolveSkillWorkspace(params.workspacePath);
+      const allowedRootCandidates = (workspace?.directories ?? []).flatMap((dir) => [
+        getWorkspaceZcodeSkillRoot(dir),
+        getWorkspaceAgentsSkillRoot(dir),
+      ]);
       allowedRootCandidates.push(getUserZcodeSkillRoot());
       allowedRootCandidates.push(getUserAgentsSkillRoot());
 

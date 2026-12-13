@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 // ============================================================
 // 「配置」弹层的纯规则
 // ============================================================
@@ -67,7 +68,7 @@ export function isWorkflowRunConfigurable(run: WorkflowRunState | undefined): bo
 }
 
 /**
- * 默认并发 D（docs/dynamic-workflow/concurrency.md「Protocol state」）：只读 `run.concurrencyCeiling`
+ * 默认并发 D：只读 `run.concurrencyCeiling`
  * （`run-started` 随带、恒在；键名早于「默认并发」）。它是起点不是上限：步进器据它写「默认 N」、
  * 判「等于默认 = 不设自己的界」，没有上界。
  *
@@ -170,8 +171,7 @@ function isConcurrencyOnlyChange(change: WorkflowRunSettingsChange | undefined):
  * 什么都还没改 → undefined（不念后果句）：Apply 禁用，没有后果可说。原先这里按 run 状态兜一句，
  * running 就念「将停止当前运行」——可只改并发恰恰不会停，改动之前替它下结论总有一项说错。
  *
- * 例外一条：正在跑的 run 只改并发上限时，这次修订就地生效——不停这次 run、不另起一次
- * （docs/dynamic-workflow/concurrency.md）。这是原来那句「将停止当前运行」唯一会说错话的场景，
+ * 例外一条：正在跑的 run 只改并发上限时，这次修订就地生效——不停这次 run、不另起一次。这是原来那句「将停止当前运行」唯一会说错话的场景，
  * 所以只在这一格换词。`pending` 不算在内：它的引擎可能还没建起来，就地设不上就照旧退回一次
  * 真正的修订，那时原句仍然是对的。
  */

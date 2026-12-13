@@ -10,11 +10,6 @@ import {
 } from "electron";
 import type { MessagePortMain, UtilityProcess as ElectronUtilityProcess } from "electron";
 import {
-  type HostAgentProcessErrorResponse,
-  type HostAgentProcessExceptionResponse,
-  type HostAgentProcessExitedResponse,
-  type HostAgentProcessReadyResponse,
-  type HostAgentProcessSpawnedResponse,
   type HostCuaOperationStateResponse,
   type TaskRealtimeHostDeliveryKind,
   formatZCodeHostProcessName,
@@ -25,7 +20,6 @@ import {
   LAUNCH_MARKS_QUERY_KEY,
   RUNTIME_ZCODE_DEBUG,
   serializeLaunchMarks,
-  type RemoteTarget,
   type WorkspacePurpose,
   ZCODE_DESKTOP_CONTEXT_PROMPT_ENABLED_ENV,
 } from "@zcode/shared";
@@ -165,11 +159,6 @@ export function spawnHostProcess(
         runningTaskCount: number;
       },
     ) => void;
-    onAgentProcessExited?: (event: HostAgentProcessExitedResponse) => void;
-    onAgentProcessError?: (event: HostAgentProcessErrorResponse) => void;
-    onAgentProcessException?: (event: HostAgentProcessExceptionResponse) => void;
-    onAgentProcessReady?: (event: HostAgentProcessReadyResponse) => void;
-    onAgentProcessSpawned?: (event: HostAgentProcessSpawnedResponse) => void;
     onCuaOperationStateChanged?: (
       source: ElectronUtilityProcess,
       event: HostCuaOperationStateResponse,
@@ -410,36 +399,12 @@ export function spawnHostProcess(
     }
 
     if (result.data.type === HostResponseTypes.AgentProcessSpawned) {
-      registerHostAgentProcess(label, {
-        pid: result.data.pid,
-        provider: result.data.provider,
-        workspacePath: result.data.workspacePath,
-        command: result.data.command,
-        args: result.data.args,
-        startedAt: result.data.startedAt,
-      });
-      dependencies.onAgentProcessSpawned?.(result.data);
-      return;
-    }
-
-    if (result.data.type === HostResponseTypes.AgentProcessReady) {
-      dependencies.onAgentProcessReady?.(result.data);
+      registerHostAgentProcess(label, result.data);
       return;
     }
 
     if (result.data.type === HostResponseTypes.AgentProcessExited) {
       unregisterHostAgentProcess(label, result.data.pid);
-      dependencies.onAgentProcessExited?.(result.data);
-      return;
-    }
-
-    if (result.data.type === HostResponseTypes.AgentProcessError) {
-      dependencies.onAgentProcessError?.(result.data);
-      return;
-    }
-
-    if (result.data.type === HostResponseTypes.AgentProcessException) {
-      dependencies.onAgentProcessException?.(result.data);
       return;
     }
 
@@ -625,6 +590,7 @@ export function disposeHostProcessAndWait(
   options: {
     forceKillDelayMs?: number;
     waitTimeoutMs?: number;
+    requireCleanExit?: boolean;
   } = {},
 ): Promise<void> {
   // Electron UtilityProcess 不是 Node ChildProcess，没有 exitCode 字段。
@@ -636,37 +602,39 @@ export function disposeHostProcessAndWait(
 
   const waitTimeoutMs = Math.max(options.waitTimeoutMs ?? 0, 0);
 
-  return new Promise((resolve) => {
-    let settled = false;
-    let waitTimeout: ReturnType<typeof setTimeout> | null = null;
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  let settled = false;
+  let waitTimeout: NodeJS.Timeout | null = null;
 
-    const settle = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (waitTimeout) {
-        clearTimeout(waitTimeout);
-        waitTimeout = null;
-      }
-      resolve();
-    };
-
-    child.once("exit", () => {
-      exitedHostProcesses.add(child);
-      settle();
-    });
-
-    if (waitTimeoutMs > 0) {
-      waitTimeout = setTimeout(() => {
-        logger.warn(
-          `[disposeHostProcessAndWait] host process exit wait timed out (${label}), pid=${child.pid ?? "unknown"}`,
-        );
-        settle();
-      }, waitTimeoutMs);
-      waitTimeout.unref?.();
+  const settle = (code?: number) => {
+    if (settled) {
+      return;
     }
+    settled = true;
+    if (waitTimeout) {
+      clearTimeout(waitTimeout);
+      waitTimeout = null;
+    }
+    // 普通退出允许超时放行；复制或删除正在写入的数据库则必须有正常退出证明。
+    if (options.requireCleanExit && code !== 0) reject(new Error("Host did not exit cleanly"));
+    else resolve();
+  };
 
-    disposeHostProcess(child, label, disposingHostProcessTimers, logger, options.forceKillDelayMs);
+  child.once("exit", (code) => {
+    exitedHostProcesses.add(child);
+    settle(code);
   });
+
+  if (waitTimeoutMs > 0) {
+    waitTimeout = setTimeout(() => {
+      logger.warn(
+        `[disposeHostProcessAndWait] host process exit wait timed out (${label}), pid=${child.pid ?? "unknown"}`,
+      );
+      settle();
+    }, waitTimeoutMs);
+    waitTimeout.unref?.();
+  }
+
+  disposeHostProcess(child, label, disposingHostProcessTimers, logger, options.forceKillDelayMs);
+  return promise;
 }

@@ -1,5 +1,6 @@
 import { formatLogPrefix } from "@zcode/shared";
 import type { IRemoteBackend, StdioStream } from "../backend.js";
+import { SSHAuthenticationError } from "../sshAuth.js";
 import type { DaemonProbeOutcome, DaemonReadyStatus, DaemonStatusSnapshot } from "./types.js";
 
 /** 一次 `status --json` 的预算：远端 shell 起一次进程通常 < 1s；超时按不可用处理。 */
@@ -164,6 +165,7 @@ export async function probeDaemonServer(
     env?: Record<string, string | undefined>;
     homeDir?: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<DaemonProbeOutcome> {
   const log = (...args: unknown[]) =>
@@ -182,11 +184,17 @@ export async function probeDaemonServer(
   });
   const failures: string[] = [];
   for (const bin of candidates) {
+    // SSH 认证期间取消后，不能用下一候选再次拿旧凭据建连。
+    options.signal?.throwIfAborted();
     const command = `${quoteRemotePath(bin)} status --json`;
     let result: { stdout: string; stderr: string; code: number };
     try {
       result = await runRemoteCommand(backend, command, options.timeoutMs);
     } catch (error) {
+      // 取消和认证失败都发生在命令执行之前，不是路径缺失。继续试探既会重复
+      // 提交凭据，也会把私有安装路径拼进登录错误和回退日志。
+      options.signal?.throwIfAborted();
+      if (error instanceof SSHAuthenticationError) throw error;
       failures.push(`${bin}: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }

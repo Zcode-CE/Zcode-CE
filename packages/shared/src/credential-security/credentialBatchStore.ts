@@ -1,6 +1,7 @@
 import { withFileLock } from "../node/privateFilePersistence.js";
 import { isCredentialDecryptError } from "../oauth.js";
 import type { CredentialCipher } from "./contract.js";
+import { decryptError, digest } from "./cipherPrimitives.js";
 import { writeCredentialRecordLocked } from "./credentialFileState.js";
 import { assertCredentialGeneration } from "./credentialGeneration.js";
 import {
@@ -34,6 +35,23 @@ const UNREADABLE = Symbol("credential-unreadable");
 
 type ComparableValue = string | null | typeof UNREADABLE;
 
+/** 仅供认证事务在同一进程内复核；不向业务层返回原密文，摘要也不参与序列化。 */
+export class UnreadableCredential {
+  readonly #digest: Buffer;
+
+  constructor(encrypted: string) {
+    this.#digest = digest(encrypted);
+  }
+
+  matches(encrypted: string): boolean {
+    return this.#digest.equals(digest(encrypted));
+  }
+
+  toError(): Error {
+    return decryptError();
+  }
+}
+
 async function comparableValue(
   cipher: CredentialCipher,
   encrypted: string | undefined,
@@ -51,7 +69,20 @@ async function expectedValuesMatch(
   cipher: CredentialCipher,
   record: Readonly<Record<string, string>>,
   expected: Readonly<Record<string, string | null>>,
+  expectedUnreadable?: ReadonlyMap<string, UnreadableCredential>,
 ): Promise<boolean> {
+  // 不能只看「仍有坏值」：两枚坏键中有一枚已被修复或替换时，旧请求也必须整组放弃。
+  if (expectedUnreadable) {
+    for (const [key, previous] of expectedUnreadable) {
+      const encrypted = record[key];
+      if (
+        encrypted === undefined ||
+        (await comparableValue(cipher, encrypted)) !== UNREADABLE ||
+        !previous.matches(encrypted)
+      )
+        return false;
+    }
+  }
   for (const [key, wanted] of Object.entries(expected)) {
     const actual = await comparableValue(cipher, record[key]);
     if (actual === UNREADABLE || actual !== wanted) return false;
@@ -97,27 +128,40 @@ async function readLocked(target: CredentialRecordTarget): Promise<LockedRecord>
  * 读取前后代次校验负责拒绝「读到一半发生重置」的结果。
  *
  * 返回值里 null 只表示「键不存在」，空字符串表示「存在且值为空」——两者不能混用，
- * 否则调用方会把「已登出」误判成「登录了但值为空」。
+ * 否则调用方会把「已登出」误判成「登录了但值为空」。显式提供 unreadable 时，
+ * 坏键只进入该集合，不出现在明文结果中；密钥不可用等其他错误仍拒绝本次读取。
  */
 export async function loadManyCredentialValues(
   target: CredentialRecordTarget,
   keys: readonly string[],
+  unreadable?: Map<string, UnreadableCredential>,
 ): Promise<Record<string, string | null>> {
   const generation = await currentCredentialGeneration(target.filePath);
   const record = await readCredentialRecordWithMigration(target);
-  // 读取期间发生过恢复/重置时，读到的可能已是被替换前的存储：拒绝旧结果，由调用方重试。
-  await assertCredentialGeneration(target.filePath, generation);
   const result: Record<string, string | null> = {};
   for (const key of keys) {
     const encrypted = record[key];
-    result[key] = encrypted === undefined ? null : await target.cipher.decrypt(encrypted);
+    if (encrypted === undefined) {
+      result[key] = null;
+      continue;
+    }
+    try {
+      result[key] = await target.cipher.decrypt(encrypted);
+    } catch (error) {
+      if (!unreadable || !isCredentialDecryptError(error)) throw error;
+      unreadable.set(key, new UnreadableCredential(encrypted));
+    }
   }
+  // 解密也可能跨越存储恢复，必须在交付整份快照前复核代次。
+  await assertCredentialGeneration(target.filePath, generation);
   return result;
 }
 
 export interface UpdateCredentialValuesOptions {
   /** 整组 CAS 期望值（明文；null = 必须不存在）。 */
   expected?: Readonly<Record<string, string | null>>;
+  /** 与明文期望同时比较，不可读值绝不能用 null 或某个特殊字符串表示。 */
+  expectedUnreadable?: ReadonlyMap<string, UnreadableCredential>;
   /** 锁内复核调用方前提（如 session revision 未变）；抛错即放弃本次提交且不写盘。 */
   assertCurrent?: () => void;
 }
@@ -141,7 +185,15 @@ export async function updateCredentialValuesMany(
     );
     return await withFileLock(target.filePath, async () => {
       const { current, record, migrated } = await readLocked(target);
-      if (!(await expectedValuesMatch(target.cipher, record, options.expected ?? {}))) return false;
+      if (
+        !(await expectedValuesMatch(
+          target.cipher,
+          record,
+          options.expected ?? {},
+          options.expectedUnreadable,
+        ))
+      )
+        return false;
       options.assertCurrent?.();
       for (const [key, value] of encrypted) {
         if (value === null) delete record[key];

@@ -1,5 +1,5 @@
-// 完成卡与 run 侧板表头上的那一对控件（docs/dynamic-workflow/transcript-and-notifications.md
-// 「Saving the run, and running it again」）：
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
+// 完成卡与 run 侧板表头上的那一对控件：
 //
 //   leading  ── 「已保存」芯片：一条关于文件的事实，不是运行状态，所以中性底色而非绿色；
 //   trailing ── 「保存」/「再次运行」：一次 run 跑完的那一刻，用户正好知道它值不值得留下。

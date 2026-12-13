@@ -184,11 +184,9 @@ export type {
   ZCodeSessionMessagesParams,
   ZCodeSessionReadParams,
   ZCodeSessionResumeParams,
-  ZCodeSessionServiceEvent,
   ZCodeSessionSetModeParams,
   ZCodeSessionSetModelParams,
   ZCodeSessionSetThoughtLevelParams,
-  ZCodeSessionSubscribeParams,
   ZCodeTaskTarget,
   ZCodeSessionWorkspaceTarget,
 } from "./zcode-session/zcodeSession.js";

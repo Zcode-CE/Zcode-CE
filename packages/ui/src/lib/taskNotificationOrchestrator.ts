@@ -2,25 +2,13 @@ import type { TaskNotificationPayload } from "@zcode/shared";
 import type {
   ConversationSnapshot,
   PendingInteraction,
-  SessionPhase,
   SessionSummary,
   UserInputRequestPayload,
 } from "@zcode/shared/zcode-protocol-v4";
+import { isSessionTerminalTransition } from "@zcode/shared/zcode-protocol-v4";
 import type { IntlInstance } from "@/i18n/index.js";
 
 type FormatMessage = IntlInstance["formatMessage"];
-
-function terminalStatusForPhase(
-  phase: SessionPhase,
-): Extract<TaskNotificationPayload["status"], "completed" | "failed"> | null {
-  if (phase === "completedSuccess" || phase === "completedInterrupted") {
-    return "completed";
-  }
-  if (phase === "error") {
-    return "failed";
-  }
-  return null;
-}
 
 function taskTitleBody(
   title: string,
@@ -63,15 +51,9 @@ export function collectTerminalTaskNotificationPayloads(params: {
 }): TaskNotificationPayload[] {
   const payloads: TaskNotificationPayload[] = [];
   for (const session of params.sessions) {
-    const status = terminalStatusForPhase(session.phase);
-    if (!status) continue;
-
     const previous = params.previousBySessionId.get(session.sessionId);
-    if (!previous) continue;
-
-    const previousStatus = terminalStatusForPhase(previous.phase);
-    if (previousStatus === status) continue;
-
+    if (!isSessionTerminalTransition(previous?.phase, session.phase)) continue;
+    const status = session.phase === "error" ? "failed" : "completed";
     payloads.push(terminalPayloadForSession(session, status, params.formatMessage));
   }
   return payloads;

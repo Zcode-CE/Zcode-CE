@@ -1,3 +1,4 @@
+// Modified by ZCode: 对齐 82a618d4 的 last_outcome；旧库空值和未知结果均不投影。
 import {
   SESSION_TASK_TYPES,
   SESSION_ENTRY_MODEL_SELECTION,
@@ -53,6 +54,7 @@ export function decodeSessionRow(row: SessionRow): SessionInfo {
     id: row.id as SessionId,
     projectID: row.project_id as ProjectId,
     workspaceID: row.workspace_id ? (row.workspace_id as WorkspaceId) : undefined,
+    ownerProjectPath: row.owner_project_path ?? undefined,
     parentID: row.parent_id ? (row.parent_id as SessionId) : undefined,
     traceID: row.trace_id ? (row.trace_id as TraceId) : undefined,
     taskType: decodeSessionTaskType(row.task_type),
@@ -61,6 +63,11 @@ export function decodeSessionRow(row: SessionRow): SessionInfo {
     path: row.path ?? undefined,
     title: row.title,
     titleSource: decodeSessionTitleSource(row.title_source),
+    ...(row.last_outcome === "completed" ||
+    row.last_outcome === "interrupted" ||
+    row.last_outcome === "error"
+      ? { lastOutcome: row.last_outcome }
+      : {}),
     titleMessageID: row.title_message_id ? (row.title_message_id as MessageId) : undefined,
     version: row.version,
     shareURL: row.share_url ?? undefined,

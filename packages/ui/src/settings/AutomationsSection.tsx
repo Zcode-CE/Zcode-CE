@@ -4,7 +4,6 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ComponentType,
   type SVGProps,
@@ -42,7 +41,6 @@ import { AutomationScheduledTemplateIcon } from "@/settings/AutomationScheduledT
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useServices } from "@/hooks/useServices.js";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
-import { usePlatform } from "@/hooks/usePlatform.js";
 import {
   OFF_PEAK_CREATE_TOOLTIP_CLASSNAME,
   formatOffPeakRemainingWait,
@@ -518,7 +516,6 @@ export function AutomationsSection({
   onOpenSession,
 }: AutomationsSectionProps) {
   const { intl, locale } = useZCodeIntl();
-  const platform = usePlatform();
   const { clientScenesService, offPeakTaskService, zcodeAgentService } = useServices();
   const confirmDialog = useConfirmDialog();
   const { openCodingPlanUpgrade } = useCodingPlanUpgradeDialog();
@@ -1050,8 +1047,6 @@ export function AutomationsSection({
       automationCreateLimitReached,
       createAutomation,
       intl,
-      platform,
-      providerSettingsView,
       showAutomationCreateLimitToast,
       updateAutomation,
       view,
@@ -1151,19 +1146,11 @@ export function AutomationsSection({
         toast(intl.formatMessage({ id: getAutomationRunNowToastId(result) }));
       }
     },
-    [
-      intl,
-      loadRuns,
-      onOpenSession,
-      platform,
-      providerSettingsView,
-      runAutomationNow,
-      zcodeAgentService,
-    ],
+    [intl, loadRuns, onOpenSession, runAutomationNow, zcodeAgentService],
   );
 
   const handleDelete = useCallback(
-    async (automation: ZCodeAutomation, source: "list" | "editor" = "list") => {
+    async (automation: ZCodeAutomation) => {
       const confirmed = await confirmDialog({
         presentation: "automation-confirmation",
         title: intl.formatMessage({ id: "automations.delete.title" }),
@@ -1188,7 +1175,7 @@ export function AutomationsSection({
           : prev,
       );
     },
-    [confirmDialog, deleteAutomation, intl, platform, providerSettingsView, zcodeAgentService],
+    [confirmDialog, deleteAutomation, intl, zcodeAgentService],
   );
 
   const handleOffPeakOpenSession = useCallback(
@@ -1305,7 +1292,6 @@ export function AutomationsSection({
       offPeakCreateGrey,
       offPeakTaskService,
       offPeakUpdate,
-      platform,
       showCodingPlanRequiredToast,
       view,
     ],
@@ -1373,7 +1359,7 @@ export function AutomationsSection({
           onSubmit={handleEditSubmit}
           onRunNow={(automation) => handleRunNow(automation, "editor")}
           onToggle={handleToggle}
-          onDelete={(automation) => handleDelete(automation, "editor")}
+          onDelete={handleDelete}
           runsEntry={view.mode === "edit" ? runsCache[view.automation.automationId] : undefined}
           onLoadRuns={() => {
             if (view.mode === "edit")

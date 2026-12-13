@@ -314,9 +314,12 @@ function guardPort(
   };
   // 连接替换只有一个 owner；配置 A 的迟到握手不能覆盖配置 B 的执行映射。
   const mutate = <T>(operation: () => Promise<T>): Promise<T> => {
-    const result = mutationTail.then(() => {
+    const result = mutationTail.then(async () => {
       if (isClosed()) throw new Error("MCP port is closed");
-      return operation();
+      const value = await operation();
+      // 设置页切换工作区不会关闭共享 raw lease；旧 gate 不得返回接管者的状态和工具。
+      if (isClosed()) throw new Error("MCP port is closed");
+      return value;
     });
     mutationTail = result.catch(() => undefined);
     return result;
@@ -425,13 +428,14 @@ function guardPort(
         };
       if (key === "status")
         return async () => {
-          return { ...(await raw.status()), ...Object.fromEntries(blocked) };
+          if (isClosed()) return {};
+          const statuses = await raw.status();
+          return isClosed() ? {} : { ...statuses, ...Object.fromEntries(blocked) };
         };
       if (key === "listTools")
         return async () => {
-          const allowed = new Set<string>();
-          for (const name of configurations.keys()) if (isAdmitted(name)) allowed.add(name);
-          return (await raw.listTools()).filter((tool) => allowed.has(tool.serverName));
+          if (isClosed()) return [];
+          return (await raw.listTools()).filter((tool) => isAdmitted(tool.serverName));
         };
       const method = Reflect.get(raw, key, raw);
       if (typeof method !== "function") return method;

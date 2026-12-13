@@ -137,6 +137,9 @@ function collectCandidateRecords(record: Record<string, unknown>): Record<string
     }
 
     const currentRecord = current as Record<string, unknown>;
+    // SDK response.messages 和供应商原始 body 都包含工具块。块内 code / error_code
+    // 属于工具参数或终态，不能把一次正常完成的响应升级为请求失败。
+    if (isToolBlock(currentRecord)) continue;
     result.push(currentRecord);
 
     queue.push(
@@ -159,6 +162,21 @@ function collectCandidateRecords(record: Record<string, unknown>): Record<string
   }
 
   return result;
+}
+
+function isToolBlock(record: Record<string, unknown>): boolean {
+  const type = stringProperty(record, "type");
+  if (!type) return false;
+  return (
+    type === "tool-call" ||
+    type === "tool-result" ||
+    type === "tool-error" ||
+    type === "tool_use" ||
+    type.endsWith("_tool_use") ||
+    type === "tool_result" ||
+    type.endsWith("_tool_result") ||
+    (typeof record.id === "string" && (type.endsWith("_call") || type.endsWith("_call_output")))
+  );
 }
 
 function readProviderCode(record: Record<string, unknown>): string | undefined {

@@ -1,9 +1,9 @@
+// Modified by ZCode: 自上游 zai-org/ZCode 82a618d4（Apache-2.0）移植长描述与子项扫描诊断，适配 CE 按需刷新。
 // ============================================================
 // Node Skill Adapter
 // ============================================================
 
-import { realpathSync } from "node:fs";
-import { open, readFile, realpath, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type {
   SkillContent,
@@ -14,10 +14,20 @@ import type {
   SkillPort,
   SkillRoot,
 } from "@zcode/contracts";
-import { resolveDefaultSkillRoots, type SkillRootResolutionOptions } from "./roots.js";
+import { getSkillDescriptionTruncation } from "@zcode/shared";
+import { readSkillFile, resolveSkillWorkspace } from "@zcode/shared/skill-path-policy";
+import {
+  resolveDefaultSkillRoots,
+  type ResolvedSkillRoot,
+  type SkillRootResolutionOptions,
+} from "./roots.js";
 import { scanSkillFilesUnderRoot } from "./scan.js";
+import {
+  readSkillRestrictions,
+  resolveSkillSession,
+  type SkillSessionOptions,
+} from "./session-policy.js";
 
-const MAX_DESCRIPTION_LENGTH = 1024;
 const SAFE_FRONTMATTER_KEYS = new Set([
   "name",
   "description",
@@ -41,52 +51,63 @@ export interface NodeSkillAdapterOptions extends SkillRootResolutionOptions {
 }
 
 export class NodeSkillAdapter implements SkillPort {
-  private readonly disabledPaths: ReadonlySet<string>;
+  private readonly fixedDisabledPaths: readonly string[];
+  private readonly startup?: Promise<{ session: SkillSessionOptions; roots: ResolvedSkillRoot[] }>;
   private readonly pluginNameBySkillRoot = new Map<string, Promise<string | undefined>>();
 
   constructor(private readonly options: NodeSkillAdapterOptions = {}) {
-    this.disabledPaths = new Set(
-      Array.from(options.disabledPaths ?? []).flatMap((path) => {
-        const resolvedPath = resolve(path);
-        const canonicalPath = safeRealpathSync(resolvedPath);
-        return canonicalPath && canonicalPath !== resolvedPath
-          ? [resolvedPath, canonicalPath]
-          : [resolvedPath];
-      }),
+    this.fixedDisabledPaths = Array.from(options.disabledPaths ?? [], (path) => resolve(path));
+    if (options.session) {
+      // 会话期间上级新建 .git 不应扩大信任范围。只保留已准入的根；不缓存文件列表或正文。
+      this.startup = this.prepareSession(options.session);
+    }
+  }
+
+  private async prepareSession(input: SkillSessionOptions) {
+    const workspace = await resolveSkillWorkspace(input.workingDirectory);
+    const session = await resolveSkillSession(input, workspace);
+    const roots = await resolveDefaultSkillRoots(
+      input.workingDirectory,
+      { ...this.options, session },
+      undefined,
+      workspace,
     );
+    const seen = new Set<string>();
+    return {
+      session,
+      roots: roots.filter((root) => {
+        // 同一路径可能分别得到用户和项目授权，不能沿用另一来源的边界。
+        const key = `${root.source}\0${root.pluginId ?? ""}\0${root.boundary ?? ""}\0${root.path}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }),
+    };
+  }
+
+  /** 工作流只共享已准入的本地技能，不重新解析工作树、附加目录，也不引入插件和内置根。 */
+  localSkillPort(): SkillPort {
+    return {
+      discoverSkills: (request, options) => this.discoverSkills(request, options, true),
+      loadSkill: (request, options) => this.loadSkill(request, options, true),
+    };
   }
 
   async discoverSkills(
     request: { workingDirectory: string; roots?: SkillRoot[] },
     options?: SkillOperationOptions,
+    localOnly = false,
   ): Promise<SkillLoadOutcome> {
-    throwIfAborted(options);
-
-    const workingDirectory = resolve(request.workingDirectory);
-    const roots = request.roots ?? (await resolveDefaultSkillRoots(workingDirectory, this.options));
     const diagnostics: SkillDiagnostic[] = [];
     const selected = new Map<string, SkillMetadata>();
     let totalDiscovered = 0;
-
-    for (const root of roots.toSorted((a, b) => a.priority - b.priority)) {
-      throwIfAborted(options);
-      const skillPaths = await this.skillFilesUnderRoot(root, diagnostics);
-      for (const path of skillPaths) {
-        throwIfAborted(options);
-        const parsed = await this.parseSkill(path, root, diagnostics);
-        if (!parsed) continue;
-        if (await this.isDisabledSkillPath(parsed.path)) continue;
-        totalDiscovered++;
-        // 同名技能可能来自不同技能生态或版本，不能只按 name 去重；路径才是安装项身份。
-        if (selected.has(parsed.path)) {
-          continue;
-        }
-        selected.set(parsed.path, parsed);
-      }
+    for await (const { metadata } of this.readSkills(request, diagnostics, localOnly, options)) {
+      totalDiscovered++;
+      // 同名不同路径保留各自身份；同一路径按根优先级取首次命中。
+      if (!selected.has(metadata.path)) selected.set(metadata.path, metadata);
     }
-
     return {
-      skills: Array.from(selected.values()).toSorted((a, b) => a.name.localeCompare(b.name)),
+      skills: Array.from(selected.values()).sort((a, b) => a.name.localeCompare(b.name)),
       diagnostics,
       totalDiscovered,
     };
@@ -95,42 +116,86 @@ export class NodeSkillAdapter implements SkillPort {
   async loadSkill(
     request: { name: string; workingDirectory: string; roots?: SkillRoot[]; maxBytes?: number },
     options?: SkillOperationOptions,
+    localOnly = false,
   ): Promise<SkillContent> {
-    throwIfAborted(options);
-
-    const outcome = await this.discoverSkills(
-      {
-        workingDirectory: request.workingDirectory,
-        roots: request.roots,
-      },
+    // 与发现共用逐文件读取；不从先前的 metadata.path 重开可能已换链的文件。
+    for await (const { metadata, bytes, rawContent } of this.readSkills(
+      request,
+      [],
+      localOnly,
       options,
-    );
-    const metadata = outcome.skills.find((skill) => matchesSkillRequest(skill, request.name));
-    if (!metadata) {
-      throw new Error(`Skill not found: ${request.name}`);
+    )) {
+      if (!matchesSkillRequest(metadata, request.name)) continue;
+      const bytesRead = Math.max(
+        0,
+        Math.min(bytes.length, request.maxBytes ?? DEFAULT_MAX_SKILL_BYTES),
+      );
+      const text = bytesRead === bytes.length ? rawContent : bytes.toString("utf8", 0, bytesRead);
+      return {
+        metadata,
+        content: stripFrontmatter(text).trim(),
+        baseDirectory: metadata.directory,
+        bytesRead,
+        sizeBytes: bytes.length,
+        truncated: bytesRead < bytes.length,
+      };
     }
+    throw new Error(`Skill not found: ${request.name}`);
+  }
 
-    const maxBytes = request.maxBytes ?? DEFAULT_MAX_SKILL_BYTES;
-    const info = await stat(metadata.path);
-    const truncated = info.size > maxBytes;
-    const buffer = truncated
-      ? await readFirstBytes(metadata.path, maxBytes)
-      : await readFile(metadata.path);
-    const rawContent = buffer.toString("utf8");
-    const content = stripFrontmatter(rawContent).trim();
+  private async *readSkills(
+    request: { workingDirectory: string; roots?: SkillRoot[] },
+    diagnostics: SkillDiagnostic[],
+    localOnly: boolean,
+    options?: SkillOperationOptions,
+  ) {
+    throwIfAborted(options);
+    const startup = await this.startup;
+    const policy = await readSkillRestrictions(this.fixedDisabledPaths, startup?.session);
+    if (!policy.enabled) return;
+    const roots =
+      startup?.roots ??
+      (await resolveDefaultSkillRoots(request.workingDirectory, this.options, request.roots));
 
-    return {
-      metadata,
-      content,
-      baseDirectory: metadata.directory,
-      bytesRead: buffer.byteLength,
-      sizeBytes: info.size,
-      truncated,
-    };
+    for (const root of roots) {
+      throwIfAborted(options);
+      if (localOnly && (root.source === "plugin" || root.source === "bundled")) continue;
+      if (
+        root.source === "plugin" &&
+        (!policy.pluginsEnabled ||
+          (root.pluginId &&
+            (policy.disabledPlugins.has(root.pluginId) ||
+              (root.scope === "system" && policy.suppressedBuiltins.has(root.pluginId)))))
+      )
+        continue;
+      const skillPaths = await this.skillFilesUnderRoot(root, diagnostics);
+      for (const path of skillPaths) {
+        throwIfAborted(options);
+        let file;
+        try {
+          file = await readSkillFile(path, root, policy.disabledPaths);
+        } catch (error) {
+          if (!isNotFoundError(error)) {
+            diagnostics.push({
+              code: "skill_read_failed",
+              severity: "warning",
+              message: error instanceof Error ? error.message : `Failed to read skill: ${path}`,
+              path,
+            });
+          }
+          continue;
+        }
+        if (!file) continue;
+        const rawContent = file.bytes.toString("utf8");
+        const metadata = await this.parseSkill(path, root, diagnostics, rawContent);
+        throwIfAborted(options);
+        if (metadata) yield { metadata, bytes: file.bytes, rawContent };
+      }
+    }
   }
 
   private async skillFilesUnderRoot(
-    skillRoot: SkillRoot,
+    skillRoot: ResolvedSkillRoot,
     diagnostics: SkillDiagnostic[],
   ): Promise<string[]> {
     try {
@@ -139,7 +204,22 @@ export class NodeSkillAdapter implements SkillPort {
       // 信任边界：plugin-scope 内容不可信，不跟随符号链接（目录级与文件级逃逸
       // 一并拒绝）；用户级根保持跟随，symlink 技能导入能力不变。
       return await scanSkillFilesUnderRoot(skillRoot.path, {
+        boundary: skillRoot.boundary,
         followSymbolicLinks: skillRoot.source !== "plugin",
+        onEntryError:
+          skillRoot.source === "plugin"
+            ? undefined
+            : (path, error) => {
+                diagnostics.push({
+                  code: "skill_scan_failed",
+                  severity: "warning",
+                  message:
+                    error instanceof Error
+                      ? error.message
+                      : `Failed to scan skill directory: ${path}`,
+                  path,
+                });
+              },
       });
     } catch (error) {
       if (isNotFoundError(error)) {
@@ -160,21 +240,8 @@ export class NodeSkillAdapter implements SkillPort {
     path: string,
     root: SkillRoot,
     diagnostics: SkillDiagnostic[],
+    rawContent: string,
   ): Promise<SkillMetadata | null> {
-    let rawContent: string;
-    try {
-      rawContent = await readFile(path, "utf8");
-    } catch (error) {
-      if (isNotFoundError(error)) return null;
-      diagnostics.push({
-        code: "skill_read_failed",
-        severity: "warning",
-        message: error instanceof Error ? error.message : `Failed to read skill: ${path}`,
-        path,
-      });
-      return null;
-    }
-
     const frontmatter = extractFrontmatter(rawContent);
     // 无 frontmatter 的手写 skill 仍可按目录名加载，避免设置页/CLI 出现无修复价值的错误。
     const parsed = frontmatter
@@ -203,16 +270,8 @@ export class NodeSkillAdapter implements SkillPort {
       return null;
     }
     const description = rawDescription ?? "";
-    if (description.length > MAX_DESCRIPTION_LENGTH) {
-      diagnostics.push({
-        code: "skill_description_too_long",
-        severity: "error",
-        message: `Skill description is too long: ${name}`,
-        path,
-        skillName: name,
-      });
-      return null;
-    }
+    const truncation = getSkillDescriptionTruncation(description, name, path);
+    if (truncation) diagnostics.push(truncation.diagnostic);
 
     // 第三方/旧版 skill 常带 version、homepage 等扩展字段。
     // 这些字段不影响加载，不再作为 warning 暴露，只保留 safeToAutoLoad 的保守判断。
@@ -220,7 +279,7 @@ export class NodeSkillAdapter implements SkillPort {
 
     return {
       name,
-      description,
+      description: truncation?.description ?? description,
       whenToUse: parseScalar(parsed.values.when_to_use),
       ...pluginAlias,
       path,
@@ -234,17 +293,6 @@ export class NodeSkillAdapter implements SkillPort {
         allowImplicitInvocation: true,
       },
     };
-  }
-
-  private async isDisabledSkillPath(path: string): Promise<boolean> {
-    const resolvedPath = resolve(path);
-    if (this.disabledPaths.has(resolvedPath)) {
-      return true;
-    }
-    const canonicalPath = await realpath(resolvedPath).catch(() => resolvedPath);
-    // UI 可能把 symlink 目标真实路径写入 config，而 agent 从 ~/.zcode/skills 的链接路径扫描。
-    // 同时比对扫描路径和真实路径，避免同一个 SKILL.md 因路径形态不同绕过禁用开关。
-    return this.disabledPaths.has(canonicalPath);
   }
 
   private async resolvePluginSkillAlias(
@@ -370,10 +418,7 @@ function readBlockScalar(
     line.trim().length === 0 ? "" : line.slice(indent ?? 0),
   );
   return {
-    value:
-      style === "folded"
-        ? foldBlockScalarLines(contentLines)
-        : contentLines.join("\n").trim(),
+    value: style === "folded" ? foldBlockScalarLines(contentLines) : contentLines.join("\n").trim(),
     nextIndex: index,
   };
 }
@@ -444,25 +489,6 @@ async function readPluginNameFromManifest(manifestPath: string): Promise<string 
   } catch (error) {
     if (isNotFoundError(error)) return undefined;
     return undefined;
-  }
-}
-
-function safeRealpathSync(path: string): string | undefined {
-  try {
-    return realpathSync(path);
-  } catch {
-    return undefined;
-  }
-}
-
-async function readFirstBytes(path: string, maxBytes: number): Promise<Buffer> {
-  const handle = await open(path, "r");
-  try {
-    const buffer = Buffer.alloc(Math.max(0, maxBytes));
-    const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, 0);
-    return buffer.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
   }
 }
 

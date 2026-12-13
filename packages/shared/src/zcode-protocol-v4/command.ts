@@ -124,7 +124,7 @@ export const commandPayloadSchemas = {
       automationId: z.string().min(1).optional(),
       offPeakTaskId: z.string().min(1).optional(),
       offPeakRunType: z.enum(["init", "resume"]).optional(),
-      // Bot 来源只由 Host 注入，用于 CronCreate 在当前 turn 内读取并持久化回推地址。
+      // 只为读取旧发送端保留，CLI 不将地址带入执行、排队或 CronCreate。
       botDeliveryTarget: zcodeAutomationBotDeliveryTargetSchema.optional(),
       inputOrigin: z.enum(["desktop", "mobile"]).optional(),
       botGroupSource: botGroupInputSourceSchema.optional(),
@@ -288,7 +288,7 @@ export const commandPayloadSchemas = {
   // 词表见 workflow-run-settings-command.ts；能力缺席 → V4CapabilityUnsupportedError。
   amendWorkflowRunSettings: amendWorkflowRunSettingsPayloadSchema,
   renameSession: z.object({ title: z.string() }),
-  deleteSession: z.object({}),
+  deleteSession: z.object({ workspaceId: z.string().min(1).optional() }),
   discardSharedContext: z.object({ contextId: z.string().trim().min(1) }).strict(),
 } as const;
 

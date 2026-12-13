@@ -15,6 +15,7 @@ export const serverRemoteInfoSchema = z.object({
   protocolVersion: z.literal(SERVER_REMOTE_PROTOCOL_VERSION),
   authRequired: z.boolean(),
   workspaces: z.array(serverRemoteWorkspaceInfoSchema),
+  workspaceSource: z.enum(["explicit", "registry", "fallback"]).optional(),
   capabilities: z.object({
     desktopContinuous: z.literal(true),
     websocketRpc: z.literal(true),

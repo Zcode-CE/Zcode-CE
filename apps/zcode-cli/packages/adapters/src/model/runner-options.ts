@@ -61,6 +61,7 @@ export function createGenerateTextOptions(input: {
     messages: toAiSdkMessages(input.request.messages, {
       apiFormat: resolveProviderApiFormat(providerOptions),
       providerOptions,
+      providerId: input.resolved.providerId,
       providerKind: input.resolved.providerKind,
       inputFormat: input.resolved.properties?.inputFormat,
       toolSearchEnabled: input.request.toolSearchEnabled,
@@ -124,6 +125,7 @@ export function createStreamTextOptions(input: {
     messages: toAiSdkMessages(input.request.messages, {
       apiFormat: resolveProviderApiFormat(providerOptions),
       providerOptions,
+      providerId: input.resolved.providerId,
       providerKind: input.resolved.providerKind,
       inputFormat: input.resolved.properties?.inputFormat,
       toolSearchEnabled: input.request.toolSearchEnabled,

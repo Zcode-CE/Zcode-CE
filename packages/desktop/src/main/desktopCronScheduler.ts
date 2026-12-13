@@ -69,6 +69,7 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
   // 遥测移除（P1）：这里原有 registerSchedulerProcess —— 只服务资源遥测的 scheduler 角色归类。
   let isDisposing = false;
   let disposePromise: Promise<void> | null = null;
+  let exitCode: number | undefined;
 
   const postToScheduler = (message: MainToSchedulerMessage): void => {
     try {
@@ -144,7 +145,8 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
     }
 
     if (msg.type === "offpeak-dispatch-request") {
-      const host = deps.resolveDispatchHost();
+      // 与 cron 一样，停写通知交叉到达的闲时派发必须退回，不能再交给关闭中的窗口。
+      const host = isDisposing ? null : deps.resolveDispatchHost();
       if (!host) {
         // 无可用 host：transient 回执，scheduler 按 off-peak 独立退避重试（顺延不丢弃）。
         postToScheduler({
@@ -152,7 +154,7 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
           offPeakTaskId: msg.offPeakTaskId,
           ok: false,
           failureKind: "transient",
-          error: "no local host available",
+          error: isDisposing ? "app is shutting down" : "no local host available",
         });
         return;
       }
@@ -183,6 +185,7 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
   });
 
   child.on("exit", (code) => {
+    exitCode = code;
     deps.logger.info(`[cron-scheduler] scheduler process exited code=${code}`);
   });
 
@@ -199,26 +202,27 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
     },
     dispose() {
       if (disposePromise) return disposePromise;
+      if (exitCode !== undefined)
+        return exitCode === 0
+          ? Promise.resolve()
+          : Promise.reject(new Error("Scheduler did not exit cleanly"));
       isDisposing = true;
-      postToScheduler({ type: "scheduler-dispose" });
-      disposePromise = new Promise<void>((resolve) => {
-        let settled = false;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          try {
-            child.kill();
-          } catch {
-            // 忽略。
-          }
-          done();
-        }, DISPOSE_FORCE_KILL_MS);
-        child.once("exit", done);
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      disposePromise = promise;
+      const timer = setTimeout(() => {
+        reject(new Error("Scheduler shutdown timed out"));
+        try {
+          child.kill();
+        } catch (error) {
+          deps.logger.warn("[cron-scheduler] failed to terminate scheduler", error);
+        }
+      }, DISPOSE_FORCE_KILL_MS);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else reject(new Error("Scheduler did not exit cleanly"));
       });
+      postToScheduler({ type: "scheduler-dispose" });
       return disposePromise;
     },
   };

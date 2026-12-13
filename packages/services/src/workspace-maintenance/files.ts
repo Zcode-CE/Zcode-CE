@@ -7,9 +7,10 @@ async function countFiles(directory: string): Promise<number> {
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
-  } catch {
-    // 目录不存在 = 该项已删净（幂等重试的正常路径）。
-    return 0;
+  } catch (error) {
+    // 只有目录不存在才算已删净；权限或磁盘错误不能让确认框把未知数量当成 0。
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
   }
   let total = 0;
   for (const entry of entries) {

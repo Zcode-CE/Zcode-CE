@@ -19,6 +19,8 @@ export interface FormState {
   timeoutMs: string;
   oauth?: string;
   protocolVersion: string;
+  // Modified by ZCode: 空串表示默认的会话隔离；只有显式 workspace 才开启共享。
+  isolation: "" | "workspace";
   /**
    * 该 server 内按工具名关闭的工具，**表单里用换行分隔的多行文本**表示
    * （工具名可含 `/`、`.`，用逗号分隔会把合法名字切断）。
@@ -42,6 +44,7 @@ export const EMPTY_FORM: FormState = {
   timeoutMs: "",
   oauth: "",
   protocolVersion: "",
+  isolation: "",
   disabledTools: "",
 };
 
@@ -70,7 +73,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function serverToForm(server: ZCodeMcpServer): FormState {
-  const cfg = server.config;
+  return configToForm(
+    server.config,
+    server.name,
+    "zcodeagentmcp",
+    server.scope === "workspace" ? "workspace" : "user",
+  );
+}
+
+// 现有配置和粘贴的 JSON 都经表单白名单保存。两条路径分开投影会让 isolation 等字段在切换模式时丢失。
+function configToForm(
+  cfg: McpServerConfig,
+  name: string,
+  scope: ServerScope,
+  storageLevel: ConfigStorageLevel,
+): FormState {
   let type: FormState["type"];
   if (cfg.type === "sse") {
     type = "sse";
@@ -82,12 +99,12 @@ export function serverToForm(server: ZCodeMcpServer): FormState {
     type = "http";
   }
   return {
-    name: server.name,
-    scope: "zcodeagentmcp",
-    storageLevel: server.scope === "workspace" ? "workspace" : "user",
+    name,
+    scope,
+    storageLevel,
     type,
     command: cfg.command ?? "",
-    args: (cfg.args ?? []).join(" "),
+    args: Array.isArray(cfg.args) ? cfg.args.join(" ") : "",
     env: cfg.env ? JSON.stringify(cfg.env, null, 2) : "",
     url: cfg.url ?? "",
     headers: cfg.headers ? JSON.stringify(cfg.headers, null, 2) : "",
@@ -96,6 +113,7 @@ export function serverToForm(server: ZCodeMcpServer): FormState {
     // 非法枚举值归一为未设置（等价 auto），与 shared DTO 的 isMcpProtocolVersion
     // 静默丢弃行为对齐；否则 config 里的手滑值会让协议版本下拉显示空白。
     protocolVersion: isMcpProtocolVersion(cfg.protocolVersion) ? cfg.protocolVersion : "",
+    isolation: cfg.isolation === "workspace" ? "workspace" : "",
     disabledTools: formatDisabledToolsText(cfg.disabledTools),
   };
 }
@@ -104,7 +122,11 @@ export function formToConfig(form: FormState): McpServerConfig {
   const timeoutMs = parseTimeoutMs(form.timeoutMs);
   // 工具级启停：空文本 = 未配置（不落多余字段），否则写回数组。
   const disabledTools = parseDisabledToolsText(form.disabledTools);
-  const disabledToolsPatch = disabledTools.length > 0 ? { disabledTools } : {};
+  const options: McpServerConfig = {};
+  if (timeoutMs !== undefined) options.timeoutMs = timeoutMs;
+  if (form.protocolVersion) options.protocolVersion = form.protocolVersion;
+  if (form.isolation === "workspace") options.isolation = form.isolation;
+  if (disabledTools.length > 0) options.disabledTools = disabledTools;
   if (form.type === "stdio") {
     let env: Record<string, string> | undefined;
     if (form.env.trim()) {
@@ -120,11 +142,7 @@ export function formToConfig(form: FormState): McpServerConfig {
       command: form.command,
       args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
       env,
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      ...(form.protocolVersion
-        ? { protocolVersion: form.protocolVersion as McpServerConfig["protocolVersion"] }
-        : {}),
-      ...disabledToolsPatch,
+      ...options,
     };
   }
 
@@ -151,11 +169,7 @@ export function formToConfig(form: FormState): McpServerConfig {
     url: form.url,
     headers,
     ...(oauth !== undefined ? { oauth } : {}),
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    ...(form.protocolVersion
-      ? { protocolVersion: form.protocolVersion as McpServerConfig["protocolVersion"] }
-      : {}),
-    ...disabledToolsPatch,
+    ...options,
   };
 }
 
@@ -207,44 +221,7 @@ export function jsonDraftToForm(jsonText: string, fallback: FormState): FormStat
     throw new Error("JSON 模式需要提供 server 名称");
   }
 
-  const normalizedConfig = serverConfig as McpServerConfig;
-  let normalizedType: FormState["type"];
-  if (normalizedConfig.type === "sse") {
-    normalizedType = "sse";
-  } else if (normalizedConfig.type === "streamableHttp") {
-    normalizedType = "streamableHttp";
-  } else if (normalizedConfig.command) {
-    normalizedType = "stdio";
-  } else {
-    normalizedType = "http";
-  }
-
-  return {
-    name: serverName,
-    scope: fallback.scope,
-    storageLevel: fallback.storageLevel,
-    type: normalizedType,
-    command: normalizedConfig.command ?? "",
-    args: Array.isArray(normalizedConfig.args) ? normalizedConfig.args.join(" ") : "",
-    env: normalizedConfig.env ? JSON.stringify(normalizedConfig.env, null, 2) : "",
-    url: normalizedConfig.url ?? "",
-    headers: normalizedConfig.headers ? JSON.stringify(normalizedConfig.headers, null, 2) : "",
-    // JSON 模式会先转成 FormState 再保存；这里必须保留 timeoutMs，
-    // 否则用户粘贴的 MCP tool 超时配置会被表单保存链路吞掉。
-    timeoutMs:
-      typeof normalizedConfig.timeoutMs === "number" ? String(normalizedConfig.timeoutMs) : "",
-    // JSON 模式没有 OAuth 表单控件，但保存仍会走 FormState；
-    // 需要隐藏保留 oauth，避免 Notion 等授权型 MCP 被保存成裸连配置。
-    oauth: isRecord(normalizedConfig.oauth) ? JSON.stringify(normalizedConfig.oauth, null, 2) : "",
-    // 手工配置的 protocolVersion 兼容开关也必须保留，否则 UI 编辑保存后
-    // 会被表单链路吞掉，非标 legacy server 的兼容配置被静默还原成 auto。
-    // 非法枚举值同样归一为未设置，不把可立即发现的配置错误留给连接阶段。
-    protocolVersion: isMcpProtocolVersion(normalizedConfig.protocolVersion)
-      ? normalizedConfig.protocolVersion
-      : "",
-    // 同上：JSON 模式粘贴的 disabledTools 必须带回表单，否则保存会静默清掉它。
-    disabledTools: formatDisabledToolsText(normalizedConfig.disabledTools),
-  };
+  return configToForm(serverConfig, serverName, fallback.scope, fallback.storageLevel);
 }
 
 // 与 shared 层 convertToZCodeAgentMcpServer 的 isMcpProtocolVersion 守卫保持同一语义：

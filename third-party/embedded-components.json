@@ -1,147 +1,126 @@
 [
   {
-    "id": "Skia",
-    "parentPackage": "@napi-rs/canvas@0.1.100",
-    "revision": "fe2718df5f53a681087be6f0539045ca1b4b8c09",
-    "source": "https://github.com/Brooooooklyn/canvas/tree/db337893b9b53483050ca7b24c6d306e4da06741/skia",
-    "reviewRequired": "Skia core notice retained. Per-platform linked third-party libraries and their exact build provenance still require a complete audit.",
-    "notices": [
-      {
-        "source": "https://raw.githubusercontent.com/google/skia/fe2718df5f53a681087be6f0539045ca1b4b8c09/LICENSE",
-        "file": "third-party/upstream/5f787c1dee3c56547f09ccc2906ab5f5293c4d8dd6c8654e573216c38e908dbd.txt",
-        "sha256": "5f787c1dee3c56547f09ccc2906ab5f5293c4d8dd6c8654e573216c38e908dbd"
-      },
-      {
-        "component": "expat",
-        "source": "https://chromium.googlesource.com/external/github.com/libexpat/libexpat.git/+/6154446fccefbf3ca644894f598969113b0c7bcd/expat/COPYING?format=TEXT",
-        "file": "third-party/upstream/31b15de82aa19a845156169a17a5488bf597e561b2c318d159ed583139b25e87.txt",
-        "sha256": "31b15de82aa19a845156169a17a5488bf597e561b2c318d159ed583139b25e87"
-      },
-      {
-        "component": "freetype",
-        "source": "https://chromium.googlesource.com/chromium/src/third_party/freetype2.git/+/264b5fbf5b912b39f98d038bf75d39be0a73f21b/docs/FTL.TXT?format=TEXT",
-        "file": "third-party/upstream/5a5ee54c5001bbad1cdc1a57cc3dd4c42199b2da09d39c7ee41fab002d02967f.txt",
-        "sha256": "5a5ee54c5001bbad1cdc1a57cc3dd4c42199b2da09d39c7ee41fab002d02967f"
-      },
-      {
-        "component": "harfbuzz",
-        "source": "https://chromium.googlesource.com/external/github.com/harfbuzz/harfbuzz.git/+/9cb1fee51069b206effb4736e443b038d230789d/COPYING?format=TEXT",
-        "file": "third-party/upstream/ba8f810f2455c2f08e2d56bb49b72f37fcf68f1f4fade38977cfd7372050ad64.txt",
-        "sha256": "ba8f810f2455c2f08e2d56bb49b72f37fcf68f1f4fade38977cfd7372050ad64"
-      },
-      {
-        "component": "highway",
-        "source": "https://chromium.googlesource.com/external/github.com/google/highway.git/+/424360251cdcfc314cfc528f53c872ecd63af0f0/LICENSE?format=TEXT",
-        "file": "third-party/upstream/43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1.txt",
-        "sha256": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1"
-      },
-      {
-        "component": "icu",
-        "source": "https://chromium.googlesource.com/chromium/deps/icu.git/+/364118a1d9da24bb5b770ac3d762ac144d6da5a4/LICENSE?format=TEXT",
-        "file": "third-party/upstream/17510cf7a58b4879b887ec05a45d72cf1b73544dd9ec7e72f20110ed104229ee.txt",
-        "sha256": "17510cf7a58b4879b887ec05a45d72cf1b73544dd9ec7e72f20110ed104229ee"
-      },
-      {
-        "component": "libjpeg-turbo",
-        "source": "https://chromium.googlesource.com/chromium/deps/libjpeg_turbo.git/+/e14cbfaa85529d47f9f55b0f104a579c1061f9ad/LICENSE.md?format=TEXT",
-        "file": "third-party/upstream/96f5b328adbb78eeaaec6980d73fd558cb1e4d62560ed615646bc3cf5e532430.txt",
-        "sha256": "96f5b328adbb78eeaaec6980d73fd558cb1e4d62560ed615646bc3cf5e532430"
-      },
-      {
-        "component": "libjpeg-turbo",
-        "source": "https://chromium.googlesource.com/chromium/deps/libjpeg_turbo.git/+/e14cbfaa85529d47f9f55b0f104a579c1061f9ad/README.ijg?format=TEXT",
-        "file": "third-party/upstream/75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6.txt",
-        "sha256": "75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6"
-      },
-      {
-        "component": "libjxl",
-        "source": "https://chromium.googlesource.com/external/gitlab.com/wg1/jpeg-xl.git/+/a205468bc5d3a353fb15dae2398a101dff52f2d3/LICENSE?format=TEXT",
-        "file": "third-party/upstream/8405932022a556380c2d8c272eff154a923feb197233f348ce5f7334fb0a5ede.txt",
-        "sha256": "8405932022a556380c2d8c272eff154a923feb197233f348ce5f7334fb0a5ede"
-      },
-      {
-        "component": "libjxl",
-        "source": "https://chromium.googlesource.com/external/gitlab.com/wg1/jpeg-xl.git/+/a205468bc5d3a353fb15dae2398a101dff52f2d3/PATENTS?format=TEXT",
-        "file": "third-party/upstream/91915f8ae056a68a3c5bdf05d9f6f78bb6903e27a8ca3a8434c9e4ac87300575.txt",
-        "sha256": "91915f8ae056a68a3c5bdf05d9f6f78bb6903e27a8ca3a8434c9e4ac87300575"
-      },
-      {
-        "component": "libpng",
-        "source": "https://skia.googlesource.com/third_party/libpng.git/+/d5515b5b8be3901aac04e5bd8bd5c89f287bcd33/LICENSE?format=TEXT",
-        "file": "third-party/upstream/bdb0a645ea18c60507d0368379b1ac5474b92255fcc2d115e07486a7672ba526.txt",
-        "sha256": "bdb0a645ea18c60507d0368379b1ac5474b92255fcc2d115e07486a7672ba526"
-      },
-      {
-        "component": "libwebp",
-        "source": "https://chromium.googlesource.com/webm/libwebp.git/+/845d5476a866141ba35ac133f856fa62f0b7445f/COPYING?format=TEXT",
-        "file": "third-party/upstream/5aec868f669e384a22372a4e8a1a6cd7d44c64cd451f960ca69cc170d1e13acf.txt",
-        "sha256": "5aec868f669e384a22372a4e8a1a6cd7d44c64cd451f960ca69cc170d1e13acf"
-      },
-      {
-        "component": "libwebp",
-        "source": "https://chromium.googlesource.com/webm/libwebp.git/+/845d5476a866141ba35ac133f856fa62f0b7445f/PATENTS?format=TEXT",
-        "file": "third-party/upstream/cc3273e0694ea5896145e0677699b53471b03ea43021ddc50e7923fbb9f5023c.txt",
-        "sha256": "cc3273e0694ea5896145e0677699b53471b03ea43021ddc50e7923fbb9f5023c"
-      },
-      {
-        "component": "wuffs",
-        "source": "https://skia.googlesource.com/external/github.com/google/wuffs-mirror-release-c.git/+/e3f919ccfe3ef542cfc983a82146070258fb57f8/LICENSE?format=TEXT",
-        "file": "third-party/upstream/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt",
-        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-      },
-      {
-        "component": "zlib",
-        "source": "https://chromium.googlesource.com/chromium/src/third_party/zlib/+/646b7f569718921d7d4b5b8e22572ff6c76f2596/LICENSE?format=TEXT",
-        "file": "third-party/upstream/e1cfcc55c325b3f78cf55df9664abaa066e2271dffe8213347d9fccdfbac8f2c.txt",
-        "sha256": "e1cfcc55c325b3f78cf55df9664abaa066e2271dffe8213347d9fccdfbac8f2c"
-      },
-      {
-        "component": "piex",
-        "source": "https://android.googlesource.com/platform/external/piex.git/+/bb217acdca1cc0c16b704669dd6f91a1b509c406/LICENSE?format=TEXT",
-        "file": "third-party/upstream/58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd.txt",
-        "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
-      },
-      {
-        "component": "brotli",
-        "source": "https://raw.githubusercontent.com/google/brotli/6d03dfbedda1615c4cba1211f8d81735575209c8/LICENSE",
-        "file": "third-party/upstream/3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94.txt",
-        "sha256": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94"
-      },
-      {
-        "component": "libjpeg-turbo arithmetic coding",
-        "source": "https://chromium.googlesource.com/chromium/deps/libjpeg_turbo.git/+/e14cbfaa85529d47f9f55b0f104a579c1061f9ad/src/jcarith.c?format=TEXT",
-        "file": "third-party/upstream/37398454f23ddeb02f0b81113fef9ebdc4571b7297cb6e18376c1ccb9bb1453e.txt",
-        "sha256": "37398454f23ddeb02f0b81113fef9ebdc4571b7297cb6e18376c1ccb9bb1453e"
-      }
-    ],
-    "buildEvidence": [
-      {
-        "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/db337893b9b53483050ca7b24c6d306e4da06741/scripts/build-skia.js",
-        "file": "third-party/upstream/4a1d35b6325ede5ff9fc338fe7e6fdcaa9fe770767a0114242b817dcba28253f.txt",
-        "sha256": "4a1d35b6325ede5ff9fc338fe7e6fdcaa9fe770767a0114242b817dcba28253f"
-      },
-      {
-        "source": "https://raw.githubusercontent.com/google/skia/fe2718df5f53a681087be6f0539045ca1b4b8c09/DEPS",
-        "file": "third-party/upstream/d65ff929f8a373ea16b21d45d5489557d51389ba6583a5c9959d5487c02ce965.txt",
-        "sha256": "d65ff929f8a373ea16b21d45d5489557d51389ba6583a5c9959d5487c02ce965"
-      }
-    ]
-  },
-  {
     "id": "QuickJS-NG",
-    "parentPackage": "quickjs-wasi@2.2.0",
-    "revision": "dec012362bd93876449f3ecff4f835b2eba89bab",
-    "source": "https://github.com/vercel-labs/quickjs-wasi/tree/cc1fea4a6a4ac1d960e0db68d35e1459064a1a23/quickjs-ng",
-    "reviewRequired": "Engine notice retained. WASI libc and extension link provenance is not fully established by the npm package.",
+    "parentPackage": "quickjs-wasi@3.7.1",
+    "revision": "d7215b0ad3fc2c562e8317fd9bca058fd4863804",
+    "source": "https://github.com/vercel-labs/quickjs-wasi/tree/85ee971ff0847d09cd0434db700b64a97861989f/quickjs-ng",
+    "reviewEvidence": {
+      "checkedOn": "2026-12-12",
+      "source": "https://github.com/vercel-labs/quickjs-wasi/actions/runs/46523000156/job/142216497938",
+      "npmArchiveSha256": "8c3aaf3e2ec0caaa6c025631dbb1454217454ce82ec5b196520adc00ddfb9156",
+      "result": "The release job at 85ee971ff0847d09cd0434db700b64a97861989f uses ci:publish, recursive submodules and make setup. The wrapper LICENSE in the 3.7.1 tarball matches that commit. The Makefile requires wasi-sdk 32; the six shipped modules are listed below. Engine and vendored extension notices match their source files byte for byte.",
+      "linkEvidence": [
+        "quickjs.wasm contains 0.18.0, matching the pinned quickjs-ng submodule. Its unicode_download.sh selects Unicode 17.0.0. The build uses the WASI SDK sysroot and libc.",
+        "The URL target links ada and the libc++ string object. The vendored header and url.so identify Ada 3.4.3.",
+        "crypto.so identifies Mbed TLS 4.0.0. The Makefile links PSA Crypto including Everest; Apache-2.0 selected for the dual-licensed sources."
+      ],
+      "binarySha256": {
+        "quickjs.wasm": "4dc2ff0d041a35fa89e2b08158c4fd4b625aafd134a297eb8da33a99f776ee21",
+        "extensions/crypto/crypto.so": "fa26b6fafda251c3b1442dcc4c876b3ac73689639519f4ddfc2c410ebdb5b7c2",
+        "extensions/encoding/encoding.so": "d501aa2a8410ee07c196103f0d169b226ec61c922883713510fd723fe14036c3",
+        "extensions/headers/headers.so": "42c847104d6aa8d4666fa41bb74d324c2ee9a4d15c2492fca013b1631232b011",
+        "extensions/structured-clone/structured-clone.so": "0ac5a36c0545c659ba6f9f8de5af11862df84546d151d0f15ec5184c95fd6cb3",
+        "extensions/url/url.so": "af780a79f1fb131b5e6fa1d6fedc481e265420cf2f254fe966255230f4c1bc62"
+      }
+    },
     "notices": [
       {
-        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/dec012362bd93876449f3ecff4f835b2eba89bab/LICENSE",
+        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/d7215b0ad3fc2c562e8317fd9bca058fd4863804/LICENSE",
         "file": "third-party/upstream/96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef171.txt",
         "sha256": "96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef171"
       },
       {
+        "component": "QuickJS-NG engine",
+        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/d7215b0ad3fc2c562e8317fd9bca058fd4863804/quickjs.c",
+        "extraction": "Leading MIT notice, verbatim; the Charlie Gordon date range differs from the repository LICENSE.",
+        "file": "third-party/upstream/77a32089c3bd0606744efab3cf03243e02ccf277bfcf5dba91ea4e5f7e255be4.txt",
+        "sha256": "77a32089c3bd0606744efab3cf03243e02ccf277bfcf5dba91ea4e5f7e255be4"
+      },
+      {
+        "component": "QuickJS-NG dtoa",
+        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/d7215b0ad3fc2c562e8317fd9bca058fd4863804/dtoa.c",
+        "extraction": "Leading MIT notice, verbatim; identical in dtoa.h.",
+        "file": "third-party/upstream/450801b4e1613417b2e97da12c2c16cd219b092abcae2b4460445946c816a215.txt",
+        "sha256": "450801b4e1613417b2e97da12c2c16cd219b092abcae2b4460445946c816a215"
+      },
+      {
+        "component": "QuickJS-NG Unicode and regular expression utilities",
+        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/d7215b0ad3fc2c562e8317fd9bca058fd4863804/libunicode.c",
+        "extraction": "Leading MIT notice, verbatim. libregexp.c carries the same copyright and permission text.",
+        "file": "third-party/upstream/2482d28b35648f52415f2b479fe63cd3d0643c81c57dfd847a570a331a927b21.txt",
+        "sha256": "2482d28b35648f52415f2b479fe63cd3d0643c81c57dfd847a570a331a927b21"
+      },
+      {
+        "component": "QuickJS-NG C utilities",
+        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/d7215b0ad3fc2c562e8317fd9bca058fd4863804/cutils.h",
+        "extraction": "Leading MIT notice, verbatim.",
+        "file": "third-party/upstream/7e0fe4067b295134b10ce8dcd90cb982d5b7cb41bbdab365e5fe20bdf1ad6586.txt",
+        "sha256": "7e0fe4067b295134b10ce8dcd90cb982d5b7cb41bbdab365e5fe20bdf1ad6586"
+      },
+      {
+        "component": "QuickJS-NG list utilities",
+        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/d7215b0ad3fc2c562e8317fd9bca058fd4863804/list.h",
+        "extraction": "Leading MIT notice, verbatim.",
+        "file": "third-party/upstream/9ec634af41817a1c4d9c2cf4d4d3f8ddbf8142d561d1df6ce974f992807c2800.txt",
+        "sha256": "9ec634af41817a1c4d9c2cf4d4d3f8ddbf8142d561d1df6ce974f992807c2800"
+      },
+      {
+        "component": "QuickJS-NG atoms and opcodes",
+        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/d7215b0ad3fc2c562e8317fd9bca058fd4863804/quickjs-atom.h",
+        "extraction": "Leading MIT notice, verbatim. quickjs-opcode.h carries the same copyright and permission text.",
+        "file": "third-party/upstream/feb053912deeeb2a8fef504b768c919902b4eb49ae1da4f2f54307ffc06d02ca.txt",
+        "sha256": "feb053912deeeb2a8fef504b768c919902b4eb49ae1da4f2f54307ffc06d02ca"
+      },
+      {
+        "component": "Unicode Character Database 17.0.0",
+        "source": "https://www.unicode.org/Public/17.0.0/ucd/ReadMe.txt",
+        "file": "third-party/upstream/9fe1a90bd32659d7953616283dc2bffaa165518aae9ace026040c42c559ba606.txt",
+        "sha256": "9fe1a90bd32659d7953616283dc2bffaa165518aae9ace026040c42c559ba606"
+      },
+      {
+        "component": "Unicode License v3",
+        "source": "https://www.unicode.org/license.txt",
+        "extraction": "Full license linked by the Unicode 17.0.0 ReadMe via https://www.unicode.org/terms_of_use.html, retrieved 2026-12-12. The data release's own copyright notice is retained separately.",
+        "file": "third-party/upstream/e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96.txt",
+        "sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
+      },
+      {
+        "component": "WASI libc dlmalloc",
+        "source": "https://raw.githubusercontent.com/WebAssembly/wasi-libc/2fc32bc81b9f07f8d9525edea59bfbaf760c06d6/dlmalloc/src/malloc.c",
+        "extraction": "Opening public domain dedication through the version line, verbatim.",
+        "file": "third-party/upstream/f75194bd249c169a7932268424558483eb1bde1ebab206ce1f23205f303ce2c2.txt",
+        "sha256": "f75194bd249c169a7932268424558483eb1bde1ebab206ce1f23205f303ce2c2"
+      },
+      {
+        "component": "tl::expected (Ada URL parser)",
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/extensions/url/ada/ada.h",
+        "extraction": "Verbatim authorship and CC0 dedication from the embedded expected.h.",
+        "file": "third-party/upstream/3b2210200efacaa2571657ce967f7d7a99b8aead65a2dac54353cc5f3099f06b.txt",
+        "sha256": "3b2210200efacaa2571657ce967f7d7a99b8aead65a2dac54353cc5f3099f06b"
+      },
+      {
+        "component": "CC0 1.0 (dlmalloc and tl::expected)",
+        "source": "https://raw.githubusercontent.com/spdx/license-list-data/8a04f0303d95c4f932210b118588c662665bd383/text/CC0-1.0.txt",
+        "file": "third-party/upstream/a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499.txt",
+        "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+      },
+      {
+        "component": "Mbed TLS PSA Crypto",
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/extensions/crypto/mbedtls/tf-psa-crypto/core/psa_crypto.c",
+        "extraction": "Verbatim copyright and SPDX block; Apache-2.0 selected.",
+        "file": "third-party/upstream/7ff683e2bc68d2bece7cc8ea6f66611fbca51b1986260e9320aa2b316130ec40.txt",
+        "sha256": "7ff683e2bc68d2bece7cc8ea6f66611fbca51b1986260e9320aa2b316130ec40"
+      },
+      {
+        "component": "Project Everest (HACL and KreMLin)",
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/extensions/crypto/mbedtls/tf-psa-crypto/drivers/everest/library/Hacl_Curve25519.c",
+        "extraction": "Leading Apache-2.0 notice, verbatim. Also present in the other three C files included by Hacl_Curve25519_joined.c.",
+        "file": "third-party/upstream/6b7cb4bd5441f287eeb8b745073c11bc5d2974252bec3b6d8c101ff67f918a26.txt",
+        "sha256": "6b7cb4bd5441f287eeb8b745073c11bc5d2974252bec3b6d8c101ff67f918a26"
+      },
+      {
         "component": "Mbed TLS",
-        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/cc1fea4a6a4ac1d960e0db68d35e1459064a1a23/extensions/crypto/mbedtls/LICENSE",
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/extensions/crypto/mbedtls/LICENSE",
         "file": "third-party/upstream/9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b.txt",
         "sha256": "9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b"
       },
@@ -213,21 +192,21 @@
       },
       {
         "component": "Project Everest",
-        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/cc1fea4a6a4ac1d960e0db68d35e1459064a1a23/extensions/crypto/mbedtls/tf-psa-crypto/drivers/everest/library/Hacl_Curve25519_joined.c",
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/extensions/crypto/mbedtls/tf-psa-crypto/drivers/everest/library/Hacl_Curve25519_joined.c",
         "extraction": "Original leading copyright/license comment, verbatim.",
         "file": "third-party/upstream/52c49219748499a9a56e0d8d10a73a2d7741f5ecf5c88bdff30593599d6dfbb6.txt",
         "sha256": "52c49219748499a9a56e0d8d10a73a2d7741f5ecf5c88bdff30593599d6dfbb6"
       },
       {
         "component": "Project Everest",
-        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/cc1fea4a6a4ac1d960e0db68d35e1459064a1a23/extensions/crypto/mbedtls/tf-psa-crypto/drivers/everest/library/everest.c",
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/extensions/crypto/mbedtls/tf-psa-crypto/drivers/everest/library/everest.c",
         "extraction": "Original leading copyright/license comment, verbatim.",
         "file": "third-party/upstream/0c74e86d37d6fc7e8f22b4b8e3b801f6737c263c27a71d81c86cd8de0b6a84e5.txt",
         "sha256": "0c74e86d37d6fc7e8f22b4b8e3b801f6737c263c27a71d81c86cd8de0b6a84e5"
       },
       {
         "component": "Project Everest",
-        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/cc1fea4a6a4ac1d960e0db68d35e1459064a1a23/extensions/crypto/mbedtls/tf-psa-crypto/drivers/everest/library/x25519.c",
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/extensions/crypto/mbedtls/tf-psa-crypto/drivers/everest/library/x25519.c",
         "extraction": "Original leading copyright/license comment, verbatim.",
         "file": "third-party/upstream/3007cd45c9afdf93812c0c8a7643ea32a7db0b24e495dc0f2312c8a43990b0dd.txt",
         "sha256": "3007cd45c9afdf93812c0c8a7643ea32a7db0b24e495dc0f2312c8a43990b0dd"
@@ -235,9 +214,24 @@
     ],
     "buildEvidence": [
       {
-        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/cc1fea4a6a4ac1d960e0db68d35e1459064a1a23/Makefile",
-        "file": "third-party/upstream/417fa227d75b1e22a15d8389ca8b5e8b7b86241c3b1b17288d20523016ef6fa6.txt",
-        "sha256": "417fa227d75b1e22a15d8389ca8b5e8b7b86241c3b1b17288d20523016ef6fa6"
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/.github/workflows/release.yml",
+        "file": "third-party/upstream/a9dc6f3e0360fd90324ebea2d14bd5ec7a2c5eaba102ca40bd2da6b2eb52ff77.txt",
+        "sha256": "a9dc6f3e0360fd90324ebea2d14bd5ec7a2c5eaba102ca40bd2da6b2eb52ff77"
+      },
+      {
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/package.json",
+        "file": "third-party/upstream/40b3efdc069b7cab9bf12d84b3197758c10a531d88d13328c14ee933d126a1be.txt",
+        "sha256": "40b3efdc069b7cab9bf12d84b3197758c10a531d88d13328c14ee933d126a1be"
+      },
+      {
+        "source": "https://raw.githubusercontent.com/quickjs-ng/quickjs/d7215b0ad3fc2c562e8317fd9bca058fd4863804/unicode_download.sh",
+        "file": "third-party/upstream/a1ec46e33bab2262ee490684e2ae778b72bc5b4f007fac65f87e50769d57919d.txt",
+        "sha256": "a1ec46e33bab2262ee490684e2ae778b72bc5b4f007fac65f87e50769d57919d"
+      },
+      {
+        "source": "https://raw.githubusercontent.com/vercel-labs/quickjs-wasi/85ee971ff0847d09cd0434db700b64a97861989f/Makefile",
+        "file": "third-party/upstream/a6423a5999fa4cf3784c69e8838d7999690e2fc614f54d8006337728a35cfd03.txt",
+        "sha256": "a6423a5999fa4cf3784c69e8838d7999690e2fc614f54d8006337728a35cfd03"
       },
       {
         "source": "https://api.github.com/repos/WebAssembly/wasi-sdk/git/trees/wasi-sdk-32?recursive=1",

@@ -33,6 +33,7 @@ import {
   resolveForkHistoryEndIndex,
 } from "./session-fork.js";
 import { forkWorkspaceAtMessage, restoreWorkspaceCheckpointFiles } from "./workspace-fork.js";
+import { readRuntimeSession } from "../helpers/session-ownership.js";
 import type {
   WorkspaceRewindRestoredFile,
   WorkspaceForkResult,
@@ -191,7 +192,7 @@ export async function forkWorkspaceFromCheckpoint(
     );
   }
 
-  const parentSession = await this.sessionStore.getSession(this.sessionId);
+  const parentSession = await readRuntimeSession(this);
   if (!parentSession) {
     throw createCoreError(CoreErrorType.SessionNotFound, `Session not found: ${this.sessionId}`, {
       context: {

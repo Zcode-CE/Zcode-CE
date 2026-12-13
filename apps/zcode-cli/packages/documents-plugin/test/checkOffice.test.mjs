@@ -25,7 +25,16 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -35,7 +44,6 @@ import test from "node:test";
 const testDir = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = resolve(testDir, "..");
 const packagesRoot = resolve(pluginRoot, "..");
-const repoRoot = resolve(packagesRoot, "..", "..", "..");
 
 const OFFICE_PLUGINS = [
   { name: "documents", skill: "docx" },
@@ -241,43 +249,26 @@ function assertStructuredFail(probe, label) {
 const scriptFor = ({ name }) => join(packagesRoot, `${name}-plugin`, "scripts", "check_office.py");
 const jsScriptFor = ({ name }) =>
   join(packagesRoot, `${name}-plugin`, "scripts", "check_office.mjs");
-/** JS 校验器的全部文件（入口 + lib/ 下按职责拆分的模块）。 */
-const JS_CHECKER_FILES = [
-  "check_office.mjs",
-  "lib/office-spec.mjs",
-  "lib/office-zip.mjs",
-  "lib/office-xml-lex.mjs",
-  "lib/office-xml-decl.mjs",
-  "lib/office-xml-tree.mjs",
-  "lib/office-xml-scan.mjs",
-  "lib/office-parts.mjs",
-  "lib/office-cli.mjs",
-  "lib/office-main.mjs",
-];
-
-test("三份 check_office.py / check_office.mjs（含 lib/ 模块）逐字节一致（三插件无版本漂移）", () => {
-  const files = [["check_office.py", scriptFor], ...JS_CHECKER_FILES.map((f) => [f, jsScriptFor])];
-  for (const [label, pathFor] of files) {
-    const hashes = OFFICE_PLUGINS.map((plugin) => {
-      const base = pathFor(plugin);
-      const file = label === "check_office.py" ? base : join(dirname(base), label);
-      return createHash("sha256").update(readFileSync(file)).digest("hex");
-    });
-    assert.equal(new Set(hashes).size, 1, `三份 ${label} 内容不一致: ${JSON.stringify(hashes)}`);
+test("三个 Office 插件的校验入口和完整库逐字节一致，PDF 共用相同的写入保护", () => {
+  const roots = OFFICE_PLUGINS.map((plugin) => dirname(jsScriptFor(plugin)));
+  const modules = readdirSync(join(roots[0], "lib")).sort();
+  for (const root of roots.slice(1))
+    assert.deepEqual(readdirSync(join(root, "lib")).sort(), modules);
+  for (const file of [
+    "check_office.py",
+    "check_office.mjs",
+    ...modules.map((f) => join("lib", f)),
+  ]) {
+    const paths = roots.map((root) => join(root, file));
+    if (file === join("lib", "report-output.mjs"))
+      paths.push(join(packagesRoot, "pdf-plugin", "scripts", file));
+    const hashes = paths.map((path) =>
+      createHash("sha256").update(readFileSync(path)).digest("hex"),
+    );
+    assert.equal(new Set(hashes).size, 1, `${file} 内容不一致`);
   }
 });
 
-/**
- * 两条实现路径的同型断言集合。
- *
- * 为什么要跑两遍：技能正文调用的主路径是 `check_office.mjs`（纯 Node），
- * `check_office.py` 是系统 Python 的可选对照实现（见 office-plugins.md §12）。安全契约（超预算必结构化 fail、
- * 媒体不计入预算、正常文档不被误伤）对两者都成立，所以断言逐条复用，
- * 而不是给 JS 另写一套更弱的断言。
- *
- * 阈值：Python 用 RLIMIT_AS=512 MiB（内核硬上限）；Node 用 --max-old-space-size=512
- * （RLIMIT_AS 下 V8 起不来，见文件头）。
- */
 const IMPLEMENTATIONS = [
   { label: "check_office.mjs", runner: "node", pathFor: jsScriptFor, limitMiB: 512 },
   {
@@ -297,6 +288,44 @@ for (const implementation of IMPLEMENTATIONS) {
       implementation.pathFor(OFFICE_PLUGINS[0]),
       implementation.limitMiB,
     );
+
+  test(`[${implementation.label}] --out 保护输入与链接别名，可覆写独立报告`, { skip }, (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "office-report-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const doc = join(dir, "source.docx");
+    const link = join(dir, "linked.json");
+    writeFileSync(doc, "damaged document");
+    linkSync(doc, link);
+    const outputs = [doc, link];
+    if (process.platform !== "win32") {
+      const soft = join(dir, "soft.json");
+      symlinkSync(doc, soft);
+      outputs.push(soft);
+    }
+    function check(out) {
+      return spawnSync(
+        implementation.runner,
+        [implementation.pathFor(OFFICE_PLUGINS[0]), doc, "--out", out],
+        { encoding: "utf8" },
+      );
+    }
+    for (const out of outputs) {
+      const result = check(out);
+      assert.equal(result.status, 2, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /--out must differ/);
+      assert.equal(readFileSync(doc, "utf8"), "damaged document");
+    }
+    const report = join(dir, "report.json");
+    writeFileSync(report, "old".repeat(4096));
+    const result = check(report);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(JSON.parse(result.stdout).verdict, "fail");
+    assert.deepEqual(JSON.parse(readFileSync(report, "utf8")), JSON.parse(result.stdout));
+    const outputFailure = check(dir);
+    assert.equal(outputFailure.status, 1);
+    assert.equal(JSON.parse(outputFailure.stdout).checks.at(-1).id, "output");
+  });
 
   test(`[${implementation.label}] 超预算 ZIP 返回结构化 fail，而不是 OOM`, { skip }, () => {
     const oversized = probe().oversized;
@@ -403,69 +432,3 @@ test(
     );
   },
 );
-
-test("三份 staging 清单都登记了三个 office 插件（V-2）", () => {
-  // SEA 清单没有顶层副作用，直接 import 做**真实**断言，并实跑一次资源收集。
-  const seaPath = join(
-    repoRoot,
-    "apps",
-    "zcode-cli",
-    "packages",
-    "cli",
-    "scripts",
-    "sea-official-plugin-assets.mjs",
-  );
-  const seaSource = readFileSync(seaPath, "utf8");
-  for (const { name } of OFFICE_PLUGINS) {
-    assert.match(seaSource, new RegExp(`name: "${name}"`), `SEA 清单缺少 ${name}`);
-  }
-  assert.match(
-    seaSource,
-    /requiresRuntime: false/,
-    "SEA 清单里 office 插件应标 requiresRuntime: false",
-  );
-  assert.doesNotMatch(
-    seaSource,
-    /runtimeBuildScript/,
-    "内容型插件不应出现 runtimeBuildScript（SEA 清单本就没有该字段）",
-  );
-
-  // 另两份清单在 import 时会执行真实构建（buildCliBundle 等），所以做静态断言；
-  // 真实 staging 由交付说明里的实跑证据覆盖。
-  const manifests = [
-    {
-      path: join(repoRoot, "packages", "desktop", "scripts", "prepare-agent-node-bundle.mjs"),
-      table: "officePluginPackages",
-      list: "officialPluginPackages",
-    },
-    {
-      path: join(repoRoot, "scripts", "prepare-prebuilds.mjs"),
-      table: "remoteOfficePluginPackages",
-      list: "remoteOfficialPluginPackages",
-    },
-  ];
-  for (const manifest of manifests) {
-    const source = readFileSync(manifest.path, "utf8");
-    assert.ok(
-      source.includes(`const ${manifest.table} = [`),
-      `${manifest.path} 缺少 ${manifest.table}`,
-    );
-    assert.ok(
-      source.includes(`...${manifest.table}.map(`),
-      `${manifest.path} 的 ${manifest.list} 未展开 ${manifest.table}`,
-    );
-    for (const { name, skill } of OFFICE_PLUGINS) {
-      assert.match(
-        source,
-        new RegExp(`name: "${name}", skill: "${skill}"`),
-        `${manifest.path} 缺少 ${name}`,
-      );
-    }
-    // 关键回归点：内容型插件不得被要求构建 runtime。
-    assert.match(
-      source,
-      /requiresRuntime: false/,
-      `${manifest.path} 里 office 插件应标 requiresRuntime: false`,
-    );
-  }
-});

@@ -31,7 +31,7 @@ export interface V4ComposerDraft {
 
 interface V4DraftFile {
   version: 1;
-  scopes: Record<string, V4ComposerDraft>;
+  scopes: Record<string, unknown>;
 }
 
 const STORAGE_KEY_PREFIX = "zcode-v4-composer-drafts:v1:";
@@ -72,13 +72,8 @@ function readDraftFile(key: string): V4DraftFile {
     if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.scopes)) {
       return { version: 1, scopes: {} };
     }
-    const scopes = Object.fromEntries(
-      Object.entries(parsed.scopes).flatMap(([scopeId, value]) => {
-        const draft = readDraft(value);
-        return draft ? [[scopeId, draft]] : [];
-      }),
-    );
-    return { version: 1, scopes };
+    // 一次输入只校验被访问的会话，不逐个重建整个工作区的模型和编辑器状态。
+    return { version: 1, scopes: parsed.scopes };
   } catch (error) {
     warnStorageFailure(key, error);
     return { version: 1, scopes: {} };
@@ -94,12 +89,13 @@ function readDraft(value: unknown): V4ComposerDraft | null {
   const mode = submissionModeSchema.safeParse(value.mode);
   const selection = modelSelectionSchema.safeParse(value.modelSelection);
   // 坏 options 不应连带丢掉可确定的模型身份；不读取旧 provider/model/thought 别名。
-  const identity = isRecord(value.modelSelection)
-    ? modelSelectionSchema.safeParse({
-        providerId: value.modelSelection.providerId,
-        modelId: value.modelSelection.modelId,
-      })
-    : null;
+  const identity =
+    !selection.success && isRecord(value.modelSelection)
+      ? modelSelectionSchema.safeParse({
+          providerId: value.modelSelection.providerId,
+          modelId: value.modelSelection.modelId,
+        })
+      : null;
   const modelSelection = selection.success
     ? selection.data
     : identity?.success
@@ -167,11 +163,73 @@ export function readV4ComposerDraft(
   scopeId: string,
 ): V4ComposerDraft | null {
   const key = getV4ComposerDraftStorageKey(workspacePath, workspaceIdentity);
-  const draft = readDraftFile(key).scopes[scopeId];
-  if (!draft || typeof draft.text !== "string") {
-    return null;
+  return readDraft(readDraftFile(key).scopes[scopeId]);
+}
+
+function contentRevision(value: unknown): number {
+  if (!isRecord(value)) return 0;
+  // 旧记录没有正文版本，以原更新时间为起点。改模型、权限不代表重新输入了这段文字。
+  const revision = value.contentRevision ?? value.updatedAt;
+  return typeof revision === "number" && Number.isFinite(revision) ? revision : 0;
+}
+
+type DraftContent = Pick<V4ComposerDraft, "text" | "editorStateJson" | "mention">;
+
+function sameDraftContent(value: unknown, content: DraftContent): boolean {
+  return (
+    isRecord(value) &&
+    value.text === content.text &&
+    value.editorStateJson === content.editorStateJson &&
+    (value.mention === content.mention ||
+      JSON.stringify(value.mention) === JSON.stringify(content.mention))
+  );
+}
+
+function setDraft(
+  file: V4DraftFile,
+  scopeId: string,
+  draft: Omit<V4ComposerDraft, "updatedAt">,
+  change: "edit" | "config" | "replace" = "replace",
+) {
+  const previous = file.scopes[scopeId];
+  // Root 新任务预填只携带正文与 mention，不能因此抹掉已选模式、明确空模型或思考档位。
+  const config =
+    scopeId === V4_DRAFT_SCOPE_ROOT && !draft.mode && !draft.initializeFromNewTask
+      ? readDraft(previous)
+      : null;
+  // 另一个 pane 可以在等待模型回执时已写入新正文。模型回执没有正文写权限。
+  const priorContent = change === "config" ? readDraft(previous) : null;
+  const { text, editorStateJson, mention } = priorContent ?? draft;
+  const { initializeFromNewTask } = draft;
+  const mode = draft.mode ?? config?.mode;
+  const modelSelection = draft.modelSelection ?? config?.modelSelection;
+  if (!text && !editorStateJson && !mention && !mode && !modelSelection && !initializeFromNewTask) {
+    delete file.scopes[scopeId];
+    return;
   }
-  return draft;
+  const lastRevision = contentRevision(previous);
+  const updatedAt = Math.max(Date.now(), lastRevision + 1);
+  const sameContent =
+    priorContent !== null || (change === "replace" && sameDraftContent(previous, draft));
+  // 白名单落盘；拖入附件的 File、预览 URL、预传 ref 都不是可恢复的文本输入。
+  const entry = {
+    text,
+    editorStateJson,
+    mention,
+    mode,
+    modelSelection,
+    planEnabled: draft.planEnabled ?? config?.planEnabled,
+    lastPlanTransitionId: draft.lastPlanTransitionId,
+    lastPermissionGrantId: draft.lastPermissionGrantId,
+    initializeFromNewTask,
+    updatedAt,
+    contentRevision: sameContent ? lastRevision : updatedAt,
+  };
+  Object.defineProperty(file.scopes, scopeId, {
+    value: entry,
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 export function persistV4ComposerDraft(
@@ -179,22 +237,47 @@ export function persistV4ComposerDraft(
   workspaceIdentity: string | undefined,
   scopeId: string,
   draft: Omit<V4ComposerDraft, "updatedAt">,
+  change?: "edit" | "config",
 ) {
   const key = getV4ComposerDraftStorageKey(workspacePath, workspaceIdentity);
   const file = readDraftFile(key);
-  if (
-    !draft.text.trim() &&
-    !draft.editorStateJson &&
-    !draft.mention &&
-    !draft.mode &&
-    !draft.modelSelection &&
-    !draft.initializeFromNewTask
-  ) {
-    delete file.scopes[scopeId];
-  } else {
-    file.scopes[scopeId] = { ...draft, updatedAt: Date.now() };
-  }
+  setDraft(file, scopeId, draft, change);
   return writeDraftFile(key, file);
+}
+
+/** 冻结发送时的正文版本；仅在接纳后消费。失败、切页或刷新无需用旧副本「回滚」用户输入。 */
+export function captureV4ComposerSubmission(
+  workspacePath: string,
+  workspaceIdentity: string | undefined,
+  scopeId: string,
+) {
+  const key = getV4ComposerDraftStorageKey(workspacePath, workspaceIdentity);
+  const expected = contentRevision(readDraftFile(key).scopes[scopeId]);
+  let settled = false;
+  return (createdSessionId?: string, ownedContent?: DraftContent) => {
+    if (settled) return;
+    settled = true;
+    const file = readDraftFile(key);
+    const entry = file.scopes[scopeId];
+    const current = readDraft(entry);
+    if (!current) return;
+    const clear = contentRevision(entry) === expected;
+    // 同作用域可能另有编辑器。只有发送者自己继续输入的正文才跟随首发迁移。
+    if (!clear && (!ownedContent || !sameDraftContent(current, ownedContent))) return;
+    // 同一次首发等待期间的下一条输入要随新 Session 一起迁移。写同一个桶一次完成，
+    // 避免旧实现先写目标再删源时丢掉新输入；已有目标也不能被重复回执覆盖。
+    const target = scopeId === V4_DRAFT_SCOPE_ROOT ? createdSessionId?.trim() : undefined;
+    const promote = target && target !== scopeId && !readDraft(file.scopes[target]) ? target : null;
+    if (!clear && !promote) return;
+    if (clear) {
+      current.text = "";
+      delete current.mention;
+      delete current.editorStateJson;
+    }
+    setDraft(file, promote ?? scopeId, current);
+    if (promote) delete file.scopes[scopeId];
+    writeDraftFile(key, file);
+  };
 }
 
 export function clearV4ComposerDraft(

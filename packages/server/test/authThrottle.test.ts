@@ -7,17 +7,6 @@ import {
   resolveClientAddress,
 } from "../src/authThrottle.js";
 
-/**
- * 可信代理口径 + 鉴权失败限流的契约（task-35 / A3 + G10②）。
- *
- * 这两件事**必须同批**：按 IP 限流却仍无条件采信 `X-Forwarded-For` ⇒ 攻击者每次换一个假地址，
- * 限流形同不存在。所以本文件同时钉住「默认不采信 XFF」与「限流真的会封禁」。
- *
- * **反向验证（实测过）**：
- * - 把 `resolveClientAddress` 改回「优先取 XFF 首跳」⇒ 「伪造 XFF 不能绕过限流」变红；
- * - 去掉 `check()` 里的封禁分支 ⇒ 「达到阈值后第 N+1 次被拒」变红。
- */
-
 test("可信代理解析：IP 与 CIDR 都接受，非法项被丢弃", () => {
   const ranges = parseTrustedProxies("127.0.0.1, 10.0.0.0/8 ,bad-entry, 192.168.0.0/33,,::1");
   assert.equal(ranges.length, 3, "非法项（域名、超长前缀、空项）必须被丢弃");
@@ -29,7 +18,7 @@ test("可信代理解析：IP 与 CIDR 都接受，非法项被丢弃", () => {
   assert.equal(probe("192.168.0.0/33"), false);
   assert.equal(probe("::1"), true);
   assert.equal(probe("::2"), false);
-  assert.equal(probe(undefined), false);
+  assert.equal(isTrustedProxy(undefined, ranges), false);
 });
 
 test("可信代理解析：IPv6 CIDR 按位比较（含内嵌 IPv4 与 zone）", () => {
@@ -42,6 +31,15 @@ test("可信代理解析：IPv6 CIDR 按位比较（含内嵌 IPv4 与 zone）",
   assert.equal(parseTrustedProxies("::/0").length, 1, "全零前缀必须被接受");
   assert.equal(isTrustedProxy("1.2.3.4", parseTrustedProxies("::/0")), false, "族不同不得匹配");
   assert.equal(isTrustedProxy("::1", parseTrustedProxies("::/0")), true);
+});
+
+test("可信代理：IPv6 压缩段不移动尾部，非整字节前缀只信任范围内的地址", () => {
+  const ranges = parseTrustedProxies("2001:db8::ab80/121,::ffff:192.0.2.0/120");
+  assert.equal(isTrustedProxy("2001:0db8:0:0:0:0:0:abff", ranges), true);
+  assert.equal(isTrustedProxy("2001:db8::ab7f", ranges), false);
+  assert.equal(isTrustedProxy("2001:db8:1::ab80", ranges), false);
+  assert.equal(isTrustedProxy("::ffff:c000:201", ranges), true);
+  assert.equal(isTrustedProxy("::ffff:192.0.3.1", ranges), false);
 });
 
 test("对端地址：**默认不采信 X-Forwarded-For**（伪造头换不来新额度）", () => {

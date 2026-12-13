@@ -35,6 +35,8 @@ import type { ToolEntry, ToolExecutionContext, ToolHandler } from "../types.js";
 
 const CRON_TOOL_TIMEOUT_MS = 30_000;
 const CRON_MODEL_BYTES = 32_000;
+const CRON_DELIVERY_INSTRUCTION =
+  "Scheduled and Run Now results are only available in the ZCode workbench. In bot chats, tell the user where to view them. Never promise a private, group, or topic notification or add chat delivery instructions to the prompt.";
 
 function assertNotAutomationTurn(
   context: ToolExecutionContext,
@@ -195,6 +197,7 @@ export const cronCreateToolEntry: ToolEntry = {
       "Create a persistent scheduled automation in the current workspace. It uses the host's real current clock for relative delayMinutes schedules, or a standard 5-field cron expression in the user's local timezone for absolute/recurring schedules, and survives app restarts. The prompt must describe the final scheduled work directly and must never ask the run to create, schedule, or configure another automation or call CronCreate.",
     modelInstructions: [
       "Use this only when the user explicitly asks to schedule future automatic work.",
+      CRON_DELIVERY_INSTRUCTION,
       "Interpret cron in the user's local timezone using fields: minute hour day-of-month month day-of-week. Do not convert to UTC.",
       // '8分钟后上课提醒' 既是相对延迟又是一次性提醒；旧指令里“一次性提醒就 pin
       // 绝对月日时分”的措辞覆盖了相对延迟规则，模型据此自算出 '29 7 29 7 *' 这类固定日历 cron。
@@ -304,6 +307,7 @@ export const cronUpdateToolEntry: ToolEntry = {
       "Update selected definition fields of an existing scheduled automation in the current workspace while preserving its id and run history.",
     modelInstructions: [
       "Use CronList first when the automation id is not already known. Never guess an automation id.",
+      CRON_DELIVERY_INSTRUCTION,
       "Always pass title on every CronUpdate. Rewrite it so it describes the task after the update and keeps the user's natural-language schedule phrase consistent with cron; for example, changing every 5 minutes to every 6 minutes must also update the title.",
       "Apart from the required synchronized title, only pass fields the user asked to change. Omitted fields preserve their existing values.",
       "Interpret cron in the user's local timezone using five fields: minute hour day-of-month month day-of-week. Do not convert to UTC.",

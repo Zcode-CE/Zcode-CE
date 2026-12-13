@@ -1,6 +1,6 @@
 // Modified by ZCode: 自上游 aac47556 (Apache-2.0) 移植（X1：加速回合编辑丢失）。
-// edit/retry 的 canonical intent 重发原语：rewind 截断之后，把 projection resolver 解析出的
-// canonical user intent（含附件引用、模型 Selection、goal 命令语义）重新发起为一轮。
+// edit/retry 在截断之前根据 projection 的 canonical user intent 准备并预检本次重发，
+// 截断之后只消费这份输入，不再从已改变的投影或模型目录重新解析。
 // 从 fork-edit-retry.ts 抽出：editUserQuery 与 retryTurn 共用，forkAssistant 不经过这里
 // （fork 只做 conversation-only copy，不 rewind、不重发）。
 //
@@ -8,14 +8,22 @@
 // CE 的等价件已在 commands/handlers/session-flow.ts（resolveSubmittedExecutionState 等），
 // 因此本模块从 session-flow 取解析器，不引入 input-admission.ts。功能面等价：
 // 上游 resolveSessionFallbackModelSelection = resolveSubmittedExecutionState(record, {}).modelSelection。
-import type { CommandEnvelope, CommandPayloadMap } from "@zcode/shared/zcode-protocol-v4";
+import type {
+  AttachmentRef,
+  CommandEnvelope,
+  CommandPayloadMap,
+} from "@zcode/shared/zcode-protocol-v4";
 import { isHighspeedProviderId } from "@zcode/shared";
-import type { mapAttachmentRefsToTurnAttachments } from "../attachment-refs.js";
+import { mapAttachmentRefsToTurnAttachments } from "../attachment-refs.js";
 import { resolveSubmittedExecutionState } from "./session-flow.js";
 import { inputIntentMetadataFromCanonical } from "../input-intent.js";
-import { startPromptTurn } from "../prompt-turn.js";
+import {
+  preflightPromptTurn,
+  startPromptTurnAfterPreflight,
+  V4PromptRejectedError,
+} from "../prompt-turn.js";
 import { createModelExecutionContext } from "../../../zcode-protocol/model-execution.js";
-import type { V4CommandCoreHost, V4QueuedTurnExecution, V4SessionRecordView } from "../types.js";
+import type { V4CommandCoreHost, V4SessionRecordView } from "../types.js";
 import { applyGoalCommand } from "./goal-compact.js";
 import type { ConversationEditTarget } from "../../product-projection.js";
 
@@ -27,101 +35,110 @@ export function stableAttachmentRefs(editTarget: ConversationEditTarget) {
   );
 }
 
-export async function startCanonicalIntent(
+export async function prepareCanonicalReplay(
   host: V4CommandCoreHost,
   record: V4SessionRecordView,
   envelope: CommandEnvelope,
   editTarget: ConversationEditTarget,
   text: string,
-  attachmentRefs: ReturnType<typeof stableAttachmentRefs>,
-  attachments: Awaited<ReturnType<typeof mapAttachmentRefsToTurnAttachments>>,
-  highspeed?: {
-    card: NonNullable<CommandPayloadMap["editUserQuery"]["highspeedMeta"]>;
-    modelSelection: NonNullable<CommandPayloadMap["editUserQuery"]["modelSelection"]>;
-    execution: V4QueuedTurnExecution;
-  },
-  options?: { requireQueue?: boolean },
-): Promise<void> {
+  attachmentRefs: readonly AttachmentRef[] | undefined,
+): Promise<() => Promise<void>> {
+  const edit =
+    envelope.type === "editUserQuery"
+      ? (envelope.payload as CommandPayloadMap["editUserQuery"])
+      : undefined;
   const intent = inputIntentMetadataFromCanonical(
     envelope,
     {
-      kind: editTarget.intent.kind,
-      conversationQuotes:
-        envelope.type === "editUserQuery"
-          ? ((envelope.payload as CommandPayloadMap["editUserQuery"]).conversationQuotes ??
-            editTarget.intent.conversationQuotes)
-          : editTarget.intent.conversationQuotes,
-      text: editTarget.intent.text,
-      sourceCommandId: editTarget.intent.sourceCommandId,
-      clientId: editTarget.intent.clientId,
-      queueItemId: editTarget.intent.queueItemId,
-      requestedDelivery: editTarget.intent.requestedDelivery,
-      admittedDelivery: editTarget.intent.admittedDelivery,
-      fallbackReasonCode: editTarget.intent.fallbackReasonCode,
-      modelSelection: editTarget.intent.modelSelection,
-      mode: editTarget.intent.mode,
-      planEnabled: editTarget.intent.planEnabled,
+      ...editTarget.intent,
+      conversationQuotes: edit?.conversationQuotes ?? editTarget.intent.conversationQuotes,
       attachmentRefs,
-      provenance: editTarget.intent.provenance,
     },
     text,
   );
-  const requireQueue = options?.requireQueue === true;
-  const retainQueuedTurnExecution = host.retainQueuedTurnExecution;
-  // 入队路径的凭据只能驻留内存；宿主不提供暂存能力时必须整体退回会话模型，不留半程加速。
-  const canRetainQueuedHighspeed =
-    requireQueue && highspeed !== undefined && retainQueuedTurnExecution !== undefined;
-  const appliesHighspeed = highspeed !== undefined && (!requireQueue || canRetainQueuedHighspeed);
-  if (appliesHighspeed && highspeed) {
-    intent.highspeed = highspeed.card;
-    // 编辑重发是新的一次发送：canonical intent 的模型要换成本次卡的 Selection，
-    // 不能沿用被 rewind 那轮的旧模型，否则提升时会拿加速凭据打普通端点。
-    intent.modelSelection = highspeed.modelSelection;
-  } else if (isHighspeedProviderId(intent.modelSelection?.providerId)) {
-    // Bug 根因：retry、卡过期/未重新抽到卡的 edit、宿主无法暂存凭据的入队 edit 都没有本轮执行材料，
-    // 却沿用了被 rewind 那轮持久化的 account:*-highspeed-card Selection。加速 Selection 只有与同一轮
-    // requestAuth 成对才有效：单独保留会让 Core 以 ModelRequestAuthMissing 失败，还会被固定进新的
-    // canonical intent，让后续普通发送继续携带无法使用的加速 Provider。与队列提升共用同一 resolver
-    // 退回会话常驻 Selection，只改本轮 intent、不改 session 模型（spec §3 规则 13）。
+  const attachments = await mapAttachmentRefsToTurnAttachments(record.app, attachmentRefs);
+  // 编辑是新发送，只能使用本次为当前会话准备的有效卡和成对的执行材料。
+  const highspeed =
+    intent.kind === "sendText" &&
+    edit?.highspeedMeta &&
+    edit.highspeedMeta.taskId === record.app.sessionId &&
+    edit.highspeedMeta.expiresAt > Date.now() &&
+    edit.modelSelection &&
+    edit.modelExecution &&
+    isHighspeedProviderId(edit.modelSelection.providerId)
+      ? { card: edit.highspeedMeta, selection: edit.modelSelection, execution: edit.modelExecution }
+      : undefined;
+  // 历史加速 Selection 不能脱离凭据沿用。旧输入缺选型时也要检查实际会话模型；
+  // 宿主不能暂存凭据时预先固定入队用的非加速选型，避免截断后再读会话。
+  const queueHighspeed = host.retainQueuedTurnExecution ? highspeed : undefined;
+  if (
+    !queueHighspeed &&
+    (!intent.modelSelection || isHighspeedProviderId(intent.modelSelection.providerId))
+  ) {
     intent.modelSelection = resolveSessionFallbackModelSelection(record);
   }
-  if (requireQueue) {
-    intent.requestedDelivery = "queue";
-    intent.admittedDelivery = "queue";
-    intent.fallbackReasonCode = EDIT_QUEUE_FALLBACK_REASON;
-    if (canRetainQueuedHighspeed && highspeed && retainQueuedTurnExecution) {
-      retainQueuedTurnExecution(record.app.sessionId, envelope.commandId, highspeed.execution);
-    }
+
+  const inputId = envelope.commandId;
+  const prompt = {
+    content: text,
+    inputId,
+    attachments,
+    intent: highspeed
+      ? { ...intent, highspeed: highspeed.card, modelSelection: highspeed.selection }
+      : intent,
+    modelExecution: highspeed ? createModelExecutionContext(highspeed.execution) : undefined,
+  };
+  await preflightPromptTurn(host, record, prompt);
+  if (intent.kind === "sendGoalCommand") {
+    return () =>
+      applyGoalCommand(host, record, { inputId, objective: text, intent, modelPreflighted: true });
   }
-  if (editTarget.intent.kind === "sendGoalCommand") {
-    await applyGoalCommand(host, record, {
-      inputId: envelope.commandId,
-      objective: text,
-      intent,
-    });
-    return;
-  }
-  try {
-    const started = await startPromptTurn(host, record, {
-      content: text,
-      inputId: envelope.commandId,
-      intent,
-      ...(requireQueue
-        ? { requireQueue: true }
-        : highspeed
-          ? { modelExecution: createModelExecutionContext(highspeed.execution) }
-          : {}),
-      ...(attachments ? { attachments } : {}),
-    });
-    if (requireQueue && started.admission.kind !== "queued") {
-      throw new Error("edited input was not admitted to the queue");
+
+  return async () => {
+    try {
+      await startPromptTurnAfterPreflight(host, record, prompt);
+      return;
+    } catch (error) {
+      // Core 还在收口旧轮时，新输入不能 steer。只有明确未接纳的时序冲突可以
+      // 改成独立排队；不能把超长、空输入等拒绝或结果不明的异常再投递一次。
+      if (
+        !edit ||
+        !(error instanceof V4PromptRejectedError) ||
+        (error.admissionReason !== "turn_not_steerable" && error.admissionReason !== "no_active_turn")
+      ) {
+        throw error;
+      }
+      host.logger?.warn?.("v4 editUserQuery admission recovered by queue", {
+        reason: error.message,
+        sessionId: record.app.sessionId,
+        targetRowId: edit.target.rowId,
+      });
     }
-  } catch (error) {
-    if (canRetainQueuedHighspeed) {
-      host.deleteQueuedTurnExecution?.(record.app.sessionId, envelope.commandId);
+
+    if (queueHighspeed) {
+      host.retainQueuedTurnExecution?.(record.app.sessionId, inputId, queueHighspeed.execution);
     }
-    throw error;
-  }
+    try {
+      const queued = await startPromptTurnAfterPreflight(host, record, {
+        content: text,
+        inputId,
+        attachments,
+        requireQueue: true,
+        intent: {
+          ...(queueHighspeed ? prompt.intent : intent),
+          requestedDelivery: "queue",
+          admittedDelivery: "queue",
+          fallbackReasonCode: EDIT_QUEUE_FALLBACK_REASON,
+        },
+      });
+      if (queued.admission.kind !== "queued") {
+        throw new Error("edited input was not admitted to the queue");
+      }
+    } catch (error) {
+      if (queueHighspeed) host.deleteQueuedTurnExecution?.(record.app.sessionId, inputId);
+      throw error;
+    }
+  };
 }
 
 /**

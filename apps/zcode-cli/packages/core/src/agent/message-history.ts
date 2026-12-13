@@ -21,14 +21,9 @@ import {
 import { SYSTEM_REMINDER_SOURCES, type SystemReminderSource } from "../system-reminder/source.js";
 
 // Tool call from model (simple type, no brand)
-export interface ToolCallInput {
+export interface ToolCallInput extends ModelToolCall {
   /** 仅当这次调用由 DeferredToolCall 包装产生时存在；执行链按目标 name/input 判定。 */
   modelCallWrapper?: ModelCallWrapper;
-  id: string;
-  name: string;
-  input: unknown;
-  /** 本次响应内的块到达序号；旧数据可缺失，见上游 v3.18.2 docs/design/v2/model/assistant-block-order.md。 */
-  blockIndex?: number;
 }
 
 // 仅模型协议出口和原始调用诊断使用；内部消费者始终读取目标 name/input。
@@ -226,12 +221,7 @@ export class MessageHistoryImpl implements MessageHistory {
                 ...(content.length > 0 ? [{ type: "text" as const, text: content }] : []),
               ]
             : content,
-        toolCalls: toolCalls?.map((tc) => ({
-          id: tc.id,
-          name: tc.name,
-          input: tc.input,
-          ...(tc.modelCallWrapper ? { modelCallWrapper: tc.modelCallWrapper } : {}),
-        })),
+        toolCalls: toolCalls?.map(cloneHistoryToolCall),
         ...(model ? { providerId: model.providerId, modelId: model.modelId } : {}),
       },
       ...(tokens ? { tokens: cloneTokenUsageInfo(tokens) } : {}),
@@ -404,12 +394,7 @@ export function createRuntimeAssistantEntry(
               ...(content.length > 0 ? [{ type: "text" as const, text: content }] : []),
             ]
           : content,
-      toolCalls: toolCalls?.map((toolCall) => ({
-        id: toolCall.id,
-        name: toolCall.name,
-        input: toolCall.input,
-        ...(toolCall.modelCallWrapper ? { modelCallWrapper: toolCall.modelCallWrapper } : {}),
-      })),
+      toolCalls: toolCalls?.map(cloneHistoryToolCall),
       ...(model ? { providerId: model.providerId, modelId: model.modelId } : {}),
     },
     ...(tokens ? { tokens: cloneTokenUsageInfo(tokens) } : {}),
@@ -420,8 +405,7 @@ export function createRuntimeAssistantEntry(
 // assistant 内容块顺序（blockIndex）
 // ============================================================
 // 设计依据：上游 zai-org/ZCode v3.18.2 的 apps/zcode-cli/docs/design/v2/model/assistant-block-order.md。
-// CE 没有服务端内置工具轮次：一条持久化 assistant 消息始终产出一条 assistant entry，
-// 所以这里只有 content 与 tool 两种块，也没有 compact 分组键。
+// 服务端执行结果跟随调用保存在同一 assistant 中，只有本地工具另产出 tool 消息。
 
 /**
  * 有序 assistant 的一个块。所有块都带 blockIndex；旧数据（缺序号）走 createRuntimeAssistantEntry。
@@ -508,12 +492,14 @@ function createOrderedAssistantEntry(
   return assistantEntry(content.length > 0 ? content : "", toolCalls, model, tokens);
 }
 
-// 只复制模型历史需要的字段；providerExecuted 等运行时标记不进入历史，live 与冷恢复构造的结果一致。
 function cloneHistoryToolCall(call: ToolCallInput): ToolCallInput {
   return {
     id: call.id,
     name: call.name,
     input: call.input,
+    ...(call.providerExecuted
+      ? { providerExecuted: true, providerResult: call.providerResult }
+      : {}),
     ...(call.modelCallWrapper ? { modelCallWrapper: call.modelCallWrapper } : {}),
   };
 }

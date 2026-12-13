@@ -1,4 +1,8 @@
-import type { ConversationRow, ToolCallRow } from "@zcode/shared/zcode-protocol-v4";
+import {
+  isLocalToolCallRow,
+  type ConversationRow,
+  type ToolCallRow,
+} from "@zcode/shared/zcode-protocol-v4";
 import type { WorkflowDraftPosition } from "@/ToolCallBlocks/shared.js";
 import {
   isPlainRecord,
@@ -30,7 +34,7 @@ export function buildWorkflowDraftByToolCallId(
   const failuresByLineageTurn = new Map<string, number>();
 
   for (const row of rows ?? []) {
-    if (row.kind !== "toolCall") continue;
+    if (!isLocalToolCallRow(row)) continue;
     const lineage = workflowDraftLineage(row);
     if (lineage === undefined) continue;
 

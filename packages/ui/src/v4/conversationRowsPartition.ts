@@ -1,7 +1,7 @@
 import type { ConversationRow } from "@zcode/shared/zcode-protocol-v4";
 
 /**
- * rows.window 的「冻结历史 + 尾轮」分区（spec：docs/ui/chat-virtual-scroll.md「每帧派生成本」）。
+ * rows.window 的「冻结历史 + 尾轮」分区。
  *
  * 只是行数组的视图类型，不上 wire，没有 schema；构造与缓存在 conversationProjectionStore。
  * 上游把它放在 shared/zcode-protocol-v4/rows.ts，让插件 UI 等 domain 层只依赖协议类型；

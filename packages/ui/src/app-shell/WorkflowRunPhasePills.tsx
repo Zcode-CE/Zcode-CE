@@ -22,7 +22,7 @@ import {
 import type { WorkflowActorInstance } from "@/app-shell/workflowRunPanel.js";
 
 /**
- * 详情页脊线上药丸的接线（docs/dynamic-workflow/presentation.md「The spine」）。从
+ * 详情页脊线上药丸的接线。从
  * WorkflowRunPhaseList.tsx 拆出（max-lines 门）：那里只管节的开合、落点与留白，药丸怎么命名、怎么打开、
  * 尾槽写什么全在这里。纯函数工厂：清单每帧调用一次拿到三把闭包，没有自己的状态。
  */

@@ -64,6 +64,9 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 export function buildWebServiceUrl(host: string, port: number): string {
+  // 通配地址只用于监听。服务端 Host 白名单不接受它，探活和本机管理请求必须走回环。
+  if (host === "0.0.0.0") host = "127.0.0.1";
+  if (host === "::" || host === "[::]") host = "::1";
   // IPv6 字面量要加方括号，否则拼出来的 URL 不可解析（探活会永远 port-closed）。
   const normalizedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return `http://${normalizedHost}:${port}`;

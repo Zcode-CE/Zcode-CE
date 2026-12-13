@@ -168,6 +168,15 @@ export function getWindowControllerTaskListRegistry(
           for (const [queryKey, cached] of queryCache) {
             const touchesWorkspace = queryContainsWorkspace(cached.query, address);
             if (!touchesWorkspace) continue;
+            // 未读查询含置顶项。只有变更前后都确定已读时才能跳过；
+            // 未读行的标题、排序、置顶或连接代际变化仍要刷新。
+            if (
+              cached.query.onlyUnread &&
+              previous &&
+              previous.meta.unreadAt == null &&
+              next?.meta.unreadAt == null
+            )
+              continue;
             // 以前任意 task delta 都 clear 全部 query。只有明确掌握旧 row 时，
             // 才按变更前后 membership 精确失效；缺少旧 row 时无法排除它曾属于其他 kind，
             // 因此对当前 workspace 保守失效，避免 timeline/active 留下陈旧项。

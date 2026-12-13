@@ -28,7 +28,6 @@ import {
   effectiveFocusedPaneId,
   MAX_WORKBENCH_PANES,
   paneWorkspaceKey,
-  PRIMARY_LEAF,
   usePaneLayoutStore,
   V4_PRIMARY_PANE_ID,
   type PaneSplitSide,
@@ -81,8 +80,6 @@ interface V4WorkspaceChatAreaProps {
   provider?: ZCodeProvider;
   /** primary pane createSession/fork 后接入既有选择路径（handleSelectTask）。 */
   onSessionCreated?: (sessionId: string) => void;
-  /** primary pane 会话删除后回 draft（shell 起新草稿）。 */
-  onSessionDeleted?: () => void;
   /**
    * 草稿态 composer contextHeader（m5：workspace 菜单 + Git 分支），
    * 仅下发给 primary pane——其余 pane 的 draft 不承载壳级 workspace 切换。
@@ -150,7 +147,6 @@ export function V4WorkspaceChatArea({
   activeSelectionSideChatSessionId = null,
   provider,
   onSessionCreated,
-  onSessionDeleted,
   draftComposerHeader,
   onPrimaryDraftDropTargetControllerChange,
   gitSummary,
@@ -276,7 +272,6 @@ export function V4WorkspaceChatArea({
       activeSelectionSideChatSessionId,
       provider,
       onSessionCreated,
-      onSessionDeleted,
       draftComposerHeader,
       onPrimaryDraftDropTargetControllerChange,
       gitSummary,
@@ -321,7 +316,6 @@ export function V4WorkspaceChatArea({
       activeSelectionSideChatSessionId,
       provider,
       onSessionCreated,
-      onSessionDeleted,
       draftComposerHeader,
       onPrimaryDraftDropTargetControllerChange,
       gitSummary,

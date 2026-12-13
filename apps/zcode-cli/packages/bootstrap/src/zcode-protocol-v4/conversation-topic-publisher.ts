@@ -34,6 +34,7 @@ import {
   coalesceConversationDeltas,
   filterConversationDeltasForProfile,
   filterConversationRowsForProfile,
+  isLocalToolCallRow,
   utf8JsonByteLength,
 } from "@zcode/shared/zcode-protocol-v4";
 import {
@@ -473,7 +474,7 @@ export class ConversationTopicPublisher {
     const plans = snapshot.rows.window
       .filter(
         (row): row is ToolCallRow =>
-          row.kind === "toolCall" &&
+          isLocalToolCallRow(row) &&
           row.toolName === "ExitPlanMode" &&
           TERMINAL_PLAN_STATUSES.has(row.status) &&
           hasPlanMarkdown(row),

@@ -5,8 +5,11 @@
  * 这里只读取 workspace presentation（mode/slash commands）；模型选择事实由目标 Host View 提供。
  */
 import type { IZCodeSessionService } from "@zcode/services";
-import { type ZCodeProvider, type ZCodeWorkspacePrepareResult } from "@zcode/shared";
-import { getChatErrorMessage } from "@/lib/chatPrepareError.js";
+import {
+  normalizeUnknownError,
+  type ZCodeProvider,
+  type ZCodeWorkspacePrepareResult,
+} from "@zcode/shared";
 import { logger } from "@/logger.js";
 import { zcodeWorkspacePresentationToConfigOptions } from "@/lib/zcodeSessionProjection.js";
 
@@ -35,7 +38,7 @@ export async function prepareWorkspaceWithZCodeSessionService(params: {
       workspaceIdentity: params.workspaceIdentity ?? null,
       provider: params.provider,
       durationMs: Date.now() - startedAt,
-      error: getChatErrorMessage(error),
+      error: normalizeUnknownError(error).message,
     });
     throw error;
   }

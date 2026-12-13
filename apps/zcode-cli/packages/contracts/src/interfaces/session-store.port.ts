@@ -2,6 +2,7 @@
 // ============================================================
 // Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入 assistant 内容块的
 // 可选 `blockIndex` 与读边界排序（`orderAssistantBlockParts` 等）；旧数据无该字段时保持物理序。
+// Modified by ZCode: 对齐 82a618d4 的可选持久终态和所属项目；删除预检只读。
 
 import type {
   MessageId,
@@ -47,6 +48,8 @@ export type SessionTaskType = (typeof SESSION_TASK_TYPES)[number];
 
 export const SESSION_TITLE_SOURCES = ["default", "first_input", "generated", "custom"] as const;
 export type SessionTitleSource = (typeof SESSION_TITLE_SOURCES)[number];
+
+export type SessionLastOutcome = "completed" | "error" | "interrupted";
 
 export const MESSAGE_VISIBILITIES = ["user-visible", "model-only"] as const;
 export type MessageVisibility = (typeof MESSAGE_VISIBILITIES)[number];
@@ -151,6 +154,8 @@ export interface SessionInfo {
   id: SessionId;
   projectID: ProjectId;
   workspaceID?: WorkspaceId;
+  /** 首次持久化时的所属项目；旧行缺省，directory 仍是执行目录。 */
+  ownerProjectPath?: string;
   parentID?: SessionId;
   traceID?: TraceId;
   taskType: SessionTaskType;
@@ -161,6 +166,8 @@ export interface SessionInfo {
   titleSource?: SessionTitleSource;
   titleMessageID?: MessageId;
   version: string;
+  /** CLI 最后一次明确的轮次结果。缺省不等于成功，也不代表运行中。 */
+  lastOutcome?: SessionLastOutcome;
   shareURL?: string;
   summaryAdditions?: number;
   summaryDeletions?: number;
@@ -181,6 +188,8 @@ export interface CreateSessionInput {
   id: SessionId;
   projectID: ProjectId;
   workspaceID?: WorkspaceId;
+  /** 由运行时证明的项目路径；重复写入不得更改或补齐已有行。 */
+  ownerProjectPath?: string;
   parentID?: SessionId;
   traceID?: TraceId;
   taskType?: SessionTaskType;
@@ -252,6 +261,7 @@ export interface ForkCommitBundle {
 
 export interface UpdateSessionInput {
   id: SessionId;
+  lastOutcome?: SessionLastOutcome;
   directory?: string;
   path?: string | null;
   timeUpdated?: number;
@@ -301,14 +311,30 @@ export interface SessionRevert {
 
 export interface ListSessionsInput {
   projectID?: ProjectId;
-  /** undefined = 不按 identity 过滤；null = 仅本地/legacy 空 identity；字符串 = 精确 workspace identity。 */
+  /** null 仅 SQL NULL，字符串精确匹配；省略时有项目只取本地，无项目则不按身份过滤。 */
   workspaceID?: WorkspaceId | null;
+  /** 所属项目精确匹配；只有旧空归属行才使用原目录或已证明的工作树目录。 */
+  ownerProjectPath?: string;
+  legacyDirectories?: readonly string[];
+  /** 独立的执行目录条件，不替代所属项目。 */
   directory?: string;
   path?: string;
   roots?: boolean;
   taskTypes?: SessionTaskType[];
   includeArchived?: boolean;
   limit?: number;
+}
+
+/** 同一读快照的预检事实，不授予恢复或删除权限。删除凭据使用自己的归属字段。 */
+export interface SessionDeletionState {
+  status: "present" | "softDeleted" | "deleting" | "deleted";
+  directory: string;
+  ownerProjectPath?: string;
+  workspaceID?: WorkspaceId;
+  archived: boolean;
+  updatedAt?: number;
+  /** 只有 false 表示已查且空闲；本进程中的运行和待执行状态由运行时另行检查。 */
+  busy: boolean | "unchecked";
 }
 
 export interface ClaimLegacySessionWorkspaceInput {
@@ -769,6 +795,9 @@ export interface ToolPart {
   messageID: MessageId;
   type: "tool";
   callID: string;
+  /** 服务端工具不交给本地调度。输出只存一份，按编码从 state.output / error 恢复。 */
+  providerExecuted?: true;
+  providerResult?: { encoding: "text" | "json"; blockIndex?: number };
   /** 同一 assistant 内本地工具的声明序号；旧记录可缺失，不能用落盘顺序代替。 */
   declarationIndex?: number;
   /**
@@ -1179,9 +1208,19 @@ export interface SessionStorePort {
   updateSession(input: UpdateSessionInput): Promise<SessionInfo>;
   getSession(sessionID: SessionId): Promise<SessionInfo | null>;
   listSessions(input?: ListSessionsInput): Promise<SessionInfo[]>;
+  /** 缺失返回 null。即使会话行已清除，仍能查到独立删除凭据。 */
+  getSessionDeletionState?(
+    sessionID: SessionId,
+    options?: { skipActivity?: boolean },
+  ): Promise<SessionDeletionState | null>;
+  /** 只返回同身份、无删除标记的空归属目录；调用方核验后才能传入 legacyDirectories。 */
+  listLegacySessionDirectories?(
+    workspaceID: WorkspaceId | null | undefined,
+    ownerProjectPath?: string,
+  ): Promise<string[]>;
   /**
    * 用 host task-index allowlist 为旧远端 session 补写 workspace identity。
-   * 实现必须同时校验 id、directory 与 workspace_id is null，禁止覆盖已有 identity。
+   * 实现必须校验 id、directory、空归属、空身份且未删除，禁止覆盖已有 identity。
    */
   claimLegacySessionWorkspace?(input: ClaimLegacySessionWorkspaceInput): Promise<number>;
   /**

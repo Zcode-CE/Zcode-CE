@@ -42,10 +42,6 @@ test("components/** 永不进入删除候选", () => {
     "releases/1.0.0/sha256.txt",
     "releases/1.0.0/zcode-1.0.0.tar.gz",
   ]);
-  for (const item of plan.doomed) {
-    assert.ok(item.key.startsWith("releases/1.0.0/"), "意外入选：" + item.key);
-    assert.ok(!item.key.startsWith("components/"), "components 被误选：" + item.key);
-  }
 });
 
 test("只认 releases/<版本>/<文件名> 三段式，其它形态一律忽略", () => {

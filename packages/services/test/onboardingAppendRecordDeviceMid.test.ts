@@ -62,7 +62,7 @@ test("核心：文件不存在时，appendRecord 落的是宿主解析的设备�
   });
 });
 
-test("已有文件：以文件内 deviceMid 为权威，appendRecord 不得改写（含 mismatch 时沿用旧值）", async () => {
+test("已有文件：设备身份不一致时沿用原值，告警不记录宿主标识和浏览器指纹", async (t) => {
   await withDataDir(async (recordPath) => {
     await mkdir(dirname(recordPath), { recursive: true });
     await writeFile(
@@ -77,9 +77,14 @@ test("已有文件：以文件内 deviceMid 为权威，appendRecord 不得改�
       loadUserId: async () => USER,
       resolveDeviceMid: async () => "SHOULD-NOT-BE-USED",
     });
+    const warn = t.mock.method(console, "warn");
     await service.appendRecord(WEB_FINGERPRINT, entry());
+    const warnings = warn.mock.calls.map((call) => call.arguments.join(" ")).join("\n");
+    assert.match(warnings, /deviceMid mismatch.*keep existing/);
+    assert.ok(!warnings.includes(HOST_DEVICE_MID) && !warnings.includes(WEB_FINGERPRINT));
     const raw = JSON.parse(await readFile(recordPath, "utf8")) as { deviceMid?: string };
     assert.equal(raw.deviceMid, HOST_DEVICE_MID, "已有文件的 deviceMid 不得被 appendRecord 改写");
+    assert.equal((await service.getLatestEntry())?.occupation, "developer");
   });
 });
 

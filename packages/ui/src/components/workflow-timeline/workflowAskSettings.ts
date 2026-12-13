@@ -1,9 +1,5 @@
-// ============================================================
-// 确认窗里可调的两项 run 设置：纯规则
-// ============================================================
-// docs/dynamic-workflow/launch.md「Adjusting the settings in the window」；外观见
-// docs/dynamic-workflow/presentation.md「The confirmation window」。
-//
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
+// 确认窗里可调的两项 run 设置：纯规则。
 // 与「配置」弹层是同一份草稿、同一条「改了什么」的判断（workflowRunSettings.ts），差别只在起点与出口：
 // 起点读的是这次调用的入参（CLI resolveInput 归一化过的值），出口是 Allow 应答的 `content`，用工具
 // 自己的字段名与三态——agent 侧据此只有一套解析（contracts 的 WorkflowSettingsAdjustmentSchema）。

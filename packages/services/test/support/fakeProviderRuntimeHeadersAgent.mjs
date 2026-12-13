@@ -33,7 +33,7 @@ const sessionId = process.env.FAKE_AGENT_SESSION_ID ?? "sess-1";
 const workspacePath = process.env.FAKE_AGENT_WORKSPACE ?? process.cwd();
 const autoRequest = process.env.FAKE_AGENT_AUTO_REQUEST === "1";
 const triggerFile = process.env.FAKE_AGENT_TRIGGER_FILE;
-/** 触发文件第二行可覆盖 mode（用于同一进程内切换 accountAccess.mode 的用例）。 */
+/** 触发文件第二行可覆盖 mode 或用 cancel 取消指定请求。 */
 let modeOverride = "";
 
 const PROVIDER_ID = "zai-start-plan";
@@ -102,9 +102,27 @@ function handle(message) {
 
   if (typeof message.method !== "string" || message.id === undefined) return;
 
+  if (message.method === "workspace/updateInteractionPreferences") {
+    const { workspace, preferences } = message.params;
+    record({ kind: preferences.askUserQuestionAutoResolutionEnabled ? "auto-on" : "auto-off" });
+    send({ id: message.id, result: { workspace, ...preferences, snoozedInteractionCount: 0 } });
+    return;
+  }
+  if (message.method === "workspace/updateModelIoPreferences") {
+    const { workspace, preferences } = message.params;
+    record({ kind: preferences.fullRetentionEnabled ? "retain-all" : "retain-default" });
+    send({ id: message.id, result: { workspace, ...preferences, updatedSessionCount: 0 } });
+    return;
+  }
+
   // 冷恢复附加目录用例：记录 v4 订阅参数并回一个最小合法 ACK。
   if (message.method === "v4/conversation/subscribe") {
     record({ kind: "v4-subscribe", params: message.params });
+    record({
+      kind: "workspace",
+      workspacePath: process.env.ZCODE_WORKSPACE_PATH,
+      workspaceIdentity: process.env.ZCODE_WORKSPACE_IDENTITY,
+    });
     send({
       id: message.id,
       result: {
@@ -176,6 +194,17 @@ if (triggerFile) {
     if (!raw || raw === lastToken) return;
     lastToken = raw;
     const [nextRequestId, nextMode] = raw.split("\n");
+    if (nextMode === "cancel") {
+      send({
+        method: "interaction/providerRuntimeHeadersCancelled",
+        params: {
+          workspace: { workspacePath, workspaceKey: workspacePath },
+          sessionId,
+          requestId: nextRequestId,
+        },
+      });
+      return;
+    }
     if (nextMode) modeOverride = nextMode.trim();
     requestRuntimeHeaders(nextRequestId?.trim() || undefined);
   }, 20);

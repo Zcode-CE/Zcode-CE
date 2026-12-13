@@ -1,56 +1,98 @@
-import { ZCODE_AGENT_PROVIDER } from "@zcode/shared";
+// Modified by ZCode: 参考 82a618d4 task-facts，只投影到 CE 既有行，不接管归属或组织态。
+import { resolveWorkspaceKey, ZCODE_AGENT_PROVIDER, type ZCodeTaskMeta } from "@zcode/shared";
+import {
+  SESSIONS_INDEX_RECONCILE_LIMIT,
+  taskStatusFromOutcome,
+} from "@zcode/shared/zcode-protocol-v4";
 import type { TaskIndexRepo } from "#src/session/taskIndexRepo.js";
 import type { IZCodeAgentService, ZCodeAgentWorkspaceTarget } from "#src/zcode-agent/zcodeAgent.js";
 
-/** 协议 schema 单次上限也是 256；索引行多于它就分批对账。 */
-const RECONCILE_BATCH_SIZE = 256;
-
-/**
- * 冷基线快照之后校准 task index 的漂移行。
- *
- * 为什么需要它：sessions-index 的 snapshot 只覆盖列表可见会话（类型过滤 + 条数上限），
- * 所以"索引有行、快照里没有"既可能是分页/过滤差异，也可能是 CLI 侧确实删了。
- * 唯一能区分的是 CLI 的持久事实，因此只对这批 ID 发 reconcile 查询。
- *
- * 两条判据（与上游 3.16.2 一致）：
- * - 只消费 CLI 明确报告的删除（`deleted === true`）：列表缺席不是删除，不能据 `exists:false`
- *   反推删除——宿主索引里的行可能来自历史迁移或尚未落盘的导入，静默删掉用户会话不可逆。
- * - 旧 CLI 没有该能力时整体跳过，保持既有轮询语义，不用启发式补位。
- *
- * CE 的 CLI session store 目前没有软删列（上游 time_deleted 属另一波 store 改动），
- * 所以今天的 reconcile 不会返回 `deleted:true`——这条链在 store 支持软删后自动生效。
- */
+/** 只查冷快照缺席的已有行。列表缺席或 getSession 未命中都不是删除。 */
 export async function reconcileTaskIndexDrift(params: {
   target: ZCodeAgentWorkspaceTarget;
   visibleSessionIds: ReadonlySet<string>;
   agentService: Pick<IZCodeAgentService, "reconcileSessionsIndexV4">;
   taskIndexRepo: Pick<TaskIndexRepo, "listTaskMetas" | "updateTaskState">;
   isCurrent: () => boolean;
-  onRemoved: () => void;
+  onChanged: (
+    taskId: string,
+    meta: ZCodeTaskMeta | undefined,
+    reason: "task_deleted" | "task_title_changed" | "task_status_changed",
+  ) => void;
 }): Promise<void> {
   const reconcile = params.agentService.reconcileSessionsIndexV4;
-  if (!reconcile) return;
   const { target, taskIndexRepo, isCurrent } = params;
+  if (!reconcile || !isCurrent()) return;
   const rows = await taskIndexRepo.listTaskMetas({ ...target, provider: ZCODE_AGENT_PROVIDER });
-  const ids = rows
-    .filter((row) => !params.visibleSessionIds.has(row.taskId))
-    .map((row) => row.taskId);
-  for (let offset = 0; offset < ids.length; offset += RECONCILE_BATCH_SIZE) {
-    if (!isCurrent()) return;
-    const result = await reconcile({
-      ...target,
-      sessionIds: ids.slice(offset, offset + RECONCILE_BATCH_SIZE),
-    });
+  const workspaceKey = resolveWorkspaceKey(target);
+  const batch = new Map<string, ZCodeTaskMeta>();
+  let offset = 0;
+  while (offset < rows.length && isCurrent()) {
+    batch.clear();
+    while (offset < rows.length && batch.size < SESSIONS_INDEX_RECONCILE_LIMIT) {
+      const row = rows[offset++]!;
+      if (
+        params.visibleSessionIds.has(row.taskId) ||
+        row.workspacePath !== target.workspacePath ||
+        resolveWorkspaceKey(row) !== workspaceKey
+      )
+        continue;
+      batch.set(row.taskId, row);
+    }
+    if (!batch.size) break;
+    const result = await reconcile({ ...target, sessionIds: [...batch.keys()] });
     for (const fact of result.sessions) {
       if (!isCurrent()) return;
-      // exists:false 只说明这次查询没命中（身份不匹配、分页外、导入未落盘），不是删除。
-      if (!fact.deleted) continue;
-      await taskIndexRepo.updateTaskState({
-        ...target,
-        taskId: fact.sessionId,
-        patch: { deleted: true },
-      });
-      if (isCurrent()) params.onRemoved();
+      const baseline = batch.get(fact.sessionId);
+      // 结果没有工作区字段，只允许消费本批明确请求的每个 ID 一次。
+      if (!baseline) continue;
+      batch.delete(fact.sessionId);
+      if (!fact.exists || fact.updatedAt < baseline.updatedAt) continue;
+
+      const status = taskStatusFromOutcome(fact.lastOutcome);
+      const acceptTitle = !baseline.titleOverridden && !!fact.title.trim();
+      const title = acceptTitle ? fact.title : baseline.title;
+      const titleOverridden =
+        !!baseline.titleOverridden || (acceptTitle && fact.titleSource === "custom");
+      const titleChanged =
+        title !== baseline.title || titleOverridden !== !!baseline.titleOverridden;
+      const statusChanged = status !== undefined && status !== baseline.status;
+      const clearError = status === "completed" && baseline.lastError !== undefined;
+      if (
+        !fact.deleted &&
+        !titleChanged &&
+        !statusChanged &&
+        !clearError &&
+        fact.createdAt === baseline.createdAt &&
+        fact.updatedAt === baseline.updatedAt
+      )
+        continue;
+
+      const meta = await taskIndexRepo.updateTaskState(
+        {
+          ...target,
+          taskId: fact.sessionId,
+          patch: fact.deleted
+            ? { deleted: true }
+            : {
+                ...(titleChanged ? { title, titleOverridden } : {}),
+                ...(statusChanged ? { status } : {}),
+                ...(clearError ? { lastError: undefined } : {}),
+                updatedAt: fact.updatedAt,
+              },
+        },
+        { baseline, createdAt: fact.deleted ? baseline.createdAt : fact.createdAt, isCurrent },
+      );
+      if (!meta || !isCurrent()) continue;
+      params.onChanged(
+        fact.sessionId,
+        fact.deleted ? undefined : meta,
+        fact.deleted
+          ? "task_deleted"
+          : titleChanged && !statusChanged && !clearError
+            ? "task_title_changed"
+            : "task_status_changed",
+      );
     }
   }
 }

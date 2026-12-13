@@ -134,26 +134,5 @@ export function useRemoteConnectionLogs(activeRequestId?: string | null) {
     setConnectionLogs([]);
   };
 
-  const appendConnectionLog = (level: RemoteConnectionLogEntry["level"], message: string) => {
-    setConnectionLogs((currentLogs) => [
-      ...currentLogs,
-      {
-        id: `${Date.now()}-${currentLogs.length}`,
-        level,
-        message,
-        timestamp: new Date().toLocaleTimeString(undefined, {
-          hour12: false,
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
-      },
-    ]);
-  };
-
-  return {
-    connectionLogs,
-    resetConnectionLogs,
-    appendConnectionLog,
-  };
+  return { connectionLogs, resetConnectionLogs };
 }

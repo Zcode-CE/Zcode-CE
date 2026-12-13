@@ -92,7 +92,7 @@ test("localPath：同前缀的兄弟目录不被误判为目录内（防 startsW
   });
 });
 
-test("localPath：\`..\` 穿越被拒绝", async () => {
+test("localPath：`..` 穿越被拒绝", async () => {
   await withIsolatedDataRoot(async () => {
     const root = botAttachmentAllowedRoot();
     await mkdir(join(root, "bot-1"), { recursive: true });

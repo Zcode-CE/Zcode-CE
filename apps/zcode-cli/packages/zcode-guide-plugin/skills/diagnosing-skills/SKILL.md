@@ -1,6 +1,6 @@
 ---
 name: diagnosing-skills
-description: Use to diagnose and fix ZCode skill configuration problems in the ZCode client. Applies when a skill is not discovered, is installed but does not trigger automatically, is shadowed by a higher-precedence skill of the same name, is disabled by configuration, has a SKILL.md frontmatter error, fails to load because its description is too long, or disappears because the plugin providing it is disabled. Provides the discovery order, how to inspect skills in the client, common pitfalls, and a step-by-step localization and repair workflow.
+description: Diagnose ZCode skills that are missing, disabled, shadowed, or not triggering. Check SKILL.md frontmatter errors, skill_description_too_long warnings, plugin status, and discovery order.
 ---
 
 # Diagnosing Skill Configuration
@@ -20,15 +20,17 @@ A person inspects skills in **Settings → Skills** and the **`/` menu** (the Sk
 
 Within a level, `.zcode` is scanned before `.agents`. A skill's identity is its **file path**, so same-named skills at different paths are **all discovered**, but only the first in discovery order is loaded — higher-precedence copies shadow the rest. Directories beginning with `.` (except `.system`) and `node_modules` are skipped.
 
-## 2. SKILL.md format (two-tier failure model)
+## 2. SKILL.md format and diagnostics
 
 A skill is a directory containing a `SKILL.md`. Frontmatter is a `---`-delimited block of flat `key: value` lines (indented keys are ignored; use `>` or `|` for multi-line values). The recognized keys are `name`, `description`, `when_to_use`, `license`, and `metadata`.
 
-**Fails to load (the skill is dropped)**: frontmatter is present but `name` is missing, `description` is missing, or `description` exceeds 1024 characters.
+**Cannot load in the agent**: if frontmatter is present, the agent requires both `name` and `description`.
+
+**Loads with a warning**: `skill_description_too_long` means discovery shortened the description to at most 1024 UTF-16 code units without splitting a surrogate pair. The skill remains available. This limit does not change `SKILL.md` or truncate its instructions.
 
 **Loads but may not trigger**: no frontmatter at all — `name` defaults to the directory name and `description` is empty, leaving the model nothing to match on; a malformed line is skipped.
 
-**Triggering**: a skill's `name`, `description` (truncated to ~250 characters), and `when_to_use` are presented to the model, which decides on its own whether to invoke the skill. There is no keyword matcher — **a description that clearly states "when to use this" is what makes a skill discoverable to the model.**
+**Triggering**: the model decides whether to invoke a skill. It normally sees the name and roughly the first 250 characters of `description` and `when_to_use` combined. If the list exceeds its budget, it sees only names and paths. Put the trigger conditions first.
 
 ## 3. How to inspect skills
 
@@ -39,12 +41,12 @@ A skill is a directory containing a `SKILL.md`. Frontmatter is a `---`-delimited
 
 1. **Not discovered — wrong directory** — absent from the Skills list. It is not directly under a discovery root, or the file is not named `SKILL.md` (case-sensitive on Linux). → Move the skill directory under a real root: `~/.zcode/skills/<name>/SKILL.md` or `<repo>/.zcode/skills/<name>/SKILL.md`.
 2. **Skipped inside a dot-directory** — a skill under, for example, `~/.zcode/skills/.foo/` never appears. Directories beginning with `.` (except `.system`) are excluded. → Rename to remove the leading `.`.
-3. **Not triggering — weak or empty description** — it appears but the model never invokes it. Without frontmatter the description is empty, and it is truncated to ~250 characters when presented. → Add a frontmatter `description` and `when_to_use`, front-loading the trigger wording within the first ~250 characters.
+3. **Not triggering — weak or empty description** — the skill appears but the model never invokes it. → Describe when to use the skill in the first sentence of `description`. Check that the trigger wording fits in the model's shorter preview.
 4. **Shadowed by a higher-precedence skill of the same name** — your edits have no effect. On load the first same-named skill wins; user overrides workspace overrides plugin, and a deeper working-directory location overrides the repository root. → Find the higher-precedence copy in discovery order and rename or remove it.
 5. **Disabled by configuration** — a known-good skill disappears entirely. The configuration disables it by absolute path. → In `~/.zcode/cli/config.json` (or the workspace `.zcode/config.json`), set that path's `enable` to `true` or remove the override.
 6. **Frontmatter parse error or wrong shape** — `name`/`description` missing or garbled. The parser reads only top-level scalars; indented keys are ignored, and multi-line values need `>` or `|`. → Keep `name`/`description` as top-level scalars and use `description: >` with an indented continuation for long text.
 7. **Missing SKILL.md** — the directory exists but the skill never appears. → Ensure the file is named exactly `SKILL.md`.
-8. **Description too long (over 1024 characters)** — the skill is dropped. → Trim `description` under 1024 characters and move detail into the body.
+8. **`skill_description_too_long` warning** — the end of the description is missing from the list, but the skill still loads. → Keep the trigger conditions at the start of `description` and move detailed instructions into the body.
 9. **An `.agents` copy is shadowed by a same-named `.zcode` copy** — it is discovered but the `.zcode` copy is what loads, because `.zcode` is scanned first within a level. → Remove the `.zcode` duplicate or rename one.
 10. **A plugin skill disappears because the plugin is disabled or suppressed** — a disabled plugin contributes no skill roots. → Enable the plugin in **Settings → Plugin Management**, or remove it from the suppressed-built-ins list.
 11. **Path-versus-name confusion** — a skill is invoked by `name` or `plugin:skill`, not by file path and not with a leading `/`. → Reference the exact name.
@@ -54,8 +56,8 @@ A skill is a directory containing a `SKILL.md`. Frontmatter is a `---`-delimited
 
 1. **Is the subsystem on?** In `~/.zcode/cli/config.json` (and the workspace file) confirm the skill feature and `skills.enabled`; either being false disables discovery — pitfall 12.
 2. **Is it discovered at all?** Check **Settings → Skills**, and read the skill files from the **same working directory the session runs in** (discovery is relative to it). Absent entirely → pitfalls 1, 2, 5, 7, 10, or 12.
-3. **Check for load failures.** A skill present on disk but not listed usually has a frontmatter problem: missing `name`/`description`, an over-long `description`, or a malformed frontmatter line — pitfalls 6 and 8.
+3. **Check for load failures.** If the agent cannot load the skill, check for missing or malformed `name` and `description` fields — pitfall 6. A `skill_description_too_long` warning does not explain an absent skill.
 4. **Which file actually wins?** Walk the discovery order for the name and compare the first matching `SKILL.md` to the file you edited. A mismatch means shadowing — pitfalls 4 and 9.
 5. **Is it disabled?** Look in both configuration files for the skill's absolute path with `enable: false`.
 6. **A plugin skill?** If the name is `plugin:skill`, confirm the plugin is enabled and not suppressed.
-7. **Discovered but will not trigger?** Inspect the `description`/`when_to_use`; empty or overly long/truncated → pitfall 3.
+7. **Discovered but will not trigger?** Check whether the trigger conditions are absent or cut off in the description shown to the model — pitfalls 3 and 8.

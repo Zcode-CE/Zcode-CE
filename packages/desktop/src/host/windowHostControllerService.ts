@@ -3,10 +3,13 @@ import { Emitter } from "@zcode/rpc";
 import type { ZCodeTaskMeta } from "@zcode/shared";
 import type {
   ControllerSubscribeParams,
-  WindowHostControllerTaskRow,
+  SessionSummary,
   WindowHostTaskAddress,
 } from "@zcode/shared/zcode-protocol-v4";
-import { matchesTaskListMembershipKind } from "@zcode/shared/zcode-protocol-v4";
+import {
+  compareIndexedTasks,
+  matchesTaskListMembershipKind,
+} from "@zcode/shared/zcode-protocol-v4";
 import type {
   IWindowControllerService,
   IZCodeAgentService,
@@ -19,6 +22,8 @@ import type {
 } from "@zcode/services";
 import {
   createWindowHostControllerProjection,
+  persistedLiveStatus,
+  sourceKey,
   type WindowHostControllerMutation,
   type WindowHostControllerMutationResult,
   type WindowHostControllerSessionOverlay,
@@ -34,10 +39,6 @@ interface ResolvedWindowHostControllerSource {
   taskService?: IZCodeTaskService;
   agentService?: IZCodeAgentService;
   sourceAvailability: "online" | "offline";
-}
-
-function sourceKey(scope: WindowHostControllerSourceScope): string {
-  return `${scope.kind}\0${scope.kind === "remote" ? scope.remoteSessionId : "local"}\0${scope.workspaceIdentity?.trim() || scope.workspacePath}`;
 }
 
 function taskKey(task: Pick<ZCodeTaskMeta, "taskId" | "workspacePath" | "workspaceIdentity">) {
@@ -57,16 +58,6 @@ function normalizeTaskMeta(
   };
 }
 
-function compareItems(
-  left: WindowHostControllerTaskListItem,
-  right: WindowHostControllerTaskListItem,
-  sortBy: ZCodeTaskListQuery["sortBy"],
-): number {
-  const leftAt = sortBy === "created" ? left.createdAt : left.updatedAt;
-  const rightAt = sortBy === "created" ? right.createdAt : right.updatedAt;
-  return rightAt - leftAt || left.taskId.localeCompare(right.taskId);
-}
-
 function mutationParams(address: WindowHostTaskAddress) {
   return {
     taskId: address.taskId,
@@ -75,26 +66,14 @@ function mutationParams(address: WindowHostTaskAddress) {
   };
 }
 
-function sessionOverlay(
-  summary: import("@zcode/shared/zcode-protocol-v4").SessionSummary,
-): WindowHostControllerSessionOverlay {
-  const liveStatus: WindowHostControllerSessionOverlay["liveStatus"] =
-    summary.pendingInteraction ||
-    (summary.pendingInteractionSummary &&
-      summary.pendingInteractionSummary.permissionCount +
-        summary.pendingInteractionSummary.userInputCount >
-        0)
-      ? "waiting"
-      : summary.phase === "prewarming" || summary.phase === "running"
-        ? "running"
-        : summary.phase === "error"
-          ? "error"
-          : summary.phase === "completedSuccess" || summary.phase === "completedInterrupted"
-            ? "completed"
-            : "idle";
+function sessionOverlay(summary: SessionSummary): WindowHostControllerSessionOverlay {
+  const counts = summary.pendingInteractionSummary;
   return {
     taskId: summary.sessionId,
-    liveStatus,
+    waiting: Boolean(
+      summary.pendingInteraction || (counts && counts.permissionCount + counts.userInputCount > 0),
+    ),
+    lastOutcome: summary.lastOutcome,
     title: summary.title,
     ...(summary.titleSource ? { titleSource: summary.titleSource } : {}),
     updatedAt: summary.lastActivityAt,
@@ -122,12 +101,6 @@ function sessionOverlay(
       ...(summary.workflowActivity ? { workflowActivity: summary.workflowActivity } : {}),
     },
   };
-}
-
-function liveStatusFromMeta(meta: ZCodeTaskMeta): WindowHostControllerTaskRow["liveStatus"] {
-  if (meta.status === "completed") return "completed";
-  if (meta.status === "error") return "error";
-  return "idle";
 }
 
 /**
@@ -506,23 +479,23 @@ export function createWindowHostControllerRuntime(options: {
               });
               return result.items.map((item) => {
                 const normalized = normalizeTaskMeta(item, source.scope);
-                const projected = projection
-                  .getTasks()
-                  .find(
-                    (row) =>
-                      row.address.taskId === normalized.taskId &&
-                      row.address.workspacePath === normalized.workspacePath &&
-                      row.address.workspaceIdentity === normalized.workspaceIdentity &&
-                      row.address.remoteSessionId ===
-                        (source.scope.kind === "remote" ? source.scope.remoteSessionId : undefined),
-                  );
+                // 搜索按完整地址点查，避免每个命中都复制并排序整个窗口的任务。
+                const projected = projection.getTask({
+                  taskId: normalized.taskId,
+                  workspacePath: normalized.workspacePath,
+                  workspaceIdentity: normalized.workspaceIdentity,
+                  ...(source.scope.kind === "remote"
+                    ? { remoteSessionId: source.scope.remoteSessionId }
+                    : {}),
+                });
                 return {
                   ...(projected?.meta ?? normalized),
+                  pinned: projected?.membership.pinned ?? item.pinned,
                   ...(source.scope.kind === "remote"
                     ? { remoteSessionId: source.scope.remoteSessionId }
                     : {}),
                   sourceAvailability: "online" as const,
-                  liveStatus: projected?.liveStatus ?? liveStatusFromMeta(normalized),
+                  liveStatus: projected?.liveStatus ?? persistedLiveStatus(normalized),
                   ...(projected?.activity ? { activity: projected.activity } : {}),
                   ...(item.searchSnippets ? { searchSnippets: item.searchSnippets } : {}),
                 };
@@ -549,6 +522,7 @@ export function createWindowHostControllerRuntime(options: {
       items = projection
         .getTasks()
         .filter((row) => {
+          if (query.onlyUnread && row.meta.unreadAt == null) return false;
           const scope: WindowHostControllerSourceScope = row.address.remoteSessionId
             ? {
                 kind: "remote",
@@ -570,6 +544,7 @@ export function createWindowHostControllerRuntime(options: {
         })
         .map((row) => ({
           ...row.meta,
+          pinned: row.membership.pinned,
           ...(row.address.remoteSessionId ? { remoteSessionId: row.address.remoteSessionId } : {}),
           sourceAvailability: row.sourceAvailability,
           liveStatus: row.liveStatus,
@@ -577,7 +552,7 @@ export function createWindowHostControllerRuntime(options: {
           ...(row.searchSnippets ? { searchSnippets: row.searchSnippets } : {}),
         }));
     }
-    items.sort((left, right) => compareItems(left, right, query.sortBy));
+    items.sort((left, right) => compareIndexedTasks(left, right, query.sortBy));
     const total = items.length;
     const visible = query.limit == null ? items : items.slice(0, query.limit);
     return { items: visible, total, hasMore: total > visible.length };
@@ -631,17 +606,7 @@ export function createWindowHostControllerRuntime(options: {
         if (resolved) {
           await refreshSource(resolved, true);
         }
-        return (
-          projection
-            .getTasks()
-            .find(
-              (row) =>
-                row.address.taskId === address.taskId &&
-                row.address.workspacePath === address.workspacePath &&
-                row.address.workspaceIdentity === address.workspaceIdentity &&
-                row.address.remoteSessionId === address.remoteSessionId,
-            )?.meta ?? null
-        );
+        return projection.getTask(address)?.meta ?? null;
       },
       async subscribeControllerV4(params: ControllerSubscribeParams) {
         const subscription = projection.subscribe({

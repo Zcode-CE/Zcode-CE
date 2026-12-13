@@ -136,6 +136,7 @@ export {
   BROWSER_SCREENSHOT_SURFACE_PREPARE_TIMEOUT_MS,
   BROWSER_VIEW_RESTORE_BOOTSTRAP_URL,
   LOCAL_MEDIA_PREVIEW_SCHEME,
+  REMOTE_CONTROL_REVOKED_CLOSE_CODE,
   DesktopCommandIds,
   buildLocalMediaPreviewUrl,
   createOpenInEditorRemoteTarget,
@@ -291,7 +292,6 @@ export * from "./usage-stats.js";
 export * from "./coding-plan-subscription.js";
 // 手动领取（周末/体验套餐）claim 平面协议类型：与购买链路分离，单独 barrel 导出。
 export * from "./manual-claim-plan.js";
-export * from "./forceUpdate.js";
 export * from "./intranetProbe.js";
 export * from "./intranetDefaults.js";
 export * from "./hooks.js";

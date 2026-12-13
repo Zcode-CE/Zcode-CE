@@ -279,12 +279,9 @@ export function SettingsPage({
   isDesktop,
   isWindowsDesktop,
   isMacDesktop,
-  windowsWindowControlsRightPaddingPx: _windowsWindowControlsRightPaddingPx,
   captionWorkspacePath,
   onBack,
   onCreateTask,
-  onOpenWorkspace,
-  allowOpenWorkspace = true,
   onLogin,
   onLogout,
   user,
@@ -292,12 +289,9 @@ export function SettingsPage({
   isDesktop?: boolean;
   isWindowsDesktop?: boolean;
   isMacDesktop?: boolean;
-  windowsWindowControlsRightPaddingPx?: number;
   captionWorkspacePath?: string | null;
   onBack?: () => void;
   onCreateTask?: (request?: CreateTaskRequest) => void;
-  onOpenWorkspace?: () => void;
-  allowOpenWorkspace?: boolean;
   onLogin?: () => void;
   onLogout?: () => void;
   user?: UserInfo | null;
@@ -1059,21 +1053,6 @@ export function SettingsPage({
     },
     [services.settingService, intl],
   );
-  const handleDataBaseDirChange = useCallback(
-    async (dir: string) => {
-      await runSettingsActionAsync({
-        featureId: "settings.storage",
-        action: "change_data_directory",
-        trigger: "button",
-        operation: () => services.settingService.updateDataBaseDir(dir || undefined),
-        completed: { resultSource: "setting_service", requiresRestart: true },
-        failureStage: "data_directory_update",
-      });
-      // Bugfix: 迁移失败时不能先把本地状态改成失败路径，否则设置页会误显示为已切换。
-      setDataBaseDir(dir);
-    },
-    [services.settingService],
-  );
   const handleTaskAutoArchiveEnabledChange = useCallback(
     async (enabled: boolean) => {
       await runSettingsActionAsync({
@@ -1766,7 +1745,7 @@ export function SettingsPage({
                               askUserQuestionAutoResolutionEnabled
                             }
                             modelIoFullRetentionEnabled={modelIoFullRetentionEnabled}
-                            onDataBaseDirChange={handleDataBaseDirChange}
+                            onDataBaseDirChange={platform.changeDataBaseDir}
                             onSelectDataBaseDir={selectDirectory}
                             onTerminalInheritSystemProfileChange={
                               handleTerminalInheritSystemProfileChange
@@ -1971,13 +1950,19 @@ export function SettingsPage({
                             workspacePath={activeWorkspacePath}
                             workspaceIdentity={activeWorkspaceIdentity}
                           />
-                        ) : activeSection === "workspaceAdditionalDirectories" ? (
-                          <WorkspaceAdditionalDirectoriesSection
-                            workspacePath={activeWorkspacePath}
-                            workspaceIdentity={activeWorkspaceIdentity}
-                          />
-                        ) : activeSection === "workspaceManagement" ? (
-                          <WorkspaceManagementSection />
+                        ) : activeSection === "workspaceAdditionalDirectories" ||
+                          activeSection === "workspaceManagement" ? (
+                          // 注册表与项目配置都由本机 Host 持有；远端断连时也不能改用远端设置。
+                          <ServiceProvider services={localHostServices}>
+                            {activeSection === "workspaceAdditionalDirectories" ? (
+                              <WorkspaceAdditionalDirectoriesSection
+                                workspacePath={activeWorkspacePath}
+                                workspaceIdentity={activeWorkspaceIdentity}
+                              />
+                            ) : (
+                              <WorkspaceManagementSection />
+                            )}
+                          </ServiceProvider>
                         ) : activeSection === "browser" ? (
                           <BrowserSettingsSection
                             isDesktop={Boolean(isDesktop)}

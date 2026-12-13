@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { WebSocket } from "ws";
 import { createHttpServer } from "@zcode/server";
 import { ServiceCollection } from "@zcode/services";
 // 直接引 server 源码：createAuthTokenStore 不在 @zcode/server 的公开导出面（exports 只有
@@ -96,6 +98,25 @@ test("★真实服务端：空清单是 200 + 空数组（确定 0 台），不�
   });
 });
 
+test("局域网监听的管理请求经本机回环访问，Host 检查通过，不向通配地址发送凭据", async () => {
+  await withRealServer(async ({ baseUrl, tokenPath }) => {
+    const plane = createWebServiceConnectionPlane({
+      tokenPath,
+      status: async () => ({
+        state: "running",
+        adopted: true,
+        loopback: false,
+        host: "0.0.0.0",
+        port: Number(new URL(baseUrl).port),
+      }),
+    });
+    assert.deepEqual((await plane.list())?.connections, []);
+    assert.deepEqual(await plane.revoke({ all: true }), { revoked: 0 });
+    assert.ok((await plane.rotateToken()).rotatedAt > 0);
+    assert.deepEqual((await plane.list())?.connections, []);
+  });
+});
+
 test("★真实服务端：鉴权口径一致（?token= 被接受，Bearer 不被接受）", async () => {
   await withRealServer(async ({ baseUrl, tokenPath }) => {
     const token = await readWebServiceToken(tokenPath);
@@ -166,19 +187,57 @@ test("★真实服务端：令牌轮换 —— 旧令牌立即失效（客户端
   });
 });
 
-test("★真实服务端：连接清单里的形状被 parser 全部接受（含 workspace 缺失）", async () => {
-  // 真服务端在"升级时刻不知道工作区"时省略 workspace（task-16 的实测结论）。
-  // 这条在真实字节流上复核该形状能被接受 —— 而不是靠我构造的替身 JSON。
+test("同地址的两条 WebSocket 可分别断开；轮换令牌不踢人，断开不撤销凭据", async () => {
   await withRealServer(async ({ baseUrl, tokenPath }) => {
     const plane = createPlaneForServer(baseUrl, tokenPath);
-    const payload = await plane.list();
-    assert.ok(payload);
-    // 服务端产出的每一行都必须通过 parser（这里没有连接，所以断言的是"整体形状"）；
-    // 真正带行的形状由 webServiceConnectionWiring.test.ts 的替身逐档覆盖。
-    for (const row of payload.connections) {
-      assert.equal(typeof row.id, "string");
-      assert.ok(["terminal-client", "trusted-host"].includes(row.role));
-      assert.equal(typeof row.connectedAt, "number");
+    const token = await readWebServiceToken(tokenPath);
+    assert.ok(token);
+    const endpoint = new URL("/ws", baseUrl);
+    endpoint.protocol = "ws:";
+    endpoint.searchParams.set("token", token);
+    const sockets: WebSocket[] = [];
+    const signal = AbortSignal.timeout(3000);
+    async function connect() {
+      const socket = new WebSocket(endpoint);
+      sockets.push(socket);
+      await once(socket, "open", { signal });
+      return socket;
+    }
+    try {
+      const first = await connect();
+      const firstId = (await plane.list())?.connections[0]?.id;
+      assert.ok(firstId);
+      const second = await connect();
+      const rows = (await plane.list())?.connections;
+      assert.ok(rows);
+      assert.equal(rows.length, 2);
+      assert.equal(rows[0]?.address, rows[1]?.address);
+      const other = rows.find((row) => row.id !== firstId);
+      assert.ok(other);
+      assert.equal(other.role, "terminal-client");
+      assert.equal(other.workspace, undefined);
+      const firstClosed = once(first, "close", { signal });
+      await plane.revoke({ id: firstId });
+      assert.equal((await firstClosed)[0], 4001);
+      assert.deepEqual((await plane.list())?.connections, [other]);
+
+      const reconnected = await connect();
+      const before = (await plane.list())?.connections;
+      assert.equal(before?.length, 2);
+      await plane.rotateToken();
+      assert.deepEqual((await plane.list())?.connections, before);
+      const closed = Promise.all([
+        once(second, "close", { signal }),
+        once(reconnected, "close", { signal }),
+      ]);
+      await plane.revoke({ all: true });
+      assert.deepEqual(
+        (await closed).map(([code]) => code),
+        [4001, 4001],
+      );
+      assert.deepEqual((await plane.list())?.connections, []);
+    } finally {
+      for (const socket of sockets) socket.terminate();
     }
   });
 });

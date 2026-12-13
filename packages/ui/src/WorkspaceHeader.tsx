@@ -92,8 +92,6 @@ export function WorkspaceHeader({
   isMacDesktop?: boolean;
   isMacFullscreen?: boolean;
   isWindowsDesktop?: boolean;
-  reserveWindowControls?: boolean;
-  windowsWindowControlsRightPaddingPx?: number;
   isDesktop?: boolean;
   simplifyForNarrowRemote?: boolean;
   isSidebarVisible: boolean;
@@ -101,7 +99,6 @@ export function WorkspaceHeader({
   isSidePaneOpen: boolean;
   onRefreshGit: () => void;
   onToggleTerminal: () => void;
-  onToggleBrowser: () => void;
   onToggleSidePane: () => void;
   toggleSidePaneShortcutLabel?: string;
   onReloadSession: (options?: {
@@ -110,9 +107,6 @@ export function WorkspaceHeader({
   }) => void | Promise<void>;
   reloadSessionDisabled?: boolean;
   reloadSessionPending?: boolean;
-  onCreateTask: () => void;
-  onOpenWorkspace: () => void;
-  allowOpenWorkspace?: boolean;
 }) {
   const [selectedEditor, setSelectedEditor] = useState<EditorInfo | null>(null);
   const shouldOffsetHeaderForWindowControls = !isSidebarVisible;

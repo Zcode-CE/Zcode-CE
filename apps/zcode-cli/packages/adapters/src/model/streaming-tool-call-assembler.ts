@@ -31,6 +31,12 @@ export class StreamingToolCallAssembler {
         return this.handleToolInputEnd(event);
       case "tool_call":
         return this.handleToolCall(event.toolCall);
+      case "tool_result": {
+        // SDK 对动态或校验失败的服务端调用可能省略结果中的 input，复用同 id 的 final call。
+        const call = this.normalizedToolCalls.get(event.toolResult.id);
+        if (call) event.toolResult.input = call.input;
+        return [event];
+      }
       case "finish":
         return [...this.flush(), event];
       default:

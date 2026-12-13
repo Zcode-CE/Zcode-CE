@@ -1,10 +1,11 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import type {
   TimelineInk,
   WorkflowTimelineModel,
 } from "@/components/workflow-timeline/timeline-model.js";
 
 /**
- * 脊线的排布（docs/dynamic-workflow/presentation.md「The spine」）：把时间线模型翻译成每一节
+ * 脊线的排布：把时间线模型翻译成每一节
  * 要画的竖轨，以及节与节之间的接头行。纯函数、只有下标与像素，没有 React、没有 DOM——渲染件
  * 照着画就行。
  *

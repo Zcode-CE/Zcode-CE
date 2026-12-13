@@ -8,7 +8,7 @@ import {
 } from "@/components/ui/dialog.js";
 import { RemoteControlPanel } from "@/RemoteControlPanel.js";
 import { REMOTE_CONTROL_PANEL_TEST_ID } from "@/remoteControlPanelModel.js";
-import type { useRemoteControlWiring } from "@/hooks/useRemoteControlWiring.js";
+import type { RemoteControlWiring } from "@/hooks/useRemoteControlWiring.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 
 /**
@@ -28,7 +28,7 @@ export function RemoteControlPanelHost({
   open,
   onOpenChange,
 }: {
-  wiring: ReturnType<typeof useRemoteControlWiring>;
+  wiring: RemoteControlWiring;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -47,10 +47,10 @@ export function RemoteControlPanelHost({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid={REMOTE_CONTROL_PANEL_TEST_ID + "-host"}
-        className="sm:max-w-lg"
+        className="max-h-[calc(100dvh-2rem)] grid-rows-[auto_minmax(0,1fr)] overflow-hidden sm:max-w-lg"
         showCloseButton
       >
-        <DialogHeader className="gap-1">
+        <DialogHeader className="gap-1 pe-8">
           <DialogTitle className="text-ui-lg font-semibold text-foreground">
             {intl.formatMessage({ id: "remotePanel.title" })}
           </DialogTitle>
@@ -61,6 +61,10 @@ export function RemoteControlPanelHost({
         <RemoteControlPanel
           // 标题由本层 DialogHeader 渲染；面板内部的 header 关掉，避免同一个标题渲染两遍。
           showHeader={false}
+          className="min-w-0 overflow-y-auto"
+          refreshing={wiring.refreshing}
+          statusReadFailed={wiring.statusReadFailed}
+          onRefresh={wiring.actions.refresh}
           status={wiring.panel.status}
           connection={wiring.panel.connection}
           lanExposureConfirmed={wiring.lanExposureConfirmed}

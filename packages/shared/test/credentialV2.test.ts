@@ -15,9 +15,11 @@ import {
   createLegacyCredentialCipher,
   createServerCredentialCipher,
   createSystemCredentialCipher,
+  inspectCredentialStore,
   migrateCredentialRecord,
   needsCredentialMigration,
   privateSecretPath,
+  recoverCredentialStore,
   writeCredentialRecordLocked,
   type CredentialKeyStore,
 } from "../src/credential-security/module.js";
@@ -89,6 +91,146 @@ async function writeRecord(filePath: string, record: Record<string, string>): Pr
 async function readRecord(filePath: string): Promise<Record<string, string>> {
   return JSON.parse(await readFile(filePath, "utf8")) as Record<string, string>;
 }
+
+test("离线检查与取消不改原件，整库重建先保留无法解码的原始字节", async () => {
+  const { filePath } = await createCredentialsPath();
+  const { store, state } = createFakeKeyStore();
+  const options = { filePath, env: {}, keyStore: store };
+  const raw = Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x7d]);
+  assert.equal((await inspectCredentialStore(options)).status, "absent");
+  await writeFile(filePath, raw);
+  const cancelled = await recoverCredentialStore(options, "recover", async (plan) => {
+    assert.equal(plan.status, "corrupt");
+    return false;
+  });
+  assert.equal(cancelled.outcome, "cancelled");
+  assert.deepEqual(await readFile(filePath), raw);
+  assert.equal(await captureCredentialGeneration(filePath), 0);
+  const result = await recoverCredentialStore(options, "recover", async () => true);
+  assert.ok(result.backupDir);
+  const backup = join(result.backupDir, "credentials.json");
+  assert.deepEqual(await readFile(backup), raw);
+  if (process.platform !== "win32") {
+    assert.equal((await stat(backup)).mode & 0o777, 0o600);
+    assert.equal((await stat(result.backupDir)).mode & 0o777, 0o700);
+  }
+  assert.deepEqual(await readRecord(filePath), {});
+  assert.equal(await captureCredentialGeneration(filePath), 1);
+  assert.equal(state.gets + state.sets, 0);
+});
+
+test("离线恢复只移除坏键；无法定位的连接必须再确认才整组清除", async () => {
+  const { filePath } = await createCredentialsPath();
+  const options = { filePath, env: {}, keyStore: createFakeKeyStore().store };
+  const encrypted = await createSystemCredentialCipher(options).encrypt("sensitive");
+  const keep = { ["__proto__"]: encrypted, "oauth:session_revision": encrypted, other: "legacy" };
+  const accounts = {
+    "account-provider:coding-plan:x:account:unknown:api-key": encrypted,
+    "account-provider:y:identity": encrypted,
+    "account-provider:team:y:a:b:c:account:known:api-key": encrypted,
+  };
+  await writeRecord(filePath, {
+    ...keep,
+    ...accounts,
+    "account-provider:x:identity": "enc:v1:bad",
+  });
+  const result = await recoverCredentialStore(options, "recover", async (plan) => {
+    assert.deepEqual(plan, { status: "damaged", entries: 7, unreadable: 1, accounts: 4 });
+    return true;
+  });
+  assert.equal(result.outcome, "recovered");
+  assert.deepEqual(await readRecord(filePath), { ...keep, ...accounts });
+  await recoverCredentialStore(options, "clear-accounts", async () => false);
+  assert.deepEqual(await readRecord(filePath), { ...keep, ...accounts });
+  await recoverCredentialStore(options, "clear-accounts", async () => true);
+  assert.deepEqual(await readRecord(filePath), keep);
+});
+
+test("密钥丢失必须重新读库，确认期间找回原密钥则取消，失钥重置不换钥", async () => {
+  const { filePath, dir } = await createCredentialsPath();
+  const { store, state } = createFakeKeyStore();
+  const options = { filePath, env: {}, keyStore: store };
+  const value = await createSystemCredentialCipher(options).encrypt("sensitive");
+  const original = state.value;
+  await writeRecord(filePath, { k: value, other: "legacy" });
+  state.value = null;
+  await assert.rejects(
+    recoverCredentialStore(options, "recover", async (plan) => {
+      assert.equal(plan.status, "missing-key");
+      state.value = original;
+      return true;
+    }),
+    { code: CREDENTIAL_STORE_CHANGED_CODE },
+  );
+  assert.equal((await readRecord(filePath)).k, value);
+  state.value = null;
+  const result = await recoverCredentialStore(options, "recover", async () => true);
+  assert.ok(result.backupDir);
+  assert.equal(
+    await readFile(join(result.backupDir, CREDENTIAL_SOURCE_FILE), "utf8"),
+    OS_SOURCE_MARKER,
+  );
+  await assert.rejects(stat(join(dir, CREDENTIAL_SOURCE_FILE)), { code: "ENOENT" });
+  assert.deepEqual(await readRecord(filePath), { other: "legacy" });
+  assert.equal(state.value, null);
+  assert.equal(state.sets, 1);
+  const restarted = createFakeKeyStore();
+  const fresh = createSystemCredentialCipher({ ...options, keyStore: restarted.store });
+  assert.equal(await fresh.decrypt(await fresh.encrypt("new")), "new");
+});
+
+test("锁定、密钥不符、未知密文格式都不能确认；确认时发生并发写不覆盖", async () => {
+  const { filePath } = await createCredentialsPath();
+  const { store, state } = createFakeKeyStore();
+  const options = { filePath, env: {}, keyStore: store };
+  const value = await createSystemCredentialCipher(options).encrypt("sensitive");
+  await writeRecord(filePath, { k: value });
+  const blocked = async () => {
+    const before = await readFile(filePath);
+    await assert.rejects(
+      recoverCredentialStore(options, "recover", async () => assert.fail("不应提供重置")),
+      { code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE },
+    );
+    assert.deepEqual(await readFile(filePath), before);
+  };
+  state.failGet = true;
+  await blocked();
+  state.failGet = false;
+  state.value = "m".repeat(43);
+  await blocked();
+  await writeRecord(filePath, { k: "enc:v3:future" });
+  await blocked();
+  await writeRecord(filePath, { k: "enc:v1:bad" });
+  await assert.rejects(
+    recoverCredentialStore(options, "recover", async () => {
+      await writeRecord(filePath, { k: "enc:v1:different" });
+      return true;
+    }),
+    { code: CREDENTIAL_STORE_CHANGED_CODE },
+  );
+  assert.deepEqual(await readRecord(filePath), { k: "enc:v1:different" });
+  assert.equal(await captureCredentialGeneration(filePath), 0);
+});
+
+test("外部密钥缺失不会生成替代文件；无效配置不当作失钥", async () => {
+  const { filePath } = await createCredentialsPath();
+  const options = { filePath, env: {}, keyStore: createFakeKeyStore().store };
+  const cipher = createSystemCredentialCipher({
+    ...options,
+    env: { ZCODE_CREDENTIAL_SECRET: "x".repeat(32) },
+  });
+  await writeRecord(filePath, { k: await cipher.encrypt("sensitive") });
+  await assert.rejects(
+    inspectCredentialStore({ ...options, env: { ZCODE_CREDENTIAL_SECRET: "bad" } }),
+    {
+      code: CREDENTIAL_SECURE_STORAGE_UNAVAILABLE_CODE,
+    },
+  );
+  assert.equal((await inspectCredentialStore(options)).status, "missing-key");
+  await recoverCredentialStore(options, "recover", async () => true);
+  assert.deepEqual(await readRecord(filePath), {});
+  await assert.rejects(stat(privateSecretPath(filePath)), { code: "ENOENT" });
+});
 
 function ciphertextFingerprint(value: string): string {
   const parts = value.slice(SYSTEM_PREFIX.length).split(":");

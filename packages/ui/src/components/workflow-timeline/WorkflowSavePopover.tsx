@@ -1,4 +1,5 @@
-// 完成卡「保存」弹层（docs/dynamic-workflow/transcript-and-notifications.md「The popover」）。
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
+// 完成卡「保存」弹层。
 //
 // 两条路按价值排序而不是按成本：先是整条宽的「让 ZCode 帮我提炼保存」，一条细线之下才是
 // 「按原样直接保存」的三个字段。刚跑完的脚本是一次性的，把两次运行之间会变的值抽成 args、写清

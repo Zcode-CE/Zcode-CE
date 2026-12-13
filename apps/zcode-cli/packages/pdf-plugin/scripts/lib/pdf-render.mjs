@@ -1,10 +1,4 @@
-// --- 来源与归属 ---
-// 归属:      ZCode-CE 自研（self）。无上游来源，不回写任何上游。
-// 由来:      原型实测结论的固化（见 .local/reports/office-pdf-cua/pdf/PDF-FEASIBILITY.md §3）：PDFKit 有流式排版与
-//            自动分页，但**没有表格原语**、且页脚画在可写区之下会被库**静默加页**。
-// 本模块:    文档模型（blocks）→ PDF 渲染。只处理布局与绘制，不做字体验证、不写最终文件。
-// 约束:      布局只用 PDFKit 的公开 API；分页断言失败必须抛错，不许产出"看着对"的产物。
-// ---------------------------------------------------------------------------
+// CE 自研：按文档模型渲染临时 PDF；交付前校验由 pdf-build.mjs 负责。
 import { createWriteStream, existsSync, statSync } from "node:fs";
 
 /** 默认排版参数（集中一处，便于技能与文档引用）。 */
@@ -41,16 +35,29 @@ export function normalizeModel(raw) {
   if (!Array.isArray(raw.blocks) || raw.blocks.length === 0) fail("文档模型缺少非空的 blocks 数组");
   const pageSize = raw.page?.size ?? "A4";
   if (!Object.hasOwn(PAGE_SIZES, pageSize)) {
-    fail(["不支持的 page.size：", pageSize, "（支持 ", Object.keys(PAGE_SIZES).join(" / "), "）"].join(""));
+    fail(
+      ["不支持的 page.size：", pageSize, "（支持 ", Object.keys(PAGE_SIZES).join(" / "), "）"].join(
+        "",
+      ),
+    );
   }
   const margins = { ...DEFAULT_MARGINS, ...(raw.page?.margins ?? {}) };
   raw.blocks.forEach((block, index) => {
     if (block === null || typeof block !== "object") fail("blocks[" + index + "] 不是对象");
     if (!BLOCK_TYPES.includes(block.type)) {
-      fail("blocks[" + index + "].type 不受支持：" + block.type + "（支持 " + BLOCK_TYPES.join(" / ") + "）");
+      fail(
+        "blocks[" +
+          index +
+          "].type 不受支持：" +
+          block.type +
+          "（支持 " +
+          BLOCK_TYPES.join(" / ") +
+          "）",
+      );
     }
     if (block.type === "table") {
-      if (!Array.isArray(block.columns) || block.columns.length === 0) fail("blocks[" + index + "] 表格缺少 columns");
+      if (!Array.isArray(block.columns) || block.columns.length === 0)
+        fail("blocks[" + index + "] 表格缺少 columns");
       if (!Array.isArray(block.rows)) fail("blocks[" + index + "] 表格缺少 rows 数组");
     }
   });
@@ -73,12 +80,14 @@ export function collectDocumentText(model) {
   const push = (value) => {
     if (typeof value === "string" && value.length > 0) parts.push(value);
   };
-  push(model.info?.title);
-  push(model.info?.author);
+  // info 写入文件属性，不参与排版。把中文作者名当作正文会误判拉丁字体缺字、页面漏字。
   if (model.footer?.enabled !== false) push(footerText(model, 1, 1));
   for (const block of model.blocks) {
-    push(block.text);
-    if (block.type === "list") for (const item of block.items ?? []) push(item);
+    if (block.type === "heading" || block.type === "paragraph") push(block.text);
+    if (block.type === "list") {
+      if (block.items?.length) push(LIST_MARKER);
+      for (const item of block.items ?? []) push(item);
+    }
     if (block.type === "table") {
       for (const column of block.columns) push(column.title ?? column.text);
       for (const row of block.rows) for (const cell of row) push(cell);
@@ -91,7 +100,10 @@ export function collectDocumentText(model) {
 function resolveColumnWidths(columns, contentWidth) {
   const raw = columns.map((column) => column.width);
   const allNumeric = raw.every((value) => typeof value === "number" && value > 0);
-  if (allNumeric && raw.reduce((sum, value) => sum + value, 0) <= MIN_COLUMN_FRACTION_TOTAL * contentWidth) {
+  if (
+    allNumeric &&
+    raw.reduce((sum, value) => sum + value, 0) <= MIN_COLUMN_FRACTION_TOTAL * contentWidth
+  ) {
     const total = raw.reduce((sum, value) => sum + value, 0);
     return raw.map((value) => (value / total) * contentWidth);
   }
@@ -99,11 +111,14 @@ function resolveColumnWidths(columns, contentWidth) {
 }
 
 function measureRowHeight(doc, cells, widths) {
-  return Math.max(
-    ...cells.map((cell, index) =>
-      doc.heightOfString(String(cell ?? ""), { width: widths[index] - TABLE_ROW_PADDING * 2 }),
-    ),
-  ) + TABLE_ROW_PADDING * 2;
+  return (
+    Math.max(
+      ...cells.map((cell, index) =>
+        doc.heightOfString(String(cell ?? ""), { width: widths[index] - TABLE_ROW_PADDING * 2 }),
+      ),
+    ) +
+    TABLE_ROW_PADDING * 2
+  );
 }
 
 function drawTableRow(doc, { x, y, widths, cells, bodyFont, boldFont, header = false, fontSize }) {
@@ -117,7 +132,10 @@ function drawTableRow(doc, { x, y, widths, cells, bodyFont, boldFont, header = f
     doc
       .rect(cursor, y, widths[index], height)
       .stroke(header ? TABLE_HEADER_BORDER_COLOR : TABLE_BORDER_COLOR);
-    doc.font(header ? boldFont : bodyFont).fontSize(fontSize).fillColor("#000");
+    doc
+      .font(header ? boldFont : bodyFont)
+      .fontSize(fontSize)
+      .fillColor("#000");
     doc.text(String(cells[index] ?? ""), cursor + TABLE_ROW_PADDING, y + TABLE_ROW_PADDING, {
       width: widths[index] - TABLE_ROW_PADDING * 2,
     });
@@ -127,13 +145,7 @@ function drawTableRow(doc, { x, y, widths, cells, bodyFont, boldFont, header = f
   return height;
 }
 
-/**
- * 渲染整份文档。
- *
- * @param {{ PDFDocument: any, model: any, fonts: { body: string, bold: string }, fontFiles: { body: string, bold: string }, outPath: string }} input
- * @returns {Promise<{ pages: number, bytes: number }>}
- */
-export async function renderPdf({ PDFDocument, model, fonts, fontFiles, outPath }) {
+export async function renderPdf({ PDFDocument, model, fonts, outPath }) {
   const doc = new PDFDocument({
     autoFirstPage: true,
     bufferPages: true,
@@ -145,8 +157,8 @@ export async function renderPdf({ PDFDocument, model, fonts, fontFiles, outPath 
     margins: model.margins,
     size: model.pageSize,
   });
-  doc.registerFont("pdf-body", fontFiles.body, fonts.body);
-  doc.registerFont("pdf-bold", fontFiles.bold, fonts.bold);
+  doc.registerFont("pdf-body", fonts.body.file, fonts.body.collectionFace);
+  doc.registerFont("pdf-bold", fonts.bold.file, fonts.bold.collectionFace);
   const stream = createWriteStream(outPath);
   doc.pipe(stream);
 
@@ -172,7 +184,10 @@ export async function renderPdf({ PDFDocument, model, fonts, fontFiles, outPath 
       doc.text(block.text ?? "", { lineGap, width: contentWidth });
       doc.y += HEADING_SPACE_AFTER[level];
     } else if (block.type === "paragraph") {
-      doc.font("pdf-body").fontSize(block.size ?? bodyFontSize).fillColor("#000");
+      doc
+        .font("pdf-body")
+        .fontSize(block.size ?? bodyFontSize)
+        .fillColor("#000");
       doc.text(block.text ?? "", { align: block.align ?? "justify", lineGap, width: contentWidth });
       doc.y += lineGap;
     } else if (block.type === "list") {
@@ -203,14 +218,26 @@ export async function renderPdf({ PDFDocument, model, fonts, fontFiles, outPath 
           // 表头在续页重复：只画表头，不递增 rowIndex（数据行没变）。
           if (repeatHeader && rowIndex > 0) {
             doc.y += drawTableRow(doc, {
-              bodyFont: fontsRef.body, boldFont: fontsRef.bold, cells: titles, fontSize,
-              header: true, widths, x: contentLeft, y: doc.y,
+              bodyFont: fontsRef.body,
+              boldFont: fontsRef.bold,
+              cells: titles,
+              fontSize,
+              header: true,
+              widths,
+              x: contentLeft,
+              y: doc.y,
             });
           }
         }
         doc.y += drawTableRow(doc, {
-          bodyFont: fontsRef.body, boldFont: fontsRef.bold, cells: rows[rowIndex], fontSize,
-          header: isHeader, widths, x: contentLeft, y: doc.y,
+          bodyFont: fontsRef.body,
+          boldFont: fontsRef.bold,
+          cells: rows[rowIndex],
+          fontSize,
+          header: isHeader,
+          widths,
+          x: contentLeft,
+          y: doc.y,
         });
         rowIndex += 1;
       }
@@ -232,17 +259,28 @@ export async function renderPdf({ PDFDocument, model, fonts, fontFiles, outPath 
       const savedBottom = doc.page.margins.bottom;
       doc.page.margins.bottom = 0;
       doc.font("pdf-body").fontSize(FOOTER_SIZE).fillColor(FOOTER_COLOR);
-      doc.text(footerText(model, index + 1, range.count), contentLeft, doc.page.height - FOOTER_BOTTOM_OFFSET, {
-        align: "center",
-        lineBreak: false,
-        width: contentWidth,
-      });
+      doc.text(
+        footerText(model, index + 1, range.count),
+        contentLeft,
+        doc.page.height - FOOTER_BOTTOM_OFFSET,
+        {
+          align: "center",
+          lineBreak: false,
+          width: contentWidth,
+        },
+      );
       doc.page.margins.bottom = savedBottom;
     }
   }
   const pagesAfterFooter = doc.bufferedPageRange().count;
   if (pagesAfterFooter !== contentPages) {
-    fail("页脚绘制导致页数变化（" + contentPages + " → " + pagesAfterFooter + "）：页脚越界会被 PDFKit 静默加页");
+    fail(
+      "页脚绘制导致页数变化（" +
+        contentPages +
+        " → " +
+        pagesAfterFooter +
+        "）：页脚越界会被 PDFKit 静默加页",
+    );
   }
 
   doc.end();

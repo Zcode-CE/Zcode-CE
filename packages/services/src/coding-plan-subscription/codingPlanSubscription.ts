@@ -41,7 +41,6 @@ import type {
   EnterpriseCodingPlanPricingResponse,
   StartPlanPreviewConfig,
   ZCodeModelContextBudgetStrategy,
-  ForceUpdateConfig,
   DynamicWorkflowClientConfig,
   ManualClaimCaptchaConfig,
   ManualClaimPlanClaimOutcome,
@@ -75,7 +74,6 @@ export interface ICodingPlanSubscriptionService {
   }): Promise<DynamicWorkflowClientConfig>;
   /** 兼容接口：固定返回 preflight-v1，不读取远端配置或缓存。 */
   getModelContextBudgetStrategy(): Promise<ZCodeModelContextBudgetStrategy>;
-  getForceUpdateConfig(): Promise<ForceUpdateConfig | null>;
   productInfo(request: CodingPlanProductInfoRequest): Promise<CodingPlanProductInfo>;
   preview(request: CodingPlanPreviewRequest): Promise<CodingPlanPreviewResponse>;
   createSign(request: CodingPlanCreateSignRequest): Promise<CodingPlanAgreementResponse>;

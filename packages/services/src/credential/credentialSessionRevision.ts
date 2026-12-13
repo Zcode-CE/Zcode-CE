@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { OAUTH_SESSION_REVISION_KEY, type LocalCredentialService } from "./credential.js";
+import {
+  OAUTH_SESSION_REVISION_KEY,
+  type LocalCredentialService,
+  type UpdateManyOptions,
+} from "./credential.js";
 
 /**
  * OAuth 会话版本轮换的最小原语（SPEC §7.3）。
@@ -11,10 +15,7 @@ export function createCredentialSessionRevision(): string {
   return randomUUID();
 }
 
-export interface CommitCredentialSessionChangeOptions {
-  /** 锁内复核调用方前提（如「本次登录仍是最新一次」）；抛错即放弃提交且不写盘。 */
-  assertCurrent?: () => void;
-}
+type CommitCredentialSessionChangeOptions = Omit<UpdateManyOptions, "expected">;
 
 /**
  * 一次带版本轮换的 CAS 提交（登录、刷新、切号、登出、关联补齐、恢复都走它）。
@@ -32,8 +33,6 @@ export async function commitCredentialSessionChange(
 ): Promise<boolean> {
   return await service.updateMany(
     { ...changes, [OAUTH_SESSION_REVISION_KEY]: createCredentialSessionRevision() },
-    options.assertCurrent === undefined
-      ? { expected: snapshot }
-      : { expected: snapshot, assertCurrent: options.assertCurrent },
+    { ...options, expected: snapshot },
   );
 }

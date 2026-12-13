@@ -10,6 +10,7 @@ import {
   isFindWriteOption,
 } from "./bash-readonly-policy-argv-direct.js";
 import { isArgvAllowedByPolicy } from "./bash-readonly-policy-argv-flags.js";
+import { OPTION_PATTERN, UNIQ_SAFE_FLAGS } from "./bash-readonly-policy-flags.js";
 import {
   hasDangerousGitGlobalOption,
   isGitReadOnlyCommand,
@@ -31,6 +32,7 @@ export function evaluateBashReadonlyPolicy(
   const argv = stripSafeCommandWrappers(commandPart.argv);
   if (argv.length === 0) return false;
   if (argv.some(isUnsafeWindowsUncPath)) return false;
+  if (argvHasKnownWriteOption(commandPart, argv)) return false;
   if (argv[0] === "git") return isGitReadOnlyCommand(argv);
 
   const directArgvResult = evaluateDirectReadonlyArgv(argv);
@@ -53,12 +55,38 @@ export function evaluateBashReadonlyPolicy(
 }
 
 export function hasKnownBashWriteOption(commandPart: BashCommandInvocation): boolean {
-  const argv = stripSafeCommandWrappers(commandPart.argv);
+  return argvHasKnownWriteOption(commandPart, stripSafeCommandWrappers(commandPart.argv));
+}
+
+function argvHasKnownWriteOption(commandPart: BashCommandInvocation, argv: readonly string[]): boolean {
   const commandName = argv[0];
+  if (commandName === "uniq") return uniqHasOutputRisk(commandPart, argv);
   if (commandName === "sed") return argv.some(isSedInPlaceOption);
   if (commandName === "find") return argv.some(isFindWriteOption);
   if (commandName === "tree") return treeArgvHasOutputOption(argv);
   if (commandName === "git") return hasDangerousGitGlobalOption(argv);
+  return false;
+}
+
+// Modified by ZCode: 按上游 82a618d4 收紧 uniq [INPUT [OUTPUT]]。
+// 第二个操作数会创建或覆盖文件；未引用的 glob 在执行时可能从一个词变成多个操作数。
+function uniqHasOutputRisk(commandPart: BashCommandInvocation, argv: readonly string[]): boolean {
+  if (commandPart.hasDynamicWords || commandPart.words.some((word) => word.hasUnquotedGlob))
+    return true;
+
+  for (let index = 1; index < argv.length; index += 1) {
+    const word = argv[index]!;
+    if (word === "--") return index + 2 < argv.length;
+    // BSD 在输入后停止解析选项，GNU 可能重排；两者都不能放过 `uniq input -c` 这样的尾参。
+    if (word === "-" || !word.startsWith("-"))
+      return index + 1 < argv.length || /^\+\d+$/.test(word);
+    if (!OPTION_PATTERN.test(word) || (!word.startsWith("--") && word.includes("="))) return true;
+    // 与通用选项校验共用参数类型；只有独立的数字选项才消耗下一个词。
+    if (UNIQ_SAFE_FLAGS[word] === "number") {
+      if (!/^\d+$/.test(argv[index + 1] ?? "")) return true;
+      index += 1;
+    }
+  }
   return false;
 }
 

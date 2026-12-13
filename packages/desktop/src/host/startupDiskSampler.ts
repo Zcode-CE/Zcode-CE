@@ -104,7 +104,9 @@ export class StartupDiskSampler {
     if (this.busy || this.stopped) return;
     this.busy = true;
     try {
-      for (const scope of [...this.scopes.values()]) {
+      // 探测到设备变化时会删除旧键并重新插入，不能让同一目录在本轮被再次遍历。
+      const scopes = Array.from(this.scopes.values());
+      for (const scope of scopes) {
         if (this.stopped) break;
         try {
           const result = await this.probe(scope.path);
@@ -138,9 +140,10 @@ export class StartupDiskSampler {
       scope.observedAvailableDropPeakBytes = Math.max(0, scope.baseline - scope.minAvailableBytes);
   }
   snapshot(): StartupDiskSummary[] {
-    return [...this.scopes.values()].map(({ path: _path, baseline: _baseline, ...summary }) => ({
-      ...summary,
-    }));
+    return Array.from(
+      this.scopes.values(),
+      ({ path: _path, baseline: _baseline, ...summary }) => summary,
+    );
   }
   stop(): void {
     this.stopped = true;

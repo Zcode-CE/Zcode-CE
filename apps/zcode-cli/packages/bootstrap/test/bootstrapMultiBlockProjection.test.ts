@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   orderAssistantBlockParts,
+  SessionEventType,
   type AssistantMessageInfo,
   type MessagePart,
   type MessageWithParts,
@@ -70,7 +71,7 @@ function reasoningPart(id: string, text: string): MessagePart {
   return part;
 }
 
-function toolPart(id: string): MessagePart {
+function toolPart(id: string): ToolPart {
   const part: ToolPart = {
     id: id as PartId,
     sessionID: SESSION_ID,
@@ -90,7 +91,11 @@ function toolPart(id: string): MessagePart {
   return part;
 }
 
-function userMessage(parts: MessagePart[], created = 1_000, metadata?: Record<string, unknown>): MessageWithParts {
+function userMessage(
+  parts: MessagePart[],
+  created = 1_000,
+  metadata?: Record<string, unknown>,
+): MessageWithParts {
   const info: UserMessageInfo = {
     id: USER_ID,
     sessionID: SESSION_ID,
@@ -174,6 +179,47 @@ test("冷恢复：三个文字块各自一行，顺序按 blockIndex 而不是�
   );
 });
 
+test("冷恢复按块序保留同名服务端工具终态，不合成本地 Agent 生命周期", () => {
+  const tool = { ...toolPart("a"), tool: "Agent", providerExecuted: true as const };
+  const parts = orderAssistantBlockParts({ role: "assistant" }, [
+    {
+      ...tool,
+      blockIndex: 3,
+      callID: "b",
+      id: "b" as PartId,
+      state: { status: "error", input: {}, error: "no result", time: { start: 2_500, end: 2_600 } },
+    },
+    textPart(ASSISTANT_ID, "between", "between", 2),
+    { ...tool, blockIndex: 1 },
+    { ...toolPart("local"), blockIndex: 4 },
+  ]);
+  const messages = [userMessage([textPart(USER_ID, "q", "test")]), assistantMessage(parts)];
+  const { events } = mergeColdConversationEvents({
+    memoryEvents: [],
+    messages,
+    sessionId: SESSION_ID,
+  });
+  const starts = events.filter((event) => event.type === SessionEventType.ToolCallStarted);
+  assert.equal(starts.length, 1);
+  assert.partialDeepStrictEqual(starts[0]?.payload, { toolCallId: "call_local" });
+  const rows = snapshotOf(messages).rows.window.slice(2);
+  assert.deepEqual(
+    rows.map((row) =>
+      row.kind === "toolCall"
+        ? [row.toolCallId, row.providerExecuted, row.status, row.output?.text]
+        : row.kind === "assistantText"
+          ? row.text
+          : row.kind,
+    ),
+    [
+      ["call_a", true, "success", "file contents"],
+      "between",
+      ["b", true, "error", "no result"],
+      ["call_local", undefined, "success", "file contents"],
+    ],
+  );
+});
+
 // ── ② 旧数据逐字节不变 ─────────────────────────────────────────
 // 金样在改动前的 HEAD（47f26637）上跑同一条归约链路取得：投影行窗口的 JSON 快照。
 const GOLDEN_SINGLE_BLOCK =
@@ -205,14 +251,19 @@ test("文字块拼接：单块与旧拼接逐字节相同，多块保留块边�
   assert.equal(joinMessageTextBlocks(single), "only one");
   // ignored 块与非文字 part 不参与拼接；空块不留空行。
   assert.equal(joinMessageTextBlocks([textPart(USER_ID, "u1", "")]), "");
-  const ignored: MessagePart = { ...textPart(USER_ID, "u2", "hidden"), ignored: true } as MessagePart;
-  assert.equal(joinMessageTextBlocks([textPart(USER_ID, "u1", "kept"), ignored, toolPart("call-2")]), "kept");
+  const ignored: MessagePart = {
+    ...textPart(USER_ID, "u2", "hidden"),
+    ignored: true,
+  } as MessagePart;
+  assert.equal(
+    joinMessageTextBlocks([textPart(USER_ID, "u1", "kept"), ignored, toolPart("call-2")]),
+    "kept",
+  );
   assert.equal(
     joinMessageTextBlocks([textPart(USER_ID, "u1", "line-a"), textPart(USER_ID, "u2", "line-b")]),
     `line-a${BLOCK_SEPARATOR}line-b`,
   );
 });
-
 
 test("多文字块用户消息：real user 与 guide 内联 steer 的正文保留块边界", () => {
   const rows = visibleRows([
@@ -354,6 +405,9 @@ test("子代理查询：多块摘要保留三块，分页游标逐页推进不�
     cursor = result.nextCursor;
     if (cursor === undefined) break;
   }
-  assert.deepEqual(visited, projection.ended.map((item) => item.childSessionId));
+  assert.deepEqual(
+    visited,
+    projection.ended.map((item) => item.childSessionId),
+  );
   assert.equal(new Set(visited).size, visited.length);
 });

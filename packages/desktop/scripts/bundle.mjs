@@ -12,11 +12,11 @@ import process from "node:process";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { collectRuntimeModuleClosureEntries } from "./runtime-dependency-closure.mjs";
-import { resolveDesktopProductIdentity } from "./desktop-product-identity.mjs";
 import {
   findDesktopNativePackageViolations,
   isRuntimeModuleOutsideTargetPlatform,
   parseAsarListWithPackState,
+  resolvePackagedDesktopPaths,
 } from "./desktop-native-package-policy.mjs";
 import { findDisallowedPreloadRequires, toAsarEntryLookupPath } from "./preload-require-policy.mjs";
 import {
@@ -43,9 +43,6 @@ const runtimeModuleLookupRoots = [
 const pnpmCommand = "pnpm";
 const DEFAULT_TARGET_OS = "mac";
 const DEFAULT_TARGET_ARCH = "arm64";
-const desktopDistDir = process.env.ZCODE_DESKTOP_DIST_DIR || "dist";
-const desktopDistRoot = resolve(desktopRoot, desktopDistDir);
-const desktopProductIdentity = resolveDesktopProductIdentity(process.env);
 
 const osAliasMap = new Map([
   ["mac", "mac"],
@@ -401,8 +398,7 @@ function run(command, args, envPatch = {}) {
   });
 }
 
-function findBuiltArtifact(os, arch) {
-  const distRoot = desktopDistRoot;
+function findBuiltArtifact(os, arch, distRoot) {
   const extensions = artifactExtensionsByOs[os] ?? [];
   const candidates = [];
 
@@ -625,44 +621,8 @@ async function runElectronBuilderWithRetry(args, envPatch) {
   }
 }
 
-function resolveAppAsarPath(os, arch) {
-  if (os === "mac") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "mac-arm64" : "mac",
-      `${desktopProductIdentity.productName}.app`,
-      "Contents",
-      "Resources",
-      "app.asar",
-    );
-  }
-
-  if (os === "win") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "win-arm64-unpacked" : "win-unpacked",
-      "resources",
-      "app.asar",
-    );
-  }
-
-  if (os === "linux") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "linux-arm64-unpacked" : "linux-unpacked",
-      "resources",
-      "app.asar",
-    );
-  }
-
-  throw new Error(`不支持的目标操作系统: ${os}`);
-}
-
-function verifyPackagedRuntimeDependencies(os, arch) {
-  const appAsarPath = resolveAppAsarPath(os, arch);
+function verifyPackagedRuntimeDependencies({ resourcesDir, targetPlatformKey }) {
+  const appAsarPath = join(resourcesDir, "app.asar");
   if (!existsSync(appAsarPath)) {
     throw new Error(`打包产物缺少 app.asar: ${appAsarPath}`);
   }
@@ -679,7 +639,6 @@ function verifyPackagedRuntimeDependencies(os, arch) {
   );
   const asarEntries = asarEntriesWithPackState.map((entry) => entry.path);
 
-  const targetPlatformKey = `${os === "mac" ? "darwin" : os === "win" ? "win32" : os}-${arch}`;
   const nativePackageViolations = findDesktopNativePackageViolations(
     asarEntriesWithPackState,
     targetPlatformKey,
@@ -777,6 +736,7 @@ function assertPreloadRequiresSandboxSafe(appAsarPath, asarEntries) {
 
 async function main() {
   const { os, arch, skipPrepare, skipBuild, publish, dryRun } = parseArgs(process.argv.slice(2));
+  const packaged = resolvePackagedDesktopPaths(os, arch);
   const buildArgs = [
     "exec",
     "electron-builder",
@@ -787,10 +747,7 @@ async function main() {
   ];
 
   if (publish != null) {
-    // 显式发布策略：CI 的 tag 构建传 onTag，其余运行（workflow_dispatch / 本机）传 never。
-    // 不传时 electron-builder 在 CI 下把策略推断成 onTagOrDraft，而 GitHub provider 在
-    // onTagOrDraft 下的判据只有「不是 PR」，所以不是 tag 也会发布。3.16.3-ce.1.fix.1 就是这样：
-    // 为验证 Windows 打包而手动触发的演练构建重传了同版本 Linux / Windows 资产，AUR 的 sha256 失效。
+    // CI 始终传 never，避免 electron-builder 在冒烟通过前发布。
     buildArgs.push("--publish", publish);
   }
 
@@ -816,7 +773,8 @@ async function main() {
   }
 
   if (!skipBuild) {
-    run(pnpmCommand, ["build"], buildEnv);
+    // build 会重复准备运行时资源，也会让 --skip-prepare 失效。
+    run(pnpmCommand, ["build:no-runtime-assets"], buildEnv);
   }
 
   await runTimedAsync("bundle:electron-builder", () =>
@@ -824,10 +782,10 @@ async function main() {
   );
 
   runTimedSync("bundle:verify-runtime-dependencies", () =>
-    verifyPackagedRuntimeDependencies(os, arch),
+    verifyPackagedRuntimeDependencies(packaged),
   );
 
-  const artifactPath = findBuiltArtifact(os, arch);
+  const artifactPath = findBuiltArtifact(os, arch, packaged.distRoot);
   runTimedSync("bundle:audit-bundle-size", () =>
     run(process.execPath, [
       resolve(desktopRoot, "scripts", "audit-bundle-size.mjs"),

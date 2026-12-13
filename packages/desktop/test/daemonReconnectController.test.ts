@@ -67,6 +67,77 @@ test("分支 2b：只有 pid 变化也算重启（generation 缺失时的兜底�
   assert.equal(state.kind, "needs-rebuild");
 });
 
+test("同一代号的不同进程、换安装或缺少可比身份时，候选必须释放且不能换窗口句柄", async () => {
+  for (const next of [
+    identity(7, 9001),
+    { ...identity(7, 4242), serverId: "another-install" },
+    { serverId: "srv-1" },
+  ]) {
+    let discarded = 0;
+    let swaps = 0;
+    const controller = createRemoteDaemonReconnectController({
+      reconnect: async () => ({ ok: true, identity: next, discard: () => discarded++ }),
+      reattach: async () => {
+        swaps++;
+        return { ok: true };
+      },
+    });
+    const result = await controller.start(identity(7, 4242), "connection-closed");
+    assert.equal(result.kind, "needs-rebuild");
+    assert.equal(discarded, 1);
+    assert.equal(swaps, 0);
+  }
+});
+
+test("取消后迟到的连接只释放一次，不能接回窗口或发布成功", async () => {
+  const seen = collect();
+  const attempt = Promise.withResolvers<DaemonReconnectAttempt>();
+  let discarded = 0;
+  let swaps = 0;
+  const controller = createRemoteDaemonReconnectController({
+    reconnect: () => attempt.promise,
+    reattach: async () => {
+      swaps++;
+      return { ok: true };
+    },
+    onStateChange: seen.onStateChange,
+  });
+  const first = controller.start(identity(1, 42), "connection-closed");
+  controller.cancel();
+  attempt.resolve({ ok: true, identity: identity(1, 42), discard: () => discarded++ });
+  assert.equal((await first).kind, "disconnected");
+  assert.equal(discarded, 1);
+  assert.equal(swaps, 0);
+  assert.ok(!seen.states.some((state) => state.kind === "recovered"));
+});
+
+test("第二次断线先恢复：第一轮迟到的端口回执不能覆盖新状态", async () => {
+  const seen = collect();
+  const started = Promise.withResolvers<void>();
+  const ack = Promise.withResolvers<{ ok: false; reason: string }>();
+  let round = 0;
+  const controller = createRemoteDaemonReconnectController({
+    reconnect: async () => ({ ok: true, identity: identity(1, 42) }),
+    reattach: async () => {
+      if (++round === 1) {
+        started.resolve();
+        return ack.promise;
+      }
+      return { ok: true };
+    },
+    onStateChange: seen.onStateChange,
+  });
+  const first = controller.start(identity(1, 42), "connection-closed");
+  await started.promise;
+  const latest = await controller.start(identity(1, 42), "backend-disconnected");
+  assert.equal(latest.kind, "recovered");
+  ack.resolve({ ok: false, reason: "superseded" });
+  assert.equal((await first).kind, "disconnected");
+  assert.equal(controller.current(), latest);
+  assert.equal(seen.states.at(-1), latest);
+  assert.ok(!seen.states.some((state) => state.kind === "needs-rebuild"));
+});
+
 test("分支 3：重试耗尽 ⇒ disconnected，保留最后原因与 core log，且退避按指数增长", async () => {
   const seen = collect();
   const delays: number[] = [];

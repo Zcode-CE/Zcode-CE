@@ -1,22 +1,20 @@
-/* eslint-disable max-lines -- Grouped 视图 hook 集中维护 optimistic overlay、排序保存和 ungroup 持久化，拆开会让同一份 view 状态在多个 hook 间漂移。 */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+/* eslint-disable max-lines -- Grouped 视图 hook 集中维护 optimistic overlay、快照读取和分组写入，避免不同语义的临时投影相互覆盖。 */
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ZCodeTaskMeta } from "@zcode/shared";
-import type {
-  ZCodeGroupedTaskView,
-  ZCodeGroupedTaskViewOrderInput,
-  ZCodeGroupedTaskViewStructure,
-  ZCodeGroupedTaskViewTopLevelNodeRef,
-  ZCodeTaskGroup,
-  ZCodeTaskGroupColor,
-} from "@zcode/services";
+import type { ZCodeGroupedTaskView, ZCodeTaskGroupColor } from "@zcode/services";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useLocalWorkspaceScopes } from "@/hooks/useLocalWorkspaceScopes.js";
 import type { WorkspaceTabState } from "@/store/tabStore.js";
 import { logger } from "@/logger.js";
 import { buildGroupedTaskViewFromSessions } from "@/lib/buildGroupedTaskViewFromSessions.js";
 import { mergeTaskListMembershipFields } from "@/v4/taskListRowActivity.js";
-import { fetchTaskListMembershipSets } from "@/lib/taskListMembershipSets.js";
-import { useTaskListMembershipVersion } from "@/v4/taskListMembershipVersion.js";
+import { shouldRefetchTaskListMembershipForWorkspaceEvent } from "@/lib/taskListRefreshPolicy.js";
+import {
+  bumpTaskListMembershipVersionForWorkspaceEvent,
+  useTaskListMembershipVersion,
+} from "@/v4/taskListMembershipVersion.js";
+import { buildGroupedOrderChange } from "@/workspace-grouped-tasks/order.js";
+import { GroupedTaskSnapshotReader } from "@/workspace-grouped-tasks/snapshot.js";
 import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { selectWorkspaceZCodeState, useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { buildTaskEntityKey, buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
@@ -103,33 +101,9 @@ function buildWorkspaceScopes(workspaceTabs: WorkspaceTabState[]) {
   }));
 }
 
-function collectViewWorkspaceScopes(
-  view: ZCodeGroupedTaskView,
-): Array<{ workspacePath: string; workspaceIdentity?: string }> {
-  const workspaceScopes = new Map<string, { workspacePath: string; workspaceIdentity?: string }>();
-  const addTask = (task: ZCodeTaskMeta) => {
-    const workspaceKey = buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity);
-    workspaceScopes.set(workspaceKey, {
-      workspacePath: task.workspacePath,
-      workspaceIdentity: task.workspaceIdentity,
-    });
-  };
-
-  for (const node of view.nodes) {
-    if (node.type === "group") {
-      node.tasks.forEach(addTask);
-      continue;
-    }
-    addTask(node.task);
-  }
-
-  return [...workspaceScopes.values()];
-}
-
 function mergeGroupedTaskViewWithOptimistic(params: {
   view: ZCodeGroupedTaskView;
   optimisticOverlays: Iterable<WorkspaceOptimisticTaskOverlay>;
-  visibleMissingTaskKeys: ReadonlySet<string>;
 }): ZCodeGroupedTaskView {
   const optimisticTaskByKey = new Map<string, ZCodeTaskMeta>();
   const placementTaskByKey = new Map<string, ZCodeTaskMeta>();
@@ -151,12 +125,9 @@ function mergeGroupedTaskViewWithOptimistic(params: {
       const taskKey = buildTaskEntityKey(task);
       optimisticTaskByKey.set(taskKey, task);
       placementTaskByKey.set(taskKey, task);
-      // optimistic overlay 是跨 hook 的运行时对象，旧测试和旧调用可能还没有
-      // promotedGroupedDraftTaskByTaskId。这里用空对象兼容缺省字段，避免 grouped 合并阶段
-      // 因为草稿位置信息缺失而直接崩溃；缺省时按普通 optimistic task 顶层补入。
     }
     for (const [taskId, promotedDraft] of Object.entries(
-      overlay.promotedGroupedDraftTaskByTaskId ?? {},
+      overlay.promotedGroupedDraftTaskByTaskId,
     )) {
       promotedDraftByTaskKey.set(
         buildTaskEntityKey({
@@ -191,10 +162,10 @@ function mergeGroupedTaskViewWithOptimistic(params: {
         // grouped draft 提升的最小 overlay 标题为空，整对象展开
         // 会持续压住 sessions-index 后续下发的真实标题。先按 task meta 字段权威合并，
         // 再保留 sessions-index 拥有的 membership/activity 字段。
-        return mergeTaskListMembershipFields(
-          task,
-          mergeTaskWithOptimisticMeta(task, optimisticTask),
-        );
+        return mergeTaskListMembershipFields(task, {
+          ...mergeTaskWithOptimisticMeta(task, optimisticTask),
+          unreadAt: task.unreadAt,
+        });
       });
       if (!tasksChanged) {
         return node;
@@ -212,16 +183,17 @@ function mergeGroupedTaskViewWithOptimistic(params: {
     changed = true;
     return {
       ...node,
-      task: mergeTaskListMembershipFields(
-        node.task,
-        mergeTaskWithOptimisticMeta(node.task, optimisticTask),
-      ),
+      task: mergeTaskListMembershipFields(node.task, {
+        ...mergeTaskWithOptimisticMeta(node.task, optimisticTask),
+        unreadAt: node.task.unreadAt,
+      }),
     };
   });
 
   const missingVisibleTasks = [...optimisticTaskByKey.entries()]
     .filter(
-      ([taskKey]) => params.visibleMissingTaskKeys.has(taskKey) && !visibleTaskKeys.has(taskKey),
+      // 只允许明确的草稿提升在索引行到达前占位。正在查看的历史行也可能已经置顶、归档或删除。
+      ([taskKey]) => promotedDraftByTaskKey.has(taskKey) && !visibleTaskKeys.has(taskKey),
     )
     .map(([, task]) => task)
     .sort((left, right) => {
@@ -291,20 +263,6 @@ function mergeGroupedTaskViewWithOptimistic(params: {
   );
 }
 
-function collectGroupedViewTaskKeys(view: ZCodeGroupedTaskView): Set<string> {
-  const taskKeys = new Set<string>();
-  for (const node of view.nodes) {
-    if (node.type === "group") {
-      for (const task of node.tasks) {
-        taskKeys.add(buildTaskEntityKey(task));
-      }
-      continue;
-    }
-    taskKeys.add(buildTaskEntityKey(node.task));
-  }
-  return taskKeys;
-}
-
 export function shouldHideGroupedTaskContent(params: {
   initialized: boolean;
   loading: boolean;
@@ -338,135 +296,11 @@ function isGroupedTaskViewInitialized(params: {
   return params.remoteDataInitialized && params.hydratingEndpointKeys.length === 0;
 }
 
-/**
- * grouped structure/membership 的按 key 单飞缓存。
- *
- * 切换到分组视图时，hook 挂载和 sessions-index 首帧会并发 refresh；旧缓存只保存
- * 已完成结果，所有 cache miss 都各自请求一遍全部 workspace，导致 RPC 风暴并让 loading 不断换代。
- * 这里同时保存进行中的 Promise，并用 generation/sequence 阻止失效或旧 key 的迟到结果回填缓存。
- */
-class GroupedRemoteDataSingleFlight<T> {
-  private generation = 0;
-  private requestSequence = 0;
-  private completed: { key: string; value: T } | null = null;
-  private readonly inFlightByKey = new Map<
-    string,
-    {
-      generation: number;
-      latestRequestSequence: number;
-      promise: Promise<T> | null;
-    }
-  >();
-
-  load(key: string, fetchValue: () => Promise<T>): Promise<T> {
-    const requestSequence = this.requestSequence + 1;
-    this.requestSequence = requestSequence;
-    if (this.completed?.key === key) {
-      return Promise.resolve(this.completed.value);
-    }
-
-    const generation = this.generation;
-    const existing = this.inFlightByKey.get(key);
-    if (existing?.generation === generation && existing.promise) {
-      existing.latestRequestSequence = requestSequence;
-      return existing.promise;
-    }
-
-    const inFlight = {
-      generation,
-      latestRequestSequence: requestSequence,
-      promise: null as Promise<T> | null,
-    };
-    const promise = Promise.resolve()
-      .then(fetchValue)
-      .then((value) => {
-        if (
-          this.generation === generation &&
-          this.requestSequence === inFlight.latestRequestSequence
-        ) {
-          this.completed = { key, value };
-        }
-        return value;
-      })
-      .finally(() => {
-        if (this.inFlightByKey.get(key)?.promise === promise) {
-          this.inFlightByKey.delete(key);
-        }
-      });
-    inFlight.promise = promise;
-    this.inFlightByKey.set(key, inFlight);
-    return promise;
-  }
-
-  isCurrent(key: string, value: T): boolean {
-    return this.completed?.key === key && this.completed.value === value;
-  }
-
-  invalidate(): void {
-    this.generation += 1;
-    this.completed = null;
-    this.inFlightByKey.clear();
-  }
-}
-
-function prependTaskGroupToView(
-  view: ZCodeGroupedTaskView,
-  group: ZCodeTaskGroup,
-): ZCodeGroupedTaskView {
-  if (view.nodes.some((node) => node.type === "group" && node.group.id === group.id)) {
-    return view;
-  }
-  const minimumSortOrder = view.nodes.reduce(
-    (minimum, node) => Math.min(minimum, node.sortOrder ?? 0),
-    0,
-  );
-  return {
-    nodes: [
-      {
-        type: "group",
-        group,
-        tasks: [],
-        sortOrder: minimumSortOrder - 1000,
-      },
-      ...view.nodes,
-    ],
-  };
-}
-
-function reconcileGroupedOptimisticTaskKeys(params: {
-  view: ZCodeGroupedTaskView;
-  optimisticOverlays: Iterable<WorkspaceOptimisticTaskOverlay>;
-  previousVisibleMissingTaskKeys: ReadonlySet<string>;
-}): Set<string> {
-  const groupedViewTaskKeys = collectGroupedViewTaskKeys(params.view);
-  const optimisticTaskKeys = new Set<string>();
-  const nextVisibleMissingTaskKeys = new Set<string>();
-
-  for (const overlay of params.optimisticOverlays) {
-    for (const task of overlay.tasks) {
-      const taskKey = buildTaskEntityKey(task);
-      optimisticTaskKeys.add(taskKey);
-      if (overlay.activeTaskId === task.taskId && !groupedViewTaskKeys.has(taskKey)) {
-        nextVisibleMissingTaskKeys.add(taskKey);
-      }
-    }
-  }
-
-  for (const taskKey of params.previousVisibleMissingTaskKeys) {
-    if (groupedViewTaskKeys.has(taskKey) || !optimisticTaskKeys.has(taskKey)) {
-      continue;
-    }
-    nextVisibleMissingTaskKeys.add(taskKey);
-  }
-
-  return nextVisibleMissingTaskKeys;
-}
-
 function groupedNodeIdentityKey(node: ZCodeGroupedTaskView["nodes"][number]): string {
   if (node.type === "group") {
     return `group:${node.group.id}`;
   }
-  return `task:${buildTaskWorkspaceKey(node.task.workspacePath, node.task.workspaceIdentity)}:${node.task.taskId}`;
+  return `task:${groupedTaskKey(node.task)}`;
 }
 
 function areGroupedNodesEquivalent(
@@ -482,8 +316,6 @@ function areGroupedNodesEquivalent(
     if (!areStabilizedValuesEquivalent(previous.group, next.group)) {
       return false;
     }
-    // 任务对象来自 sessions-index 聚合层（引用已稳定化）+ joinTaskListUnreadAt（未变则保引用），
-    // 引用逐位相同即内容等价。
     return (
       previous.tasks.length === next.tasks.length &&
       next.tasks.every((task, index) => task === previous.tasks[index])
@@ -520,73 +352,11 @@ function stabilizeGroupedView(
   return identical ? previous : { nodes };
 }
 
-function nodeToTopLevelRef(
-  node: ZCodeGroupedTaskView["nodes"][number],
-): ZCodeGroupedTaskViewTopLevelNodeRef {
-  if (node.type === "group") {
-    return { type: "group", groupId: node.group.id };
-  }
-  return {
-    type: "task",
-    task: {
-      workspacePath: node.task.workspacePath,
-      workspaceIdentity: node.task.workspaceIdentity,
-      taskId: node.task.taskId,
-    },
-  };
-}
-
-function viewToOrderInput(params: { view: ZCodeGroupedTaskView }): ZCodeGroupedTaskViewOrderInput {
-  return {
-    workspaceScopes: collectViewWorkspaceScopes(params.view),
-    topLevelNodes: params.view.nodes.map(nodeToTopLevelRef),
-    groups: params.view.nodes
-      .filter((node) => node.type === "group")
-      .map((node) => ({
-        groupId: node.group.id,
-        taskRefs: node.tasks.map((task) => ({
-          workspacePath: task.workspacePath,
-          workspaceIdentity: task.workspaceIdentity,
-          taskId: task.taskId,
-        })),
-      })),
-  };
-}
-
-/**
- * 跨挂载的 grouped 视图缓存（按 scope 签名分桶）。
- *
- * grouped 是唯一把整份列表放在组件实例 useState 里的侧栏视图，timeline/pinned
- * 都从模块级 query cache 渲染。一旦 section 因祖先重挂载 / HMR 重新挂载，grouped 会退回
- * 「空视图 + 首屏门禁关门」，直到两个 RPC 回来——表现为分组列表整块闪一下。这里把最后一份
- * 权威视图留在模块级，重挂载可以立即接着画，RPC 只负责收敛。
- *
- * 脏读窗口（显式契约，不是缺陷）：缓存只在 refresh 成功时写入，没有主动失效。组件卸载期间
- * 发生的删除 / 归档 / 分组变更不会淘汰缓存，重挂载后这些旧行会立即可见且可点击，直到挂载
- * effect 触发的 refresh 返回——窗口上界就是一次 RPC 往返。这是「旧数据优于空白」的既定折衷；
- * 若后续收到点击脏行的反馈，再考虑给缓存条目加 TTL 或降级为占位，而不是扩大这个窗口。
- */
-const GROUPED_VIEW_CACHE_MAX_KEYS = 8;
-const groupedViewCacheBySignature = new Map<string, ZCodeGroupedTaskView>();
-
-function readCachedGroupedView(signature: string): ZCodeGroupedTaskView | undefined {
-  return groupedViewCacheBySignature.get(signature);
-}
-
-function writeCachedGroupedView(signature: string, view: ZCodeGroupedTaskView): void {
-  groupedViewCacheBySignature.delete(signature);
-  groupedViewCacheBySignature.set(signature, view);
-  while (groupedViewCacheBySignature.size > GROUPED_VIEW_CACHE_MAX_KEYS) {
-    const oldestKey = groupedViewCacheBySignature.keys().next().value;
-    if (oldestKey === undefined) break;
-    groupedViewCacheBySignature.delete(oldestKey);
-  }
-}
+const EMPTY_VIEW: ZCodeGroupedTaskView = { nodes: [] };
 
 export function useGroupedTaskView(params: { workspaceTabs: WorkspaceTabState[] }) {
   const services = useBaseWorkspaceServices();
-  // grouped 仍是本地 workspace-only，但 task facts 也必须来自窗口 Controller，不能在
-  // Renderer 另起 sessions-index join。分组结构/顺序继续走本地 task service，避免能力扩张。
+  // 分组结构和常规任务行都只取当前窗口打开的本地工作区。
   const localWorkspaceTabs = useLocalWorkspaceScopes({
     workspaceTabs: params.workspaceTabs,
   });
@@ -622,28 +392,38 @@ export function useGroupedTaskView(params: { workspaceTabs: WorkspaceTabState[] 
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 值签名等价即复用，避免父级数组换身份触发刷新环。
     [localWorkspaceScopeSignature],
   );
-  const sessionsIndexScopes = useMemo(
-    () =>
-      scopes.map((scope) => ({
-        workspacePath: scope.workspacePath,
-        ...(scope.workspaceIdentity ? { workspaceIdentity: scope.workspaceIdentity } : {}),
-      })),
-    [scopes],
-  );
-  const [view, setView] = useState<ZCodeGroupedTaskView>(
-    () => readCachedGroupedView(localWorkspaceScopeSignature) ?? { nodes: [] },
-  );
-  const viewRef = useRef(view);
-  viewRef.current = view;
-  const [loading, setLoading] = useState(false);
-  const [remoteDataInitialized, setRemoteDataInitialized] = useState(
-    () => readCachedGroupedView(localWorkspaceScopeSignature) !== undefined,
-  );
-  const [saving, setSaving] = useState(false);
+  const service = services.zcodeTaskService;
+  // 工作区集合和代理共同标识一次读取。重连即使路径、版本都相同，也不能复用旧端的结果。
+  const source = useMemo(() => new GroupedTaskSnapshotReader(service, scopes), [service, scopes]);
+  const activeSource = useRef<GroupedTaskSnapshotReader | null>(source);
   const requestIdRef = useRef(0);
+  const [snapshot, setSnapshot] = useState<{
+    source: GroupedTaskSnapshotReader;
+    view: ZCodeGroupedTaskView;
+    failed: boolean;
+  } | null>(null);
+  const current = snapshot?.source === source ? snapshot : null;
+  const view = current?.view ?? EMPTY_VIEW;
+  const setView = useCallback(
+    (update: (current: ZCodeGroupedTaskView) => ZCodeGroupedTaskView) => {
+      setSnapshot((previous) =>
+        previous?.source === source ? { ...previous, view: update(previous.view) } : previous,
+      );
+    },
+    [source],
+  );
+  const [pendingWrites, setPendingWrites] = useState(0);
+  useLayoutEffect(() => {
+    activeSource.current = source;
+    return () => {
+      source.invalidate();
+      activeSource.current = null;
+      requestIdRef.current++;
+    };
+  }, [source]);
   const taskListVersionSignature = useZCodeSessionStore((state) =>
     JSON.stringify(
-      params.workspaceTabs.map((tab) => {
+      scopes.map((tab) => {
         const workspaceKey = buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity);
         const workspaceState = selectWorkspaceZCodeState(
           state,
@@ -663,42 +443,25 @@ export function useGroupedTaskView(params: { workspaceTabs: WorkspaceTabState[] 
     collapsedLimit: 1,
   });
   const sessionsIndexItems = controllerTaskFacts.items;
-  // 缓存命中即视为已初始化：重挂载后 Controller 列表会重新进入 loading，若不把闩锁一起
-  // 从缓存种下，第一帧仍会关门闪一下。
-  const initializedLatchRef = useRef(
-    readCachedGroupedView(localWorkspaceScopeSignature) !== undefined,
-  );
+  const initializedLatchRef = useRef(false);
   const initialized = isGroupedTaskViewInitialized({
-    remoteDataInitialized,
+    remoteDataInitialized: current !== null,
     hydratingEndpointKeys: controllerTaskFacts.loading ? ["window-controller"] : [],
     previouslyInitialized: initializedLatchRef.current,
   });
-  // 渲染期写 ref 的前提（禁止照搬到非单调状态）：本 ref 是单调闩锁（false→true，永不回落），
-  // 且新值完全由本次渲染的输入推导。React 18 concurrent 下被丢弃的渲染同样会执行这次赋值，
-  // 但对单调闩锁而言「提前置位」等价于「提前就绪」，只会让门禁更早开门，不会产生错误状态。
-  // 换成任何可回落 / 依赖提交顺序的状态，这个写法就会漏帧且不可复现——那种状态必须用 effect。
   initializedLatchRef.current = initialized;
-  const sessionsIndexItemsRef = useRef(sessionsIndexItems);
-  sessionsIndexItemsRef.current = sessionsIndexItems;
-  // pin/archive 归属版本：mutation 后 bump，grouped 视图（非 pinned 非 archived）随之权威 re-filter。
   const membershipVersion = useTaskListMembershipVersion();
-  const optimisticTaskOverlayByWorkspaceKey = useWorkspaceTaskOptimisticOverlayByWorkspaceKey(
-    params.workspaceTabs,
-  );
+  // 控制端不能为另一 Host 写分组。远端草稿即使与本地同路径、同 taskId 也不能混入。
+  const optimisticTaskOverlayByWorkspaceKey =
+    useWorkspaceTaskOptimisticOverlayByWorkspaceKey(localWorkspaceTabs);
   const clearPromotedGroupedDraftTask = useZCodeSessionStore(
     (state) => state.clearPromotedGroupedDraftTask,
   );
-  const visibleMissingTaskKeysRef = useRef<Set<string>>(new Set());
-  const promotedGroupPersistenceRef = useRef<Set<string>>(new Set());
+  const [failedPromotion, setFailedPromotion] = useState<GroupedTaskSnapshotReader | null>(null);
+  const promotionPending = useRef<GroupedTaskSnapshotReader | null>(null);
   const displayedViewRef = useRef<ZCodeGroupedTaskView>({ nodes: [] });
   const displayedView = useMemo(() => {
-    const optimisticOverlays = [...optimisticTaskOverlayByWorkspaceKey.values()];
-    const visibleMissingTaskKeys = reconcileGroupedOptimisticTaskKeys({
-      view,
-      optimisticOverlays,
-      previousVisibleMissingTaskKeys: visibleMissingTaskKeysRef.current,
-    });
-    visibleMissingTaskKeysRef.current = visibleMissingTaskKeys;
+    if (failedPromotion === source) return view;
     // overlay 帧（运行中任务的 optimistic meta 回写）会绕过 view 的节点稳定化，
     // 每次都产出新的 group/task 节点对象，让侧栏整棵列表重渲染并重测量虚拟器。
     // 展示视图再过一遍同一套节点级稳定化，等价时连数组身份都保持不变。
@@ -706,386 +469,185 @@ export function useGroupedTaskView(params: { workspaceTabs: WorkspaceTabState[] 
       displayedViewRef.current,
       mergeGroupedTaskViewWithOptimistic({
         view,
-        optimisticOverlays,
-        visibleMissingTaskKeys,
+        optimisticOverlays: optimisticTaskOverlayByWorkspaceKey.values(),
       }),
     );
     displayedViewRef.current = nextDisplayedView;
     return nextDisplayedView;
-  }, [optimisticTaskOverlayByWorkspaceKey, view]);
-
-  // 差量更新：grouped structure（分组/排序）与 membership（pin/archive/unread）都不随
-  // sessions-index 内容帧（title/status）变化。按「membershipVersion + 结构版本 + scope 签名」
-  // 缓存，内容帧触发的 refresh 只做内存 join，不发 RPC。分组 mutation 路径显式失效。
-  const [remoteDataLoader] = useState(
-    () =>
-      new GroupedRemoteDataSingleFlight<{
-        structure: ZCodeGroupedTaskViewStructure;
-        membership: Awaited<ReturnType<typeof fetchTaskListMembershipSets>>;
-      }>(),
-  );
-  const invalidateRemoteData = useCallback(() => {
-    remoteDataLoader.invalidate();
-  }, [remoteDataLoader]);
+  }, [failedPromotion, optimisticTaskOverlayByWorkspaceKey, source, view]);
 
   const refresh = useCallback(async () => {
-    const requestId = requestIdRef.current + 1;
-    requestIdRef.current = requestId;
-    // loading 只表达「首屏还没有任何权威节点」。运行中任务每输出一次 tool 结果都会
-    // 触发一轮后台 refresh，如果这里无条件置位，空态文案与首屏门禁都会随之闪一下。
-    if (viewRef.current.nodes.length === 0) {
-      setLoading(true);
-    }
+    if (activeSource.current !== source) return;
+    const requestId = ++requestIdRef.current;
     try {
-      // tasks-index 同时提供持久 task 行和分组结构；sessions-index 只 enrich activity/detail。
-      // grouped 侧边栏必须跟随当前打开的 workspace scope，
-      // 不传 includeAllWorkspaces，避免其它 workspace 的分组混入。
-      const remoteDataKey = [
-        membershipVersion,
-        taskListVersionSignature,
-        scopes
-          .map((scope) => buildTaskWorkspaceKey(scope.workspacePath, scope.workspaceIdentity))
-          .join("|"),
-      ].join("::");
-      const remoteData = await remoteDataLoader.load(remoteDataKey, async () => {
-        const [structureResult, membershipResult] = await Promise.all([
-          services.zcodeTaskService.listGroupedTaskViewStructure({
-            workspaceScopes: scopes,
-          }),
-          fetchTaskListMembershipSets({
-            service: services.zcodeTaskService,
-            scopes: sessionsIndexScopes,
-          }),
-        ]);
-        return {
-          structure: structureResult,
-          membership: membershipResult,
-        };
+      // 活动帧只做内存 join；结构/成员版本变化或显式失效才重新取索引。
+      const data = await source.load(`${membershipVersion}:${taskListVersionSignature}`);
+      if (!data || requestIdRef.current !== requestId) return;
+      const next = buildGroupedTaskViewFromSessions({ ...data, sessions: sessionsIndexItems });
+      setSnapshot((previous) => {
+        const stable =
+          previous?.source === source ? stabilizeGroupedView(previous.view, next) : next;
+        return previous?.view === stable && !previous.failed
+          ? previous
+          : { source, view: stable, failed: false };
       });
-      if (
-        requestIdRef.current === requestId &&
-        remoteDataLoader.isCurrent(remoteDataKey, remoteData)
-      ) {
-        const { structure, membership } = remoteData;
-        const nextView = buildGroupedTaskViewFromSessions({
-          structure,
-          taskIndexItems: membership.taskIndexItems,
-          sessions: sessionsIndexItemsRef.current,
-          pinnedIds: membership.pinnedIds,
-          archivedIds: membership.archivedIds,
-          deletedIds: membership.deletedIds,
-        });
-        // 内容没变时复用旧视图/旧节点引用，setState 同引用直接 bail，避免整列表无效重渲染。
-        // 用 viewRef 读当前视图而不是在 updater 里做副作用：StrictMode 会重复调用 updater。
-        const stabilizedView = stabilizeGroupedView(viewRef.current, nextView);
-        writeCachedGroupedView(localWorkspaceScopeSignature, stabilizedView);
-        setView(stabilizedView);
-      }
     } catch (error) {
-      // 同一 remote Promise 可能被多次 refresh 共享；只由最新请求记录一次失败，避免错误路径
-      // 重新形成日志风暴。旧请求仍会进入 finally，但不能关闭最新一代 loading。
-      if (requestIdRef.current === requestId) {
-        logger.error("[useGroupedTaskView] 加载 grouped task 视图失败", error);
-      }
-    } finally {
-      if (requestIdRef.current === requestId) {
-        setLoading(false);
-        // 首次请求无论成功还是失败都结束初始化门禁；失败由日志记录并进入空态，
-        // 避免永久 loading。后续 refresh 保留既有列表，不再回到首次加载态。
-        setRemoteDataInitialized(true);
-      }
+      if (requestIdRef.current !== requestId) return;
+      logger.error("[useGroupedTaskView] 加载 grouped task 视图失败", error);
+      setSnapshot((previous) => ({
+        source,
+        view: previous?.source === source ? previous.view : EMPTY_VIEW,
+        failed: true,
+      }));
     }
-  }, [
-    localWorkspaceScopeSignature,
-    membershipVersion,
-    remoteDataLoader,
-    scopes,
-    sessionsIndexScopes,
-    services.zcodeTaskService,
-    taskListVersionSignature,
-  ]);
+  }, [membershipVersion, sessionsIndexItems, source, taskListVersionSignature]);
   const refreshRef = useRef(refresh);
-  refreshRef.current = refresh;
-
-  useEffect(() => {
-    const authoritativeTaskKeys = collectGroupedViewTaskKeys(view);
-    const promotedGroupTasks: ZCodeTaskMeta[] = [];
-    const settledRootTasks: ZCodeTaskMeta[] = [];
-    for (const overlay of optimisticTaskOverlayByWorkspaceKey.values()) {
-      for (const [taskId, promotedDraft] of Object.entries(
-        overlay.promotedGroupedDraftTaskByTaskId ?? {},
-      )) {
-        const key = buildTaskEntityKey({
-          taskId,
-          workspacePath: promotedDraft.workspacePath,
-          workspaceIdentity: promotedDraft.workspaceIdentity,
-        });
-        const task = findTaskInGroupedView(displayedView, key);
-        if (promotedDraft?.placement.type === "top") {
-          const firstNode = view.nodes[0];
-          if (task && firstNode?.type === "task" && buildTaskEntityKey(firstNode.task) === key) {
-            settledRootTasks.push(task);
-          }
-        } else if (
-          task &&
-          (authoritativeTaskKeys.has(key) || visibleMissingTaskKeysRef.current.has(key)) &&
-          !isTaskFirstInGroup(view, key, promotedDraft.placement.groupId)
-        ) {
-          promotedGroupTasks.push(task);
-        }
-      }
-    }
-    for (const task of settledRootTasks) {
-      clearPromotedGroupedDraftTask(task.workspacePath, task.taskId, task.workspaceIdentity);
-    }
-    if (promotedGroupTasks.length === 0) {
-      return;
-    }
-    const signature = promotedGroupTasks.map(buildTaskEntityKey).sort().join("|");
-    if (promotedGroupPersistenceRef.current.has(signature)) {
-      return;
-    }
-    promotedGroupPersistenceRef.current.add(signature);
-    // group 内 New task 过去只在 optimistic view 继承草稿位置，SQLite 仍按 root
-    // 新任务置顶，刷新后任务会掉出 group。task 已进入 optimistic index 后，将同一份展示
-    // view 作为完整排序事务落库，使 membership 和组内第一位顺序一起收敛。
-    void services.zcodeTaskService
-      .applyGroupedTaskViewOrder(viewToOrderInput({ view: displayedView }))
-      .then(() => {
-        invalidateRemoteData();
-        return refreshRef.current().then(() => {
-          for (const task of promotedGroupTasks) {
-            clearPromotedGroupedDraftTask(task.workspacePath, task.taskId, task.workspaceIdentity);
-          }
-        });
-      })
-      .catch((error) => {
-        promotedGroupPersistenceRef.current.delete(signature);
-        logger.error("[useGroupedTaskView] 保存 grouped 草稿提升位置失败", error);
-      });
-  }, [
-    clearPromotedGroupedDraftTask,
-    displayedView,
-    invalidateRemoteData,
-    optimisticTaskOverlayByWorkspaceKey,
-    services.zcodeTaskService,
-    view,
-  ]);
+  useLayoutEffect(() => {
+    refreshRef.current = refresh;
+    void refresh();
+  }, [refresh]);
 
   useEffect(() => {
     const disposables = scopes.map((scope) =>
-      services.zcodeTaskService.onDynamicWorkspaceEvent(scope)((event) => {
-        if (event.type !== "workspace_task_list_changed" || event.reason !== "task_created") {
-          return;
+      service.onDynamicWorkspaceEvent(scope)((event) => {
+        if (
+          event.type === "workspace_task_list_changed" &&
+          shouldRefetchTaskListMembershipForWorkspaceEvent(event)
+        ) {
+          bumpTaskListMembershipVersionForWorkspaceEvent(event);
         }
-        // sessions-index 可见帧可能早于 SQLite grouped sort_order 写入。
-        // task_created 是首次排序已经提交的边界，必须丢弃旧 structure 缓存并重拉；
-        // 否则运行中会按缺序节点补到末尾，只有重启重建缓存后才恢复。
-        invalidateRemoteData();
-        void refreshRef.current();
       }),
     );
     return () => disposables.forEach((disposable) => disposable.dispose());
-  }, [invalidateRemoteData, scopes, services.zcodeTaskService]);
+  }, [scopes, service]);
 
-  // 唯一的自动刷新入口。refresh 身份已经包含 membership/structure/scope 版本，
-  // sessions-index 内容变化再触发内存 join；避免 mount effect 与 index effect 首帧重复发起请求。
-  useEffect(() => {
-    void refresh();
-  }, [refresh, sessionsIndexItems]);
-
-  const createGroup = useCallback(async (): Promise<ZCodeTaskGroup> => {
-    setSaving(true);
-    try {
-      const group = await services.zcodeTaskService.createTaskGroup();
-      // 新 group 的 SQLite 顺序已经置顶，但等待异步 refresh 才展示会短暂沿用旧树并
-      // 落到缺序节点末尾；先按同一 sort_order 语义乐观插顶，refresh 再以 SQLite 收敛。
-      setView((current) => prependTaskGroupToView(current, group));
-      // 分组结构已变，失效远端数据缓存再重建（membershipVersion bump 可能晚于本地 refresh）。
-      invalidateRemoteData();
-      await refresh();
-      return group;
-    } catch (error) {
-      logger.error("[useGroupedTaskView] 创建 task group 失败", error);
-      throw error;
-    } finally {
-      setSaving(false);
-    }
-  }, [invalidateRemoteData, refresh, services.zcodeTaskService]);
-
-  const renameGroup = useCallback(
-    async (groupId: string, title: string) => {
-      const previousView = view;
-      const groupNode = view.nodes.find(
-        (node) => node.type === "group" && node.group.id === groupId,
-      );
-      const nextTitle = title.trim() || (groupNode?.type === "group" ? groupNode.group.title : "");
-      if (!groupNode || groupNode.type !== "group" || groupNode.group.title === nextTitle) {
-        return;
-      }
-
-      const optimisticView: ZCodeGroupedTaskView = {
-        nodes: view.nodes.map((node) =>
-          node.type === "group" && node.group.id === groupId
-            ? {
-                ...node,
-                group: {
-                  ...node.group,
-                  title: nextTitle,
-                  updatedAt: Date.now(),
-                },
-              }
-            : node,
-        ),
-      };
-      setView(optimisticView);
-      setSaving(true);
+  // 所有组织变更都只写一次。失败和冲突也要丢掉旧快照重读，而不是把手势开始时的树写回。
+  const mutate = useCallback(
+    async <T>(write: () => Promise<T>): Promise<T> => {
+      if (activeSource.current !== source) throw new Error("Grouped task scope 已变化");
+      setPendingWrites((count) => count + 1);
       try {
-        const renamedGroup = await services.zcodeTaskService.renameTaskGroup({
-          groupId,
-          title: nextTitle,
-          workspaceScopes: collectViewWorkspaceScopes(optimisticView),
-        });
-        invalidateRemoteData();
-        setView({
-          nodes: optimisticView.nodes.map((node) =>
-            node.type === "group" && node.group.id === groupId
-              ? { ...node, group: renamedGroup }
-              : node,
-          ),
-        });
-      } catch (error) {
-        setView(previousView);
-        logger.error("[useGroupedTaskView] 重命名 task group 失败", error);
-        throw error;
+        return await write();
       } finally {
-        setSaving(false);
+        if (activeSource.current === source) {
+          source.invalidate();
+          await refreshRef.current();
+        }
+        setPendingWrites((count) => count - 1);
       }
     },
-    [invalidateRemoteData, scopes, services.zcodeTaskService, view],
-  );
-
-  const updateGroupColor = useCallback(
-    async (groupId: string, color: ZCodeTaskGroupColor) => {
-      const previousView = view;
-      const groupNode = view.nodes.find(
-        (node) => node.type === "group" && node.group.id === groupId,
-      );
-      if (!groupNode || groupNode.type !== "group" || groupNode.group.color === color) {
-        return;
-      }
-
-      const optimisticView: ZCodeGroupedTaskView = {
-        nodes: view.nodes.map((node) =>
-          node.type === "group" && node.group.id === groupId
-            ? {
-                ...node,
-                group: {
-                  ...node.group,
-                  color,
-                  updatedAt: Date.now(),
-                },
-              }
-            : node,
-        ),
-      };
-      setView(optimisticView);
-      setSaving(true);
-      try {
-        const updatedGroup = await services.zcodeTaskService.updateTaskGroupColor({
-          groupId,
-          color,
-          workspaceScopes: collectViewWorkspaceScopes(optimisticView),
-        });
-        invalidateRemoteData();
-        setView({
-          nodes: optimisticView.nodes.map((node) =>
-            node.type === "group" && node.group.id === groupId
-              ? { ...node, group: updatedGroup }
-              : node,
-          ),
-        });
-      } catch (error) {
-        setView(previousView);
-        logger.error("[useGroupedTaskView] 更新 task group 颜色失败", error);
-        throw error;
-      } finally {
-        setSaving(false);
-      }
-    },
-    [invalidateRemoteData, scopes, services.zcodeTaskService, view],
+    [source],
   );
 
   const applyOrder = useCallback(
-    async (nextView: ZCodeGroupedTaskView) => {
-      const previousView = view;
-      setView(nextView);
-      setSaving(true);
-      try {
-        // apply 回包的视图仍由 tasks 表 join（旧数据源），不再采信；
-        // 持久化成功后以「结构 + sessions-index」重建收敛（refresh）。
-        await services.zcodeTaskService.applyGroupedTaskViewOrder(
-          viewToOrderInput({
-            view: nextView,
-          }),
-        );
-        invalidateRemoteData();
-        await refreshRef.current();
-      } catch (error) {
-        // grouped 视图写入失败时回滚本地乐观视图，再触发一次刷新收敛到 sqlite 真相源。
-        setView(previousView);
-        void refresh();
-        logger.error("[useGroupedTaskView] 保存 grouped task 顺序失败", error);
-        throw error;
-      } finally {
-        setSaving(false);
-      }
+    async (origin: ZCodeGroupedTaskView, next: ZCodeGroupedTaskView) => {
+      const change = buildGroupedOrderChange(origin, next, scopes);
+      if (change) await mutate(() => service.applyGroupedTaskViewOrder(change));
     },
-    [invalidateRemoteData, refresh, services.zcodeTaskService, view],
+    [mutate, scopes, service],
   );
 
-  const ungroupGroup = useCallback(
-    async (groupId: string) => {
-      const groupNode = view.nodes.find(
-        (node) => node.type === "group" && node.group.id === groupId,
-      );
-      if (!groupNode || groupNode.type !== "group") {
-        return;
+  useEffect(() => {
+    if (
+      !current ||
+      current.failed ||
+      failedPromotion === source ||
+      promotionPending.current === source
+    )
+      return;
+    let next = view;
+    const promoted: ZCodeTaskMeta[] = [];
+    for (const overlay of optimisticTaskOverlayByWorkspaceKey.values()) {
+      for (const [taskId, draft] of Object.entries(overlay.promotedGroupedDraftTaskByTaskId)) {
+        const key = buildTaskEntityKey({ ...draft, taskId });
+        const task = findTaskInGroupedView(view, key);
+        if (!task) continue;
+        // 首发可能先有临时行，再有权威行。只允许从已确认的顶层移入一次；
+        // 已被整理过的成员、已取消的组不再被旧 placement 拉回。
+        if (
+          draft.placement.type === "group" &&
+          view.nodes.some((node) => node.type === "task" && buildTaskEntityKey(node.task) === key)
+        ) {
+          const moved = moveTaskToGroupStart(next, {
+            activeTaskKey: groupedTaskKey(task),
+            groupId: draft.placement.groupId,
+          });
+          if (moved !== next) {
+            promoted.push(task);
+            next = moved;
+            continue;
+          }
+        }
+        clearPromotedGroupedDraftTask(task.workspacePath, taskId, task.workspaceIdentity);
       }
-      const nextView: ZCodeGroupedTaskView = {
-        nodes: view.nodes.flatMap((node) =>
-          node.type === "group" && node.group.id === groupId
-            ? node.tasks.map((task) => ({ type: "task" as const, task }))
-            : [node],
-        ),
-      };
+    }
+    if (promoted.length === 0) return;
+    // 同一帧的多个提升共用一次排序事务。失败只保留已读快照，显式重试时再提交组织动作。
+    promotionPending.current = source;
+    void applyOrder(view, next)
+      .then(() => {
+        if (activeSource.current !== source) return;
+        for (const task of promoted) {
+          clearPromotedGroupedDraftTask(task.workspacePath, task.taskId, task.workspaceIdentity);
+        }
+      })
+      .catch((error) => {
+        if (activeSource.current === source) setFailedPromotion(source);
+        logger.error("[useGroupedTaskView] 保存 grouped 草稿提升位置失败", error);
+      })
+      .finally(() => {
+        if (promotionPending.current === source) promotionPending.current = null;
+      });
+  }, [
+    applyOrder,
+    clearPromotedGroupedDraftTask,
+    current,
+    failedPromotion,
+    optimisticTaskOverlayByWorkspaceKey,
+    source,
+    view,
+  ]);
 
-      setSaving(true);
-      try {
-        await applyOrder(nextView);
-        await services.zcodeTaskService.deleteTaskGroup({
-          groupId,
-          workspaceScopes: collectViewWorkspaceScopes(nextView),
-        });
-        invalidateRemoteData();
-        await refresh();
-      } catch (error) {
-        logger.error("[useGroupedTaskView] 取消 task group 分组失败", error);
-        throw error;
-      } finally {
-        setSaving(false);
-      }
+  const retry = useCallback(async () => {
+    await refresh();
+    setFailedPromotion((failed) => (failed === source ? null : failed));
+  }, [refresh, source]);
+
+  const createGroup = useCallback(() => mutate(() => service.createTaskGroup()), [mutate, service]);
+  const renameGroup = useCallback(
+    async (groupId: string, title: string) => {
+      const node = view.nodes.find((entry) => entry.type === "group" && entry.group.id === groupId);
+      const next = title.trim();
+      if (!next || node?.type !== "group" || node.group.title === next) return;
+      await mutate(() =>
+        service.renameTaskGroup({ groupId, title: next, workspaceScopes: scopes }),
+      );
     },
-    [applyOrder, invalidateRemoteData, refresh, scopes, services.zcodeTaskService, view],
+    [mutate, scopes, service, view],
+  );
+  const updateGroupColor = useCallback(
+    async (groupId: string, color: ZCodeTaskGroupColor) => {
+      const node = view.nodes.find((entry) => entry.type === "group" && entry.group.id === groupId);
+      if (node?.type !== "group" || node.group.color === color) return;
+      await mutate(() => service.updateTaskGroupColor({ groupId, color, workspaceScopes: scopes }));
+    },
+    [mutate, scopes, service, view],
+  );
+  const ungroupGroup = useCallback(
+    (groupId: string) =>
+      mutate(() => service.deleteTaskGroup({ groupId, workspaceScopes: scopes })),
+    [mutate, scopes, service],
   );
 
   return {
     view: displayedView,
     setView,
-    loading,
+    source,
+    loading: !current,
     initialized,
-    saving,
-    refresh,
+    failed: current?.failed || failedPromotion === source,
+    saving: pendingWrites > 0,
+    refresh: retry,
     createGroup,
     renameGroup,
     updateGroupColor,

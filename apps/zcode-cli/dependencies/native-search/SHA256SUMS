@@ -5,11 +5,11 @@ dabdde935a02f89dd0c48c5cd0ec756a87d300fd5ace85a78e6a9eb51d771118  bfs-v4.1.1-2/b
 de44338ca53677968bdd7403ddc1cf9c735e708f7b63e3b34367f9411010a7db  ripgrep-v13.0.0-10/ripgrep-v13.0.0-10-aarch64-apple-darwin.tar.gz
 3b501c05ff9b1d24ae8897dd1c6b5bf842fd12a6f7114264407ac42bc222b25b  ripgrep-v13.0.0-10/ripgrep-v13.0.0-10-x86_64-apple-darwin.tar.gz
 84ff9b227b9aad651be0ac4cf7802a190015bfba3dfa6b015cc7aa89dd8c5c2b  ripgrep-v14.1.1-1/ripgrep-v14.1.1-1-aarch64-apple-darwin.tar.gz
-88660d96f822d2e0329e254031068e82028f9c13efcec9b2d78c5a19d3f9ac47  ripgrep-v14.1.1-1/ripgrep-v14.1.1-1-aarch64-pc-windows-msvc.zip
 98c0371366a9db920ed6c196083e8030511055e5f128b3bde2ca56bbddf85b9a  ripgrep-v14.1.1-1/ripgrep-v14.1.1-1-aarch64-unknown-linux-musl.tar.gz
 cfedd7993342bc5f90310ce73a00cbf5d3b5237654c9bfc18b383f0e829f3b11  ripgrep-v14.1.1-1/ripgrep-v14.1.1-1-x86_64-apple-darwin.tar.gz
-ede1d7f533f30d7e2870f77139d0fb9d7591daad5260b80d6a525e0bb5bd440e  ripgrep-v14.1.1-1/ripgrep-v14.1.1-1-x86_64-pc-windows-msvc.zip
 1154dd91f7b144cee490b91f1ab27ce04f8f01d8876cde2d9c0eff845c8ab012  ripgrep-v14.1.1-1/ripgrep-v14.1.1-1-x86_64-unknown-linux-musl.tar.gz
+3302ede09745d33ca2b287bf3c6434c54cb35c3b408a7d3a265939961add5a1a  ripgrep-16.0.0/ripgrep-16.0.0-aarch64-pc-windows-msvc.zip
+f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931  ripgrep-16.0.0/ripgrep-16.0.0-x86_64-pc-windows-msvc.zip
 01ea803e3fc3b94e796a9376e4d062a5490fe08e5760c6173e72b8f31546a4f3  ugrep-v7.8.4-1/ugrep-v7.8.4-1-aarch64-apple-darwin.tar.gz
 e9de73f1b542105203d586b19b4d57b8ecf2bf780f23e86c66a0fb7f56d51024  ugrep-v7.8.4-1/ugrep-v7.8.4-1-aarch64-pc-windows-msvc.zip
 bf3b99c0af41f50c0ec3031b32ab8f67fa95b5581add18fad5163ece978d31ba  ugrep-v7.8.4-1/ugrep-v7.8.4-1-aarch64-unknown-linux-gnu.tar.gz

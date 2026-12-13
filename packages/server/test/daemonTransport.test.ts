@@ -8,6 +8,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { IRemoteBackend, StdioStream } from "../src/remote/backend.js";
 import { checkDaemonAdmission, evaluateDaemonAdmission } from "../src/remote/daemon/admission.js";
 import { requestDaemonHostCapabilityTicket } from "../src/remote/daemon/hostCapability.js";
+import { connectRemoteAuto } from "../src/remote/connect-auto.js";
 import { connectDaemonRemote } from "../src/remote/daemon/transport.js";
 import { openDaemonHostWebSocket } from "../src/remote/daemon/websocket.js";
 
@@ -31,6 +32,7 @@ interface FakeDaemon {
 async function startFakeDaemon(overrides?: {
   protocolVersion?: number;
   serverId?: string;
+  onUpgrade?: (socket: WebSocket) => void;
 }): Promise<FakeDaemon> {
   const serverInfo = {
     protocolVersion: overrides?.protocolVersion ?? 1,
@@ -72,6 +74,7 @@ async function startFakeDaemon(overrides?: {
       webSockets.add(webSocket);
       webSocket.on("close", () => webSockets.delete(webSocket));
       webSocket.on("message", (data) => webSocket.send(data));
+      overrides?.onUpgrade?.(webSocket);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
@@ -289,6 +292,59 @@ test("ready ⇒ 直连：拿 serverId/generation，dispose 只断 WS 且不 disp
       openChannel: async () => net.connect(daemon.port, "127.0.0.1"),
     });
     assert.equal(stillAlive.admitted, true, "客户端断开后 daemon 必须仍可用（常驻语义）");
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("首次直连只探测一次；禁止自启动时不能对停止的 daemon 发起启动或回退", async () => {
+  const daemon = await startFakeDaemon();
+  try {
+    const ready = fakeDaemonBackend({ port: daemon.port, installed: true, initiallyRunning: true });
+    const first = await connectRemoteAuto(ready.backend, { env: {}, homeDir: "/home/test" });
+    await first.disposeAndWait();
+    assert.equal(first.transport, "daemon");
+    assert.equal(ready.commands.length, 1);
+    assert.match(ready.commands[0]!, /\/home\/test\//u);
+
+    const stopped = fakeDaemonBackend({
+      port: daemon.port,
+      installed: true,
+      initiallyRunning: false,
+    });
+    const retry = await connectDaemonRemote(stopped.backend, { autoStart: false });
+    assert.equal(retry.available, false);
+    assert.equal(
+      stopped.commands.some((command) => command.includes("serve --daemon")),
+      false,
+    );
+    assert.equal(daemon.acceptedUpgrades(), 1);
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("升级已经到达 daemon 后才取消：释放迟到的 WebSocket，不触发重连", async () => {
+  const controller = new AbortController();
+  const closed = Promise.withResolvers<void>();
+  let notified = 0;
+  const daemon = await startFakeDaemon({
+    onUpgrade(socket) {
+      socket.on("close", () => closed.resolve());
+      controller.abort();
+    },
+  });
+  const handle = fakeDaemonBackend({ port: daemon.port, installed: true, initiallyRunning: true });
+  try {
+    await assert.rejects(
+      connectDaemonRemote(handle.backend, {
+        signal: controller.signal,
+        onDidDaemonClose: () => notified++,
+      }),
+      { name: "AbortError" },
+    );
+    await closed.promise;
+    assert.equal(notified, 0);
   } finally {
     await daemon.close();
   }

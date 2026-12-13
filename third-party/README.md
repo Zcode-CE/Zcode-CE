@@ -17,16 +17,14 @@
 ## 2. 门禁与流程
 
 ```bash
-node scripts/licenses.mjs notices        # 重新生成 THIRD-PARTY-NOTICES.md 与 third-party/inventory.json
-node scripts/licenses.mjs check          # 基础门禁：许可标识、声明新鲜度
-pnpm licenses:check
-node scripts/licenses.mjs check --strict # 发布前门槛：材料义务必须为空
+pnpm licenses:notices                   # 重新生成声明与清单
+pnpm licenses:freshness                 # 校验声明摘要及全部登记输入
+pnpm licenses:check                     # 另查实装包的许可标识
+node scripts/licenses.mjs check --strict # 发布前再检查待核验义务
 ```
 
-- 基础门禁管的是"**包的许可标识能不能识别、生成物是否与输入一致**"。
-- `--strict` 管的是"**`third-party/inventory.json` 的 `reviewRequired` 是否为空**"：非空即红，`reason` 逐条列出缺什么。基础门禁通过**不等于**合规完成。
-- **绿 ≠ 材料齐全**：`--strict` 变绿只说明没有未闭合的义务；`documentedLimitations`（已接受的书面限制，见 §2.1）照旧存在，并随 `THIRD-PARTY-NOTICES.md` 分发。
-- 只要动了 `third-party/**`、`pnpm-lock.yaml`、workspace 的 `package.json` 或任何被登记的快照，就要重新跑 `notices`，否则新鲜度检查会红。
+- 修改、重命名或删除 `inventory.inputs` 中的文件时，更新登记并把重新生成的清单与源码一起提交。提交钩子只看暂存区；CI 核对检出内容，缺失输入也会失败。
+- 发布标签和手动上传远端资源都要求 `--strict` 通过。`reviewRequired` 必须存在且为空，`reason` 说明每项缺什么。已接受的书面限制 `documentedLimitations` 仍随 `THIRD-PARTY-NOTICES.md` 分发。
 - 变更档位判定逻辑时，必须同时跑第 6 节的反向验证。
 
 ### 2.1 `--strict` 里的两种记录：谁是待办、谁是结论
@@ -38,7 +36,7 @@ node scripts/licenses.mjs check --strict # 发布前门槛：材料义务必须�
 | `reviewRequired`        | 搬入源码/内嵌组件的缺口、档位判据不满足、`acceptedMissingNotice` 未落到非阻断档、原生组件缺快照 | **阻断**：非空即红 | **待办**：补材料、改登记或撤销记录   |
 | `documentedLimitations` | 只放四条判据全过的两档（`publisher-declared-standard-terms` / `pinned-upstream-license-file`）  | 不阻断             | **已接受的书面限制**：结论，不是待办 |
 
-- `documentedLimitations` 记的是**「上游从未发布过版权/许可文件」这一已核实的事实**，不是"材料没拿到先挂账"。它照样出现在 `THIRD-PARTY-NOTICES.md` 的 "Source evidence limitations" 段里（对外按这段读），所以复核时**不要**把它重新列成"待补齐材料"，也不要用它反过来放宽 `reviewRequired`。
+- `documentedLimitations` 记录的是**对应版本的已发布物未提供独立完整许可文件，但满足某一档的全部判据**。有些上游在固定源码树另发了原文，不能把它们概括为从未发布许可文件。限制随 `THIRD-PARTY-NOTICES.md` 的 "Source evidence limitations" 段分发；不要把它们重新列成待办，也不要用它们放宽 `reviewRequired`。
 - `acceptedMissingNotice` 是写在 override 里的**接受理由**，但它**不改变阻断结论**：`scripts/generate-third-party-notices.mjs` 的 `blockingOf` 只看档位，没有登记非阻断档的条目一律按阻断处理。要让这类条目变绿只有两条路 —— 补齐到非阻断档，或改判据（需评审，且要跑 §6 反向验证）。
 
 ## 3. 材料证据档位（`evidenceKind`）
@@ -112,7 +110,7 @@ Exhibit A 短通知（192 B），MPL 全文并未随包分发。短通知本身�
 2. **标准条款**（该标识对应的标准文本，且我们随包分发）；
 3. **已记录的出处**（registry 标识 + `dist.integrity` 或等价版本锁定 + 声明原文所在位置）。
 
-这三样都不构成"上游发布过 LICENSE 文件"的主张 —— 恰恰相反，这些包的上游**从未**发布过许可文件，而这一点本身是核实过的结论，不是猜测。**禁止**把任何未核实的情况塞进这一档。
+这三样都不构成“上游发布过 LICENSE 文件”的主张。以发行版本为界：无源码仓库链接时，核对完整的版本归档和发布记录，不猜测仓库或版权人。不得拿别的版本、内嵌库的声明或 registry 账户补足本包的材料。**禁止**把任何未核实的情况塞进这一档。
 
 ### 3.4 快照要装什么：**README 许可段不能单独当快照**（实测踩到）
 
@@ -143,8 +141,17 @@ Exhibit A 短通知（192 B），MPL 全文并未随包分发。短通知本身�
 `reviewRequired` 与 `documentedLimitations` 的确切数字**以 `third-party/inventory.json` 为准**，不要在本文件里抄写数字。本节只记录状态的性质：
 
 - `reviewRequired`（待办）只有两类：**档位判据不满足**（登记了非阻断档但缺 (a)~(d) 或 (甲)~(丁) 之一，reason 里逐条写明），以及**非 npm 组件**（搬入源码、内嵌组件、原生工具）材料缺口。登记了 `acceptedMissingNotice` 却未落到非阻断档的条目同样留在这一侧（见 §2.1）。
-- `documentedLimitations`（已接受的书面限制）是判据全过后的**结论**：发布者在已发布物里声明了标识、标准条款随包分发、出处已记录，而上游从未发布过许可文件。它不阻断，也不随基础门禁变化。
+- `documentedLimitations`（已接受的书面限制）是判据全过后的**结论**。例如 `https@1.0.0` 的归档只有 `package.json`；其中的 `author` 与 `license: ISC` 是实物声明。随包提供的是 ISC 标准条款，不是该作者发布的 LICENSE。
 - `brotli@1.3.3` 的特别之处：包本体按 `package.json` 声明为 MIT，但它 vendored 的 `google/brotli` 解码器（`dec/*.js`）带 **Apache-2.0 + `Copyright 2013 Google Inc.`** 逐字节声明。该声明登记在 `embedded-components.json`（`google/brotli (vendored in brotli@1.3.3)`），并且 `THIRD-PARTY-NOTICES.md` 里能查到它。**不要把 brotli 整包记成 MIT 就结束** —— 那是署名不准。
+
+### 4.1 固定版本复核边界
+
+- npm：用锁文件的 `integrity` 核对 tarball。`quickjs-wasi` 的包装层使用发布包内的 MIT 原文，内嵌引擎与扩展另行登记。`semaphore` 只供开发调试代理使用；发布物不得引入调试服务器。开发依赖不是重新分发授权。
+- PAC 代理：CLI、桌面内置 Agent 和 SEA 使用同一份 CJS 入口。打包时把 `pac-proxy-agent` 对 `quickjs.wasm` 的运行期定位改为静态导入，按原字节内联，避免单文件发行物依赖工作区路径。验收时从独立目录运行打包后的 HTTP 适配器，验证 PAC 选路结果，不只看构建退出码。
+- PDF 预览在浏览器使用 DOM Canvas 和 PDF.js Worker，不安装 `pdfjs-dist` 的 Node 渲染可选依赖。若引入 Node 渲染，先补全原生包、Skia 和静态链接库的对应材料，再调整依赖。
+- 仓库内的 React 审查指南由 CE 编写，不分发 Vercel 技能副本。[上游通知问题](https://github.com/vercel-labs/agent-skills/issues/334)未解决时，不用其他仓库的版权行代替原文。
+- 原生搜索：比对发布资产和本地归档的摘要，再核对二进制内的工具链标识。Windows x64 和 ARM64 使用 [ripgrep 16.0.0 官方 MSVC 包](https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0)。两份 `rg.exe` 的编译器提交都匹配 [Rust nightly 2026-11-22](https://static.rust-lang.org/dist/2026-11-22/channel-rust-nightly.toml)，对应标准库通知、Cargo 依赖及 PCRE2 见[搜索工具登记](native-search/sources.json)。
+- 内嵌组件：不把子模块指针当作最终链接清单。对照发布任务、固定构建输入、实际分发的二进制及其内嵌版本、源路径与链接符号。`buildEvidence` 只供复核，不替代 `notices` 中随包分发的原文。
 
 ## 5. `pinned-upstream-license-file` 档（ce.4 新设，原为阻断）
 

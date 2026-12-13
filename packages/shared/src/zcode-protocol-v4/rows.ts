@@ -204,6 +204,8 @@ export const toolCallRowSchema = z.object({
   assistantResponseId: z.string().min(1).optional(),
   toolCallId: z.string(),
   toolName: z.string(),
+  // Modified by ZCode: 模型服务端工具只展示调用和结果，不能按同名本地工具派生操作。
+  providerExecuted: z.literal(true).optional(),
   status: z.enum(["inputStreaming", "pendingApproval", "running", "success", "error", "cancelled"]),
   inputText: z.string(),
   input: z.unknown().optional(),
@@ -227,6 +229,13 @@ export const toolCallRowSchema = z.object({
   endedAt: timestampSchema.optional(),
 });
 export type ToolCallRow = z.infer<typeof toolCallRowSchema>;
+
+/** 只有本地工具才参与工作流、计划、文件操作等按工具名派生的产品语义。 */
+export function isLocalToolCallRow(
+  row: ConversationRow,
+): row is ToolCallRow & { providerExecuted?: undefined } {
+  return row.kind === "toolCall" && !row.providerExecuted;
+}
 
 // 分享结果物是会话正式投影的一部分；ref 在本地投影中是受 Host 授权的读取引用，
 // 公开分享投影必须将其替换为 zcode-artifact://share/:id，禁止透传本地路径。

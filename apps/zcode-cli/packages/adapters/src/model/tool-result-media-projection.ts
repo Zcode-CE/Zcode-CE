@@ -1,6 +1,7 @@
 import type { ModelMessage as AiSdkModelMessage } from "ai";
 import {
   getUnsupportedModelInputMediaKind,
+  isProviderVisibleVideoModelInputBlock,
   modelMessageContentToText,
   type ModelInputFormat,
   type ModelMessageContent,
@@ -18,6 +19,7 @@ interface ToolResultMediaProjectionOptions {
   stripMedia?: boolean;
   inputFormat?: ModelInputFormat;
   toolName: string;
+  toolCallId: string;
 }
 
 const CHAT_STYLE_TOOL_RESULT_PROVIDER_KINDS = new Set(["openai-compatible", "gateway"]);
@@ -45,7 +47,8 @@ export function shouldTextifyStructuredToolResults(
  */
 export function toolResultHasVideoMedia(content: ModelMessageContent): boolean {
   if (typeof content === "string") return false;
-  return content.some((block) => block.type === "video");
+  // 旧工具历史也可能把视频记为 file；漏掉这条路径时 Anthropic SDK 会直接丢弃该附件。
+  return content.some(isProviderVisibleVideoModelInputBlock);
 }
 
 /**
@@ -74,13 +77,7 @@ function isPairedTextBlock(
   // 跳过空白 text 寻找更早图片会破坏 producer 规定的 image -> image_ref
   // 直接邻接关系，并可能把已被插入块拆开的 frame_ref 重新授权。
   const candidate = content[index - 1];
-  return (
-    candidate !== undefined &&
-    contentBlockToUserMediaParts(candidate, {
-      ...options,
-      toolName: "",
-    }).length > 0
-  );
+  return candidate !== undefined && contentBlockToUserMediaParts(candidate, options).length > 0;
 }
 
 function pairedTextIndexes(
@@ -125,7 +122,8 @@ export function toToolResultMediaUserParts(
   const parts: AiSdkUserContentParts = [
     {
       type: "text",
-      text: `${TOOL_RESULT_MEDIA_INTRO_PREFIX} ${options.toolName}:`,
+      // 同名工具可以并发且逆序完成，延后发送的附件仍需指向具体调用。
+      text: `${TOOL_RESULT_MEDIA_INTRO_PREFIX} ${options.toolName} (${options.toolCallId}):`,
     },
   ];
   // 分隔符只用于隔开"连续两段配对文本"。原判据是 parts.length > 1，隐含假设配对
@@ -151,51 +149,18 @@ export function toToolResultMediaUserParts(
 
 function contentBlockToUserMediaParts(
   block: ModelMessageContentBlock,
-  options: ToolResultMediaProjectionOptions,
+  options: PairedTextOptions,
 ): AiSdkUserContentParts {
-  switch (block.type) {
-    case "image": {
-      if (options.inputFormat && getUnsupportedModelInputMediaKind(block, options.inputFormat)) {
-        return [];
-      }
-      const data = dataUrlToDataContent(block.dataUrl);
-      if (!data) return [];
-      return [{ type: "image", image: data.data, mediaType: block.mediaType }];
-    }
-
-    case "video": {
-      if (options.inputFormat && getUnsupportedModelInputMediaKind(block, options.inputFormat)) {
-        return [];
-      }
-      const data = dataUrlToDataContent(block.dataUrl);
-      if (!data) return [];
-      // 与 user 消息侧一致：video/* file part 交给 patch 后的 provider 包转 video_url / video block。
-      return [{ type: "file", data: data.data, mediaType: block.mediaType }];
-    }
-
-    case "file": {
-      if (block.text !== undefined && block.text.length > 0) return [];
-      if (options.inputFormat && getUnsupportedModelInputMediaKind(block, options.inputFormat)) {
-        return [];
-      }
-      const data = block.dataUrl ? dataUrlToDataContent(block.dataUrl) : undefined;
-      if (!data) return [];
-      return [
-        {
-          type: "file",
-          data: data.data,
-          filename: block.name,
-          mediaType: block.mediaType,
-        },
-      ];
-    }
-
-    case "text":
-    case "reasoning":
-    case "tool_reference":
-    case "resource_link":
-      return [];
+  if (block.type !== "image" && block.type !== "video" && block.type !== "file") return [];
+  if (block.type === "file" && block.text) return [];
+  if (options.inputFormat && getUnsupportedModelInputMediaKind(block, options.inputFormat)) return [];
+  const data = dataUrlToDataContent(block);
+  if (!data) return [];
+  if (block.type === "image") {
+    return [{ type: "image", image: data.data, mediaType: data.mediaType }];
   }
+  // 与 user 消息侧一致：video/* file part 交给 patch 后的 provider 包转 video_url / video block。
+  return [{ type: "file", ...data, filename: block.type === "file" ? block.name : undefined }];
 }
 
 /**

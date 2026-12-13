@@ -16,7 +16,7 @@ import {
 } from "../src/bots/groupAdminAttention.js";
 import { createGroupResultDelivery } from "../src/bots/groupResultDelivery.js";
 import { createTopicContinuation } from "../src/bots/topicContinuation.js";
-import { readTopicHistory, TopicHistoryPermissionError } from "../src/bots/topicHistory.js";
+import { readTopicHistory } from "../src/bots/topicHistory.js";
 import {
   createTopicHistoryAttachment,
   botGroupCommandId,

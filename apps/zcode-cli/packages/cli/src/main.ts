@@ -3,6 +3,8 @@ import { interceptKnownRuntimeWarnings } from "./runtime-warnings.js";
 import { installStderrConsoleBoundary } from "./protocol-console.js";
 import { setCliProcessTitle } from "./process-name.js";
 import { applyCliRuntimeEnvSanitization } from "./env.js";
+import { runCredentialsCommand } from "./credentials-command.js";
+import { detectCliLocale } from "./locale.js";
 import { ensureSeaRuntimeTools } from "./sea-runtime-tools.js";
 import { isPluginHostInvocation, runPluginHostCommand } from "./plugin-host-command.js";
 import { scheduleCliExitWatchdog } from "./shutdown.js";
@@ -48,15 +50,24 @@ async function main(): Promise<void> {
     : undefined;
 
   try {
-    if (!argv.includes("--prepare-storage"))
-      Object.assign(process.env, await ensureSeaRuntimeTools());
-    lifecycle?.signal.throwIfAborted();
     const context = {
       argv,
       stderr,
       stdin: process.stdin,
       stdout: process.stdout,
     };
+    // 凭据目录损坏时也必须能检查。先于 SEA 落盘和业务初始化，不让项目 .env 选择修复目标。
+    if (argv[0] === "credentials") {
+      process.exitCode = await runCredentialsCommand(
+        context,
+        process.env,
+        detectCliLocale(process.env),
+      );
+      return;
+    }
+    if (!argv.includes("--prepare-storage"))
+      Object.assign(process.env, await ensureSeaRuntimeTools());
+    lifecycle?.signal.throwIfAborted();
     // plugin-host 只承载插件；先导入 run 会求值 Agent、工具注册表和工作流模块，
     // 即使最终没有创建 AgentRuntime，也会让每个 MCP 子进程持有整套业务依赖。
     if (isPluginHostInvocation(argv)) {

@@ -6,11 +6,7 @@ import {
   isGitRuntimeContextUnsafe,
   type BashReadonlyRuntimeContext,
 } from "./bash-git-runtime-safety.js";
-import {
-  evaluateBashReadonlyPolicy,
-  hasKnownBashWriteOption,
-  isSedInPlaceOption,
-} from "./bash-readonly-policy.js";
+import { evaluateBashReadonlyPolicy, isSedInPlaceOption } from "./bash-readonly-policy.js";
 const BASH_SEMANTIC_NEUTRAL_COMMANDS = new Set(["", ":", "echo", "false", "printf", "true"]);
 const BASH_SILENT_COMMANDS = new Set([
   "cd",
@@ -50,8 +46,7 @@ export function isRuntimeReadOnlyBashCommand(
   let hasReadOnlyCommand = false;
 
   for (const commandPart of analysis.commands) {
-    if (hasKnownBashWriteOption(commandPart)) return false;
-
+    // Modified by ZCode: 只读策略统一检查写入操作数，避免同一段重复解包和扫描参数。
     const policyResult = evaluateBashReadonlyPolicy(commandPart);
     if (policyResult === false) return false;
     if (policyResult === true) {

@@ -1,20 +1,4 @@
-/**
- * macOS 自动更新 darwin 跳过：接线层集成测试（electron 桩）。
- *
- * 钉的是 autoUpdater.ts 三个入口是否真的执行跳过 / 保持行为，而不只是判定函数对不对：
- * 1. initAutoUpdater：darwin 正式包（无 feed 覆盖）不发起 checkForUpdates（= 不发 HTTP 请求）、
- *    不注册更新相关 IPC；win/linux 正式包照常发起启动检查并注册 IPC；
- * 2. checkForUpdateMenuClick：darwin 正式包回传 { kind: "unsupported-platform" }；
- * 3. requestForceAutoUpdate：darwin 正式包复用 dev-skipped 通道回传原因，不发请求；
- * 4. 豁免路径不回退：darwin + 自建 feed、darwin + 开发态（ZCODE_AUTO_UPDATE_DEV）都照常检查。
- *
- * 为什么用桩而不是真实 electron：node:test 进程里无法 require 真实 electron
- * （其 main 导出是二进制路径字符串）。桩经 node:module register 的 resolve 钩子注入，
- * 只替换 electron / electron-updater 两个说明符；被测的 autoUpdater.ts /
- * manifestUpdateProvider.ts / logger.ts 全部是仓库真实源码（仅日志目录重定向到临时目录）。
- *
- * 运行：cd packages/desktop && node --import tsx --test test/autoUpdaterDarwinSkip.test.ts
- */
+// 只替换 Electron 和更新器；使用实际的更新入口及发布源选择。
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,8 +16,7 @@ const logDir = await mkdtemp(join(tmpdir(), "zcode-autoupdate-"));
 process.env.ZCODE_ENV = "test";
 process.env.ZCODE_E2E_RUNTIME_LOG_DIR = logDir;
 
-const { initAutoUpdater, checkForUpdateMenuClick, requestForceAutoUpdate } =
-  await import("../src/main/autoUpdater.js");
+const { initAutoUpdater, checkForUpdateMenuClick } = await import("../src/main/autoUpdater.js");
 const { stubApp, stubIpcMain } = await import("./support/electronStub.mjs");
 const { stubAutoUpdater } = await import("./support/electronUpdaterStub.mjs");
 
@@ -108,16 +91,7 @@ test("darwin 正式包无 feed 覆盖：init 不发请求、不注册 IPC，手�
       [{ channel: PlatformChannels.UpdateCheckResult, payload: { kind: "unsupported-platform" } }],
       "手动检查必须回传 unsupported-platform，而不是把请求打到打不通的地址",
     );
-
-    let forceState: unknown = undefined;
-    requestForceAutoUpdate((state) => {
-      forceState = state;
-    });
-    assert.deepEqual(forceState, {
-      kind: "dev-skipped",
-      message: "macOS 正式包暂不支持自动更新，请使用手动升级",
-    });
-    assert.equal(stubAutoUpdater.checkForUpdatesCalls, 0, "强更入口同样不得发请求");
+    assert.equal(stubAutoUpdater.checkForUpdatesCalls, 0, "手动检查不发起网络请求");
   });
 });
 

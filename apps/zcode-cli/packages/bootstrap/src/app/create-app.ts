@@ -2,6 +2,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import {
   createInMemorySessionEventStore,
   createNodeToolArtifactStore,
+  type SqliteSessionStore,
 } from "@zcode/adapters/storage";
 import { createNodeLoggerFactory } from "@zcode/adapters/logging";
 import { createConfigAsync, resolvePath } from "@zcode/adapters/config";
@@ -33,7 +34,15 @@ import {
   SessionEventType,
   type ExecutionShellSelection,
   type MessageId,
+  type WorkspaceId,
 } from "@zcode/contracts";
+import { buildWorkspaceRef } from "../zcode-protocol/workspace.js";
+import {
+  processSessionWorkspace,
+  readSessionForActivation,
+  resolveSessionProject,
+} from "./session-ownership.js";
+import { managedSessionProject, managedSessionRoot } from "./session-worktree.js";
 import { isRemoteWorkspaceIdentity, resolveZCodeRuntimeEnv } from "@zcode/shared";
 import {
   ZCODE_ATTACHMENT_FAULT_CODES,
@@ -98,7 +107,6 @@ import { resolveBuiltInNodeReplMcpServers } from "./built-in-node-repl.js";
 import { resolveZCodeCustomCommandPrompt } from "../custom-command-prompt.js";
 import { resolveZCodeBuiltinPromptCommand } from "../builtin-prompt-command.js";
 import { resolveBundledSkillRoots } from "./bundled-skills.js";
-import { collectDisabledPaths } from "../skill-command-overrides.js";
 import { loadPluginAgentProfiles, loadZCodeAgentProfiles } from "../subagents.js";
 import { createRuntimeAiSdkModelExecutionConfig } from "../model-config.js";
 import { ApiProviderModelRuntime } from "./provider-registry-model-runtime.js";
@@ -154,27 +162,43 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
   const appVersion = options.version ?? "0.0.0";
   const sessionId = options.sessionId ?? createSessionId();
   const traceContext = options.traceContext ?? createRootTraceContext({ sessionId });
-  const workingDirectory = resolve(options.runtimeConfig?.workingDirectory ?? process.cwd());
-  // X16：附加目录只喂「环境 prompt + 能力发现」四个消费者，因此在这里归一一次，
-  // 不让每个消费者各自解释相对路径/重复项；workingDirectory 仍是唯一执行根。
-  const additionalDirectories = normalizeAdditionalDirectories(
-    options.additionalDirectories,
-    workingDirectory,
-  );
+  let workingDirectory = resolve(options.runtimeConfig?.workingDirectory ?? process.cwd());
+  const requestedIdentity =
+    options.runtimeConfig?.workspaceIdentity ?? options.runtimeConfig?.memory?.workspaceIdentity;
+  const project =
+    options.runtimeConfig?.ownerProjectPath !== undefined
+      ? buildWorkspaceRef({
+          workspacePath: options.runtimeConfig.ownerProjectPath,
+          workspaceIdentity: requestedIdentity,
+        })
+      : await resolveSessionProject(
+          requestedIdentity
+            ? buildWorkspaceRef({
+                workspacePath: options.runtimeConfig?.workspacePath ?? workingDirectory,
+                workspaceIdentity: requestedIdentity,
+              })
+            : processSessionWorkspace(
+                options.runtimeConfig?.workspacePath ?? workingDirectory,
+                options.env,
+              ),
+          options.env,
+        );
   // 运行时必须用异步装配入口（D24）：它读取入口脚本状态，让声明摘要覆盖脚本内容；
   // 同步 createConfig 拿不到脚本状态，只用于不参与 Hook 信任的装配调用方。
-  const configResult = resolveEffectiveConfigResult(
-    await createConfigAsync({
-      env: options.env,
-      projectConfigPath: options.projectConfigPath,
-      workingDirectory,
-      workspaceIdentity: options.runtimeConfig?.memory?.workspaceIdentity,
-      skipUserConfig: options.skipUserConfig,
-      userConfigPath: options.userConfigPath,
-      cliOverrides: createConfigCliOverrides(options),
-    }),
-    options,
-  );
+  const loadConfig = async () =>
+    resolveEffectiveConfigResult(
+      await createConfigAsync({
+        env: options.env,
+        projectConfigPath: options.projectConfigPath,
+        workingDirectory,
+        workspaceIdentity: project.workspaceIdentity,
+        skipUserConfig: options.skipUserConfig,
+        userConfigPath: options.userConfigPath,
+        cliOverrides: createConfigCliOverrides(options),
+      }),
+      options,
+    );
+  let configResult = await loadConfig();
   const loggerFactory = options.loggerFactory ?? createNodeLoggerFactory({ env: options.env });
   const logger = loggerFactory.createLogger("zcode").child({
     ...traceContextToLogContext(traceContext),
@@ -210,7 +234,37 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
   let nodeReplBrowserBroker: NodeReplBrowserBroker | undefined;
   let ownedNodeReplBrowserBroker: NodeReplBrowserBroker | undefined;
   let providerModelRuntime: ApiProviderModelRuntime | undefined;
+  let ownedSessionStore: SqliteSessionStore | undefined;
   try {
+    const ownsSessionStore = options.sessionStore === undefined;
+    const sessionStore =
+      options.sessionStore ??
+      (ownedSessionStore = await openStartupSessionStore(configResult, startupTimer));
+    let executionDirectory = options.runtimeConfig?.workspacePath ?? workingDirectory;
+    // 协议入口已在读取历史前授权；独立 CLI/TUI 也必须在发现项目插件、技能和 MCP 前确定原 cwd。
+    if (options.resume && options.runtimeConfig?.ownerProjectPath === undefined) {
+      const session = await readSessionForActivation(
+        sessionStore,
+        sessionId,
+        project,
+        options.env,
+        (error) =>
+          logger.warn("Session path repair persistence failed", {
+            sessionId,
+            error: String(error),
+          }),
+      );
+      if (!session) throw new Error(`Session not found: ${sessionId}`);
+      executionDirectory = session.directory;
+      if (resolve(executionDirectory) !== workingDirectory) {
+        workingDirectory = resolve(executionDirectory);
+        configResult = await loadConfig();
+      }
+    }
+    const additionalDirectories = normalizeAdditionalDirectories(
+      options.additionalDirectories,
+      workingDirectory,
+    );
     const storageRoot = resolvePath(configResult.config.storage.dir);
     const cliStorageRoot = getCliStorageRoot(storageRoot);
     const modelIoDir = getModelIoDir(
@@ -246,9 +300,6 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
     });
     // 用户目录已在 loader 前完成原地迁移；不能给项目/插件旧身份加内存兼容旁路。
     const subagentProfiles = [...zcodeSubagentProfiles, ...pluginSubagentProfiles];
-    const ownsSessionStore = options.sessionStore === undefined;
-    const sessionStore =
-      options.sessionStore ?? (await openStartupSessionStore(configResult, startupTimer));
     const localSettingStore = asLocalSettingStore(sessionStore);
     const projectID = projectIdFromDirectory(workingDirectory);
     const persistedMode = options.runtimeConfig?.mode
@@ -270,9 +321,15 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         subagentProfiles,
         storageRoot,
         workingDirectory,
-        workspaceIdentity: options.runtimeConfig?.memory?.workspaceIdentity,
+        workspaceIdentity: project.workspaceIdentity,
         additionalDirectories,
       });
+    runtimeConfig.ownerProjectPath = project.workspacePath;
+    runtimeConfig.workspacePath = executionDirectory;
+    runtimeConfig.workspaceIdentity = project.workspaceIdentity as WorkspaceId | undefined;
+    const managedRoot = managedSessionRoot(options.env);
+    runtimeConfig.verifySessionDirectory = async (directory, owner) =>
+      (await managedSessionProject(directory, managedRoot)) === owner;
     const browserControlPort = options.browserControlPort;
     if (
       browserControlPort &&
@@ -408,7 +465,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
     const mcpPort = rawMcpPort
       ? createWorkspaceMcpTrust({
           workingDirectory,
-          workspaceIdentity: options.runtimeConfig?.memory?.workspaceIdentity,
+          workspaceIdentity: project.workspaceIdentity,
           userConfigPath: options.userConfigPath,
           projectConfigPath: options.projectConfigPath,
           skipUserConfig: options.skipUserConfig,
@@ -599,8 +656,30 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
     // runtime 与 expert workflow facade 都**共享**父会话这一份 factory——Registry 视图更新后
     // 新建的 Model 才看得到，child 不各自冻结一份。
     const modelFactory = providerModelRuntime.modelFactory;
+    // 内置技能包与插件共用候选基目录，SEA 按内容 hash 解包；缺资产只告警。
+    const bundledSkillRoots = await resolveBundledSkillRoots({ cliStorageRoot, logger });
+    const skillsEnabled = configResult.config.features.skill && configResult.config.skills.enabled;
+    const injectedSkillPort = skillsEnabled ? options.skillPort : undefined;
+    const skillAdapter =
+      skillsEnabled && !injectedSkillPort
+        ? createNodeSkillAdapter({
+            session: configResult.sources.skills,
+            additionalDirectories,
+            extraResolvedRoots: [...pluginOutcome.skillRoots, ...bundledSkillRoots],
+            // 工作流灰度是固定上限，刷新时不能被用户配置重新打开。
+            disabledPaths:
+              runtimeConfig.dynamicWorkflowEnabled === false
+                ? collectDynamicWorkflowDisabledSkillPaths([
+                    ...pluginOutcome.skillRoots,
+                    ...bundledSkillRoots,
+                  ])
+                : undefined,
+          })
+        : undefined;
+    const workflowSkillPort = injectedSkillPort ?? skillAdapter?.localSkillPort();
     const scriptWorkflowFacade = createScriptWorkflowBridge({
       appOptions: options,
+      skillPort: workflowSkillPort,
       appVersion,
       artifactStore,
       configResult,
@@ -670,6 +749,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
                 },
                 deps: {
                   appOptions: options,
+                  skillPort: workflowSkillPort,
                   appVersion,
                   artifactStore,
                   configResult,
@@ -766,11 +846,6 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       registry: options.providerRegistry,
       currentSelection: () => getRuntime().getSessionModelSelection(),
     });
-    // 内置技能包（bundled-skills）：官方 3.14.3 起 dynamic-workflows 住在这里
-    // （zcode-guide 插件已不再携带它）。与官方插件共用同一套候选基目录，每次启动都重新解析，
-    // 缺资产时只 warn 不抛错，见 bundled-skills.ts。SEA 二进制态按内容 hash 解包到
-    // <cliStorageRoot>/bundled-skills/<hash>/（解包失败的降级同样只 warn）。
-    const bundledSkillRoots = await resolveBundledSkillRoots({ cliStorageRoot, logger });
     runtime = new AgentRuntime(sessionId, runtimeConfig, {
       // 主代理的模型请求过治理器的 observer：立即放行，但让治理器看见它的 429 / 成功。
       modelRequestAdmission: workflowConcurrencyGovernor.observer(),
@@ -789,28 +864,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       artifactStore,
       contextSourcePort:
         options.contextSourcePort ?? createNodeContextSourceAdapter({ env: options.env }),
-      skillPort:
-        configResult.config.features.skill && configResult.config.skills.enabled
-          ? (options.skillPort ??
-            createNodeSkillAdapter({
-              additionalDirectories,
-              extraRoots: configResult.config.skills.roots,
-              extraResolvedRoots: [...pluginOutcome.skillRoots, ...bundledSkillRoots],
-              disabledPaths: [
-                ...collectDisabledPaths(configResult.config.skillOverrides),
-                // 动态工作流灰度关闭时不提供 dynamic-workflows 技能：
-                // 十个工具都不在场，再让模型读到「怎么写工作流脚本」只会诱导它去调不存在的工具。
-                // 该技能 3.14.3 起由 bundled-skills 提供，按 root 路径剔除的判据不变，
-                // 因此这里要把插件 root 与内置 root 一起交给门（两边都可能命中）。
-                ...(runtimeConfig.dynamicWorkflowEnabled === false
-                  ? collectDynamicWorkflowDisabledSkillPaths([
-                      ...pluginOutcome.skillRoots,
-                      ...bundledSkillRoots,
-                    ])
-                  : []),
-              ],
-            }))
-          : undefined,
+      skillPort: injectedSkillPort ?? skillAdapter,
       mcpPort,
       eventSink: options.eventSink,
       modelFactory,
@@ -879,6 +933,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
     });
     const workflowFacade = createWorkflowFacade({
       appOptions: options,
+      skillPort: workflowSkillPort,
       appVersion,
       artifactStore,
       cliStorageRoot,
@@ -1052,7 +1107,8 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       reloadWorkspaceHookTrust: () =>
         workspaceHookRuntimeSecurity?.reloadTrust() ?? Promise.resolve(),
       // 与 Hooks 同一条路径：设置页写完信任记录后由 server 按 workspace 调用，重算准入并重发提示。
-      reloadWorkspaceMcpTrust: () => mcpPort?.refreshWorkspaceTrustAdmission?.() ?? Promise.resolve(),
+      reloadWorkspaceMcpTrust: () =>
+        mcpPort?.refreshWorkspaceTrustAdmission?.() ?? Promise.resolve(),
       setModelIoFullRetentionEnabled: (enabled) =>
         modelAdapter.setModelIoFullRetentionEnabled(enabled),
       readToolResultArtifact: (uri) =>
@@ -1322,8 +1378,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       ...createPluginFacadeForApp({ configResult, options, workingDirectory }),
       getPluginReferenceCatalog: () => pluginReferenceCatalog,
       getSkillCatalog: async () => {
-        // Skill 目录属于 context 初始化结果。冷恢复必须先恢复 Session 边界，再读取
-        // 新 runtime 的快照，不能绕开 resume 后用旧工作目录独立扫描。
+        // 先恢复 Session 边界，再经它自己的 SkillPort 查询，不能绕过会话重新装配工作区。
         await prepareUserExecutionBoundary({ traceContext });
         return await getRuntime().getSkillCatalog(traceContext);
       },
@@ -1331,6 +1386,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       ...inputFacade,
     };
   } catch (error) {
+    ownedSessionStore?.close();
     providerModelRuntime?.dispose();
     void ownedNodeReplBrowserBroker?.close();
     startupTimer.fail("ZCode app startup failed", error, {

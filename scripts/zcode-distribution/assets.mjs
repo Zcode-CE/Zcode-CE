@@ -6,12 +6,12 @@ import {
   seaTuiAssetPrefix,
 } from "../../apps/zcode-cli/packages/cli/scripts/sea-tui-assets.mjs";
 import { supportedTargets } from "../../apps/zcode-cli/packages/cli/scripts/sea-targets.mjs";
+import { assertPackagedNodePtyPayloadVerified } from "../../packages/desktop/scripts/node-pty-package-assets.mjs";
 const root = resolve(import.meta.dirname, "../..");
 const readJson = async (file) => JSON.parse(await readFile(file, "utf8"));
 
 const runtimePackageNames = [
   "@hono/node-server",
-  "@hono/node-ws",
   "ssh2",
   "node-pty",
   "undici",
@@ -57,19 +57,18 @@ export async function stageTuiRuntime(packageRoot) {
     await rm(stagingDirectory, { recursive: true, force: true });
   }
 }
-const lydellNodePtyPackages = [
-  "@lydell/node-pty-darwin-arm64",
-  "@lydell/node-pty-darwin-x64",
-  "@lydell/node-pty-linux-arm64",
-  "@lydell/node-pty-linux-x64",
-];
 
-function shouldCopyPackagePath(packageDirectory, source) {
+function shouldCopyPackagePath(packageName, packageDirectory, source) {
   const rel = relative(packageDirectory, source);
-  if (!rel) {
-    return true;
-  }
+  if (!rel) return true;
   const parts = rel.split(sep);
+  // node-pty 优先加载 build/ 而不是已验证的 prebuilds。仅保留自带的 Windows 载荷，
+  // macOS 和 Linux 的目标文件由平台包提供，不要先复制再覆盖。
+  if (packageName === "node-pty") {
+    if (parts[0] === "build") return false;
+    if (parts[0] === "prebuilds" && parts.length > 1 && !parts[1].startsWith("win32-"))
+      return false;
+  }
   return !parts.includes("node_modules") && !parts.includes(".git");
 }
 
@@ -126,7 +125,7 @@ async function copyRuntimePackageTree({ packageName, packageRoot, requireFrom, s
     dereference: true,
     force: true,
     recursive: true,
-    filter: (source) => shouldCopyPackagePath(packageDirectory, source),
+    filter: (source) => shouldCopyPackagePath(packageName, packageDirectory, source),
   });
 
   const packageJson = await readJson(packageJsonPath);
@@ -164,6 +163,7 @@ export async function copyRuntimeNodeModules(packageRoot) {
       seen,
     });
   }
+  await stageNodePtyPrebuilds(packageRoot, requireFromServer);
   // CLI 的浏览器运行时同样是外部依赖，不能依赖开发仓库的 hoisted node_modules。
   await copyRuntimePackageTree({
     packageName: "playwright-core",
@@ -272,37 +272,27 @@ async function assertBundledSkillRequiredPathsInSync() {
   }
 }
 
-export async function patchNodePtyPrebuilds(packageRoot) {
-  const requireFromServer = createRequire(resolve(root, "packages", "server", "package.json"));
-  const nodePtyPrebuildRoot = resolve(packageRoot, "node_modules", "node-pty", "prebuilds");
-
-  for (const packageName of lydellNodePtyPackages) {
-    let packageJsonPath;
-    try {
-      packageJsonPath = await resolvePackageJsonPath(requireFromServer, packageName);
-    } catch {
-      console.warn(`[zcode] ${packageName} is unavailable; skipping node-pty prebuild patch`);
-      continue;
+async function stageNodePtyPrebuilds(packageRoot, requireFromServer) {
+  const nodePtyPackageRoot = resolve(packageRoot, "node_modules", "node-pty");
+  for (const target of supportedTargets) {
+    const platformKey = target.replace(/^win-/, "win32-");
+    const windows = platformKey.startsWith("win32-");
+    const sourcePackageName = windows ? "node-pty" : `@lydell/node-pty-${platformKey}`;
+    if (!windows) {
+      const manifest = await resolvePackageJsonPath(requireFromServer, sourcePackageName);
+      const source = resolve(dirname(manifest), "prebuilds", platformKey);
+      const destination = resolve(nodePtyPackageRoot, "prebuilds", platformKey);
+      await cp(source, destination, { recursive: true, dereference: true });
+      if (platformKey.startsWith("darwin-")) {
+        await chmod(resolve(destination, "spawn-helper"), 0o755);
+      }
     }
-    const sourcePrebuildRoot = resolve(dirname(packageJsonPath), "prebuilds");
-    const sourceStat = await stat(sourcePrebuildRoot).catch(() => null);
-    if (!sourceStat?.isDirectory()) {
-      continue;
-    }
-    await cp(sourcePrebuildRoot, nodePtyPrebuildRoot, {
-      dereference: true,
-      force: true,
-      recursive: true,
+    const result = assertPackagedNodePtyPayloadVerified({
+      nodePtyPackageRoot,
+      platformKey,
+      sourcePackageName,
     });
-  }
-
-  for (const helper of [
-    resolve(nodePtyPrebuildRoot, "darwin-arm64", "spawn-helper"),
-    resolve(nodePtyPrebuildRoot, "darwin-x64", "spawn-helper"),
-  ]) {
-    if (await pathExists(helper)) {
-      await chmod(helper, 0o755);
-    }
+    if (!result.checked) throw new Error(result.reason);
   }
 }
 

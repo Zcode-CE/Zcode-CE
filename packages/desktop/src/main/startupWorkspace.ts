@@ -64,17 +64,6 @@ async function isAvailableWorkspaceDirectory(workspacePath: string): Promise<boo
   }
 }
 
-function resolvePersistedActiveSession(
-  sessions: NonNullable<ReturnType<typeof appSettingsSchema.parse>["lastWorkspaceSession"]>,
-  lastActiveTabIndex: number | undefined,
-) {
-  if (sessions.length === 0) {
-    return undefined;
-  }
-  const activeIndex = Math.min(Math.max(lastActiveTabIndex ?? 0, 0), sessions.length - 1);
-  return sessions[activeIndex];
-}
-
 export function resolveStartupAgentWarmupTargets(
   settings: Pick<ReturnType<typeof appSettingsSchema.parse>, "recentProjects">,
   activeTarget: StartupWorkspaceWarmupTarget,
@@ -124,14 +113,17 @@ export async function resolveStartupWindowBootstrap({
   const sessions = settings.lastWorkspaceSession ?? [];
 
   if (sessions.length > 0) {
-    const persistedActiveSession = resolvePersistedActiveSession(
+    // 远端焦点会回绕到本地标签；检查真正预热的主目录，而不是原始焦点路径。
+    const localActiveSessionIndex = resolveStartupLocalWorkspaceSessionIndex(
       sessions,
       settings.lastActiveTabIndex,
     );
+    const activeSession =
+      localActiveSessionIndex == null ? undefined : sessions[localActiveSessionIndex];
     const unavailableWorkspacePath =
-      persistedActiveSession?.kind === "local" &&
-      !(await isAvailableWorkspaceDirectory(persistedActiveSession.workspacePath))
-        ? persistedActiveSession.workspacePath
+      activeSession?.kind === "local" &&
+      !(await isAvailableWorkspaceDirectory(activeSession.workspacePath))
+        ? activeSession.workspacePath
         : undefined;
     if (unavailableWorkspacePath) {
       // 上次激活 workspace 被移动或删除后，Agent 仍需保留原业务路径读取历史，
@@ -142,12 +134,6 @@ export async function resolveStartupWindowBootstrap({
         unavailableWorkspacePath,
       );
     }
-    const localActiveSessionIndex = resolveStartupLocalWorkspaceSessionIndex(
-      sessions,
-      settings.lastActiveTabIndex,
-    );
-    const activeSession =
-      localActiveSessionIndex == null ? undefined : sessions[localActiveSessionIndex];
     if (activeSession?.kind === "local") {
       // 被动 sessions-index 全量恢复不能启动全部 workspace；Main 在唯一启动边界固定只选
       // active workspace(STARTUP_AGENT_WARMUP_LIMIT),Host 走原 initializeWorkspace 路径;
@@ -160,7 +146,7 @@ export async function resolveStartupWindowBootstrap({
         agentWarmupTargets,
       };
     }
-    return unavailableWorkspacePath ? { unavailableWorkspacePath } : {};
+    return {};
   }
 
   // UI 可以没有项目，但 Agent 必须始终有真实 cwd。首次启动统一预热

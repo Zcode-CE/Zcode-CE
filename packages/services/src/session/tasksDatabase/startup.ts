@@ -38,7 +38,8 @@ export async function prepareTasksIndexStorage(
   report("checking");
   await mkdir(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
-  let failure: unknown;
+  // 抛出值可能是 null；用独立标记保留首因，清理失败不能覆盖启动失败。
+  let failure: { cause: unknown } | undefined;
   let migration: DatabaseMigrationFacts | undefined;
   try {
     db.exec("PRAGMA busy_timeout = 25");
@@ -67,57 +68,68 @@ export async function prepareTasksIndexStorage(
         }
       }
     };
-    await acquire("PRAGMA journal_mode = WAL");
-    db.exec("PRAGMA synchronous = NORMAL");
+    // 切换 WAL 会改写库头；先在同一读快照拒绝损坏、错版或校验失败的账本。
     await acquire(() => {
-      migration = { kind: inspectTasksMigrationKind(db), executedCount: 0, committedCount: 0 };
+      db.exec("BEGIN");
+      try {
+        migration = { kind: inspectTasksMigrationKind(db), executedCount: 0, committedCount: 0 };
+      } catch (error) {
+        try {
+          if (db.isTransaction) db.exec("ROLLBACK");
+        } catch {
+          // 账本错误优先于释放读快照的错误。
+        }
+        throw error;
+      }
+      db.exec("ROLLBACK");
     });
     report("checking", migration);
+    await acquire("PRAGMA journal_mode = WAL");
+    db.exec("PRAGMA synchronous = NORMAL");
     await acquire("BEGIN IMMEDIATE");
     runTasksDatabaseMigrations(db, { transactionOpen: true, migration, onProgress: report });
     // COMMIT 已成功，先发布事实；后续 close 失败不能把已提交误报为未提交。
     report("maintaining", migration);
   } catch (error) {
-    failure = error;
-    // 失败事实随原异常交给 Worker，不倒退发布 checking/migrating，也不覆盖首因。
-    if (migration && error && typeof error === "object") {
-      try {
-        Object.assign(error, { startupMigration: { ...migration } });
-      } catch {
-        /* 不可扩展异常仍保留原错误。 */
-      }
-    }
-    throw error;
-  } finally {
-    try {
-      db.close();
-    } catch (error) {
-      if (!failure) throw error;
-    }
+    failure = { cause: error };
   }
-  markTasksStorageMigrated(path);
-  const repos = [
-    new TaskIndexRepo(path, LOCK_WAIT_MS),
-    new AutomationRepo(path, LOCK_WAIT_MS),
-    new OffPeakTaskRepo(path, LOCK_WAIT_MS),
-  ];
-  let preparationFailure: unknown;
   try {
-    // 这些是原本就在初始化时执行的修复，不创建新的迁移或改变已有事务边界。
-    for (const repo of repos) await repo.ensureReady();
+    db.close();
   } catch (error) {
-    preparationFailure = error;
-    throw error;
-  } finally {
-    let closeFailure: unknown;
+    failure ??= { cause: error };
+  }
+
+  if (!failure) {
+    markTasksStorageMigrated(path);
+    const repos = [
+      new TaskIndexRepo(path, LOCK_WAIT_MS),
+      new AutomationRepo(path, LOCK_WAIT_MS),
+      new OffPeakTaskRepo(path, LOCK_WAIT_MS),
+    ];
+    try {
+      for (const repo of repos) await repo.ensureReady();
+    } catch (error) {
+      failure = { cause: error };
+    }
     for (const repo of repos) {
       try {
         repo.close({ throwOnError: true });
       } catch (error) {
-        closeFailure ??= error;
+        failure ??= { cause: error };
       }
     }
-    if (!preparationFailure && closeFailure) throw closeFailure;
+  }
+
+  if (failure) {
+    const error = failure.cause;
+    if (migration && error && typeof error === "object") {
+      try {
+        Object.assign(error, { startupMigration: { ...migration } });
+      } catch {
+        // 不可扩展异常仍交给 Worker 分类。
+      }
+    }
+    throw error;
   }
   markTasksStoragePrepared(path);
   report("ready", migration);

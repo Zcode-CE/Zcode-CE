@@ -1,251 +1,140 @@
+<img align="right" src="public/logo/icons/128x128.png" width="72" height="72" alt="" />
+
 # ZCode-CE
 
-<div align="center">
-  <img src="public/logo/icons/1024x1024.png" alt="ZCode-CE" width="128" height="128" />
-</div>
-<p align="center">
-  <a href="https://github.com/Zcode-CE/Zcode-CE/issues">问题反馈</a> ·
-  <a href="https://github.com/Zcode-CE/Zcode-CE/discussions">讨论区</a> ·
-  <a href="https://github.com/zai-org/ZCode">上游项目</a>
-</p>
-<p align="center">
-  简体中文 | <a href="README.en.md">English</a>
-</p>
+简体中文 · [English](README.en.md) · [问题反馈](https://github.com/Zcode-CE/Zcode-CE/issues) · [讨论区](https://github.com/Zcode-CE/Zcode-CE/discussions)
 
-ZCode-CE 是 AI 编程工作台 **ZCode 的开源社区版**，提供桌面应用、浏览器界面和终端 Agent。本仓库包含客户端、后端服务、共享 UI，以及 Agent CLI 与运行时源码。
+ZCode-CE 是 [ZCode](https://github.com/zai-org/ZCode) 的开源社区版。你可以在桌面、终端或浏览器里打开项目，让 AI 读代码、修改文件、运行命令和测试。
 
-## 关于本项目
-
-我们基于 [zai-org/ZCode](https://github.com/zai-org/ZCode)（Apache-2.0）构建，面向希望**完全掌控自己开发环境**的用户，**欢迎社区成员参与建设** —— 功能开发、问题反馈、文档改进都算。
-
-**当前发布 `4.0.0-ce.1`**：代码基线是上游开源 `4.0.0`（`a4b44451`，含 3.18.x 与 3.19.x 的增量）的逐特性移植；官方闭源 `4.0.0` 只做机制核对，未引入任何不可分发的能力。逐条状态见[上游同步](docs/development/upstream-sync.md)，本版变更见 [Releases](https://github.com/Zcode-CE/Zcode-CE/releases)。
-
-### 我们不是什么
-
-- **不是官方发行版**：ZCode-CE 由社区维护，不代表 Z.ai 或智谱的官方立场。
-- **不提供账号服务**：模型访问、套餐与计费由 [Z.ai / 智谱](https://z.ai/) 提供，本项目不代理、不转售。
-
-### 与官方发行版的差异
-
-集中在七个方面，逐条取证见[与官方发行版的差异](docs/development/official-diff.md)。
-
-- **无遥测**：移除官方发行版的遥测与监控组件；仅使用自带 API 时，不产生任何与官方服务相关的后台上报。
-- **保留权益**：官方服务权益（套餐额度、限时赠送额度）完整保留，客户端已具备领取与计费所需的全部能力。
-- **社区反馈**：反馈**默认走本项目的 GitHub Issues**（可在设置中切换为官方工单渠道或关闭）。
-- **开源文档能力**：Office 文档能力（Word / PowerPoint / Excel）由 MIT 许可的开源实现提供，不依赖官方闭源插件。**文档生成与结构校验自带 Node 载荷，零外部依赖**；仅渲染（转 PDF / 视觉检查）是可选增强，需要 LibreOffice。
-  - **结构校验（OOXML）由本项目自维护**：`check_office.mjs` 是自研实现（零第三方依赖，随插件分发）。覆盖 ZIP/XML 完整性与内部关系，以及段落、逻辑表格尺寸、节数、幻灯片数与抽取文本、工作表名与非空单元格数/公式数，并支持 `--contains` / `--count` 断言；**不覆盖分页、裁切、字体与视觉外观，也不计算公式结果**，旧二进制格式（`.doc` / `.ppt` / `.xls`）不在校验范围内。详见[办公插件](docs/development/office-plugins.md)。
-- **桌面自动化**：Computer Use 由 MIT 许可的开源实现（[trycua/cua](https://github.com/trycua/cua)）提供，不依赖官方未标注许可的闭源 helper。**Windows 正式支持；Linux 实验性**（默认关闭）。详见[桌面自动化](docs/development/computer-use.md)。
-- **无头服务器 + 浏览器面板**：把「服务端 + 浏览器面板」作为一条独立使用路径 —— 可跑在**没有桌面环境的机器**上，用同一局域网/私网内的浏览器（**含手机窄屏**）操作**这台机器上的工作台**；发行形态有 Docker 与 npm CLI 两种（见[安装](#安装)）。
-  - **它不接管桌面端**：不是接管桌面端正在开的会话，桌面端已连的远端 SSH / Docker 目标**不会**共享给浏览器；也不含桌面端的本地能力（Computer Use、内嵌浏览器等）。
-  - **默认只监听回环 `127.0.0.1`**；要对外监听**必须**同时给令牌，否则拒绝启动。自托管、**不经任何中继**、不采集遥测。
-  - 不是官方那套「登录 + 云 relay + Android 壳」：其客户端随上游开源树分发，中继与配对服务端闭源，**本仓库不引入**。
-  - **IM 机器人（Bot Channel）已与官方同步**：默认关闭、用户同意后可用，桌面端带有管理面板（建机器人 / 绑定 IM 渠道 / 授权工作区 / 配命令白名单）。见[网页远控](docs/development/web-remote-control.md)与 [Bot 管理面板](docs/development/bot-management-ui.md)。
-- **工具权限可控**：危险命令**不生成宽泛的持久授权**（记住 `sudo apt install foo` 只记住这一条，不会记住「`sudo apt install` 任意包」）；授权弹窗**显示真实范围**（任意 / 前缀 / 精确三种都列出）；设置里提供「工具与权限」页管理危险命令清单与持久授权策略；自主模式下执行危险命令前会先弹出确认（说明将要执行什么、为什么被判为危险），确认粒度可在设置里调整，与既有的清单策略并存。规则见[工具与权限](docs/development/tool-policy.md)。
-
-### 已知限制
-
-以下限制**长期存在**，与具体版本无关；发版说明只记录「因本次变更而新出现」的限制，避免每版重复同样的内容。
-
-- **桌面自动化（Computer Use）**：Windows 为正式支持；**Linux 为实验性**（默认关闭，需在设置中开启）。官方发行版不支持 Linux 桌面自动化，本版通过开源实现提供，受上游验证范围限制。已在 X11 / Sway / KDE Wayland 验证，**Wayland 下截图不可用**（元素操作不受影响），GNOME 未完整验证。详见[桌面自动化文档](docs/development/computer-use.md)。
-- **安装与平台**：Windows 构建**未签名**，首次运行需在 SmartScreen 提示中选择「仍要运行」（原因见[安装](#安装)）；Windows / macOS **未在真机做完整功能回归**（CI 会为两个平台打包，但日常验证以 Linux 为主）；macOS **无自动更新**（electron-updater 在 darwin 保持关闭），安装包随版由 CI 产出（`.dmg` / `.zip`，ad-hoc 签名、未公证，首次打开需允许 Gatekeeper）。
-- **无头/Web 面板的安全默认值**：服务默认只监听回环；**非回环监听必须带令牌**，否则拒绝启动。明文 `http` 只应出现在**可信局域网**内，公网/不可信网络请放在 TLS 终结的反向代理或隧道之后（否则令牌与流量可被窃听/替换）；令牌等价于 **agent 级访问**，拿到它就能执行工具调用。
-- **手机窄屏仍有未完成的打磨项**：主内容区裁切与头部控件重叠已修（窄屏默认收起侧栏、头部按窄屏简化、浮层命中区补到 44px），仍有三项未完成：**发送/停止键命中区偏小、composer 存在结构错位**、软键盘避让只做了单行 meta 修复（**真机 IME 未验证**）。**桌面宽度不受影响。**
-- **手机与桌面同时连的行为未测**：两个客户端可各自建立连接，但同一会话被两端同时操作的并发语义**没有测**（见[网页远控](docs/development/web-remote-control.md) §8），不要在依赖它之前假定行为。
-
-### 后续计划
-
-以下能力官方发行版包含但未随源码分发。**本版的实际状态见各行**：有的已补齐、有的只补齐部分，仍未提供的计划在后续版本补齐；某一行若自带限制说明，以该行的说明为准。
-
-- **PDF 制作**：**已提供基础能力**。随包 Node 载荷（PDFKit + FontKit，均为 MIT，**零外部依赖**）从零制作 PDF —— 中文正文、表格、页码「第 n 页 / 共 m 页」、字体自动子集嵌入；交付前必须过结构校验器（页数、字体嵌入、文本层字形覆盖），**不过就不产出文件**。字体只取**系统已安装**字体（不随包、不下载），缺失时报出缺哪些字并**拒绝产出**（不静默产豆腐 PDF）。**LaTeX / 数学公式排版仍未提供**（需要外部 TeX 的另一条链路）；Office 文档转 PDF 仍走 LibreOffice（可选增强）。详见 [PDF 插件](docs/development/pdf-plugins.md)。
-- **工具精细化管理**：**部分补齐**。MCP 已支持按**单个工具**启停（在 MCP 服务器配置里写 `disabledTools`，或在设置页的表单折叠区逐行填写；关闭后模型看不到、直接调用也会失败）；**插件内单个工具的启停仍未提供**（插件当前只能整包启停）。见[工具与权限](docs/development/tool-policy.md)。
-- **远程工作区（SSH / Docker / WSL）**：代码完整（连接、鉴权、部署、握手、远端会话都在），**但远程运行时资源不随包分发**。本项目投运**社区 CDN**（`https://cdn.wsdaxl.tech`，自建对象存储 + 自定义域名，**不中继、不采集**）并托管各版本资产：**我们发布的安装包默认指向它、开箱可用**（该版本未托管时需自行指向发布点）。
-  - **Docker 已在真 Docker 29.8.0 / rootless / cgroup v2 上实测通过；WSL 未实测**（需 Windows 客户端）。
-  - **自建发布点**：桌面端设置页填自定义 CDN 地址，或设 `ZCODE_REMOTE_ASSET_CDN_BASE_URL`（**Web / CLI 只能用这个环境变量**），也可按[远程工作区文档](docs/development/remote-workspace.md)自建三步走。
-  - **远端需 POSIX shell**：Linux / macOS 的 x64 / arm64；Windows 远端被拒绝，32 位 ARM、ppc64le/s390x、BSD 无资产，Alpine(musl) 实测不可用。
-
-其余未提供的能力及其原因见[与官方发行版的差异](docs/development/official-diff.md)。
-
-**CLI/Web 发行包目前支持 Linux-x64（glibc）**：Alpine / musl **不在正式支持范围**；实测在 Alpine 上装满足 `engines` 的 musl 版 **Node ≥24** 后，**服务与面板可用**，**终端功能不可用**（会给出明确提示，而不是崩溃）。Windows / macOS 需按目标平台构建并补齐原生载荷与终端后端（conpty），另需为 Windows 提供令牌轮换的替代通道（Windows 没有 `SIGHUP`）。支持边界见[无头服务器文档](docs/operations/headless-server.md)。
+[安装桌面版](#安装) · [使用终端或浏览器](#无头服务器cli--docker) · [从源码运行](#开发与运行) · [已知限制](#已知限制)
 
 ## 安装
 
 ### 桌面应用
 
-从 [Releases](https://github.com/Zcode-CE/Zcode-CE/releases) 下载对应平台的安装包。
+打开[最新稳定版](https://github.com/Zcode-CE/Zcode-CE/releases/latest)，在 Assets 中按系统和处理器选择安装包。无需安装 Node.js 或下载源码。试用预览版请在[全部版本](https://github.com/Zcode-CE/Zcode-CE/releases)中查找标有 **Pre-release** 的版本，先读升级说明。
 
-| 平台        | 格式                                           | 说明                                                               |
-| ----------- | ---------------------------------------------- | ------------------------------------------------------------------ |
-| **Windows** | `.exe`（NSIS）                                 | 直接运行安装；当前**未签名**（见下）                               |
-| **Linux**   | `.AppImage` / `.deb` / `.rpm` / `.pkg.tar.zst` | AppImage 需先 `chmod +x` 再运行                                    |
-| **macOS**   | `.dmg` / `.zip`                                | darwin-x64 与 darwin-arm64 各一份；**ad-hoc 签名、未公证**（见下） |
+- Windows x64：运行 `.exe` 安装程序。安装包[未签名](docs/operations/code-signing-policy.md)；遇到 SmartScreen 提示时，先核实下载来源，再选「更多信息」→「仍要运行」。
+- macOS：Apple 芯片选 `darwin-arm64`，Intel 选 `darwin-x64`，下载 `.dmg` 或 `.zip`。应用采用临时签名，未经公证。首次打开若被 Gatekeeper 拦截，请核实来源后在「系统设置 → 隐私与安全性」中允许打开。更新需手动下载。
+- Linux x64：选择 `.deb`、`.rpm` 或 `.pkg.tar.zst`，也可以给 `.AppImage` 添加执行权限（`chmod +x`）后直接运行。Arch 用户可从 AUR 安装 [zcode-ce-bin](https://aur.archlinux.org/packages/zcode-ce-bin)。
 
-- **数据目录**：与官方 ZCode 共享 `~/.zcode/v2`，两者**可并存安装**（安装身份独立），但**不建议同时运行**；详见[数据与配置](#数据与配置)。
-- **macOS 安装包**：随版由 CI 产出；首次打开需允许 Gatekeeper —— 右键点击应用选「打开」，或执行 `xattr -dr com.apple.quarantine /path/to/ZCode-CE.app`。
-- **Windows 签名**：官方发行版使用 DigiCert 签发的组织验证（OV）证书签名；本项目作为社区项目无法申请同类证书，正在申请 [SignPath Foundation](https://signpath.org/) 的免费开源代码签名（证书签发给 SignPath Foundation，非本项目），通过后将消除 SmartScreen 提示。详见 [Code signing policy](docs/operations/code-signing-policy.md)。
+社区稳定版、预览版和官方 ZCode 默认共用会话、凭据和设置。**不要让多个客户端同时写入同一份数据。** 首次启动新版本前先[完整备份](docs/operations/data-layout.md#备份)。升级数据库后，仅重装旧版可能无法回退。
+
+### 第一次对话
+
+1. 选择「打开项目」，打开一个你信任的项目目录。
+2. 在「模型设置」中登录已有账号，或选择「添加供应商」，按供应商要求填写 API 地址和密钥。添加并启用模型后，可用「测试模型」检查连接。
+3. 回到对话，选择模型，试着问：「这个项目从哪里启动？请列出入口文件和测试命令，先不要改文件。」
+
+Agent 以运行它的系统账号权限操作文件和进程，工作区不是系统沙箱。批准工具调用前，请核对执行位置、命令和影响范围。
 
 ### 无头服务器（CLI / Docker）
 
-不装桌面应用、只在服务器上跑工作台并用浏览器（含手机窄屏）操作时走这两条；不接管桌面端，边界见[与官方发行版的差异](#与官方发行版的差异)。
+不装桌面应用也能使用工作台。Agent 在启动服务的机器上运行，浏览器可以在本机、另一台电脑或手机上。网页端不接管桌面会话，不共享桌面端的 SSH 或 Docker 连接，也不提供桌面自动化和内嵌浏览器。
 
-| 形态                   | 用法                                 | 当前状态                            |
-| ---------------------- | ------------------------------------ | ----------------------------------- |
-| **Docker（本地构建）** | 仓库根 `compose.yaml` + `Dockerfile` | 现在可用，前提是有仓库源码（见下）  |
-| **npm CLI**            | `npx zcode-ce --web`                 | **已发布**：包名 `zcode-ce`（见下） |
+#### npm
 
-- **npm 版本与标签**：版本用 `npm view zcode-ce version` 现取（不在此写死）。**新版本以 `next` 标签先行发布**（预发布版本号必须带 `--tag`，故 `latest` 会落后一版）⇒ 取最新版用 `npx zcode-ce@next`，或直接指定版本号。包体较大（解包约 293 MB、11864 个文件，含随包发布的原生依赖），首次 `npx` 需先下载解包，请预留时间。包名与发布形态以[无头服务器发行包](docs/operations/headless-server.md) §6–§7 为准。
-- **Docker 镜像**：本版不向任何 registry 推镜像，镜像由你本地 `docker compose up -d --build` 构建。
+推荐使用 Linux x64（glibc）和 Node.js 24 或更高版本。首次部署先[配置凭据密钥](docs/operations/headless-server.md#5-凭据与数据目录)，升级时沿用原密钥。
 
-Docker 形态要先产出构建上下文 `dist/zcode/`（需要仓库源码，命令见[无头服务器发行包](docs/operations/headless-server.md) §2），然后：
+`next` 可能指向预览版，`latest` 也不一定对应 GitHub 稳定版。用 `npm view zcode-ce dist-tags` 核对版本。要保持当前版本，请把下方 `@next` 换成 `@` 加上确切版本号。在项目目录中运行：
 
 ```bash
-# 1) 准备令牌（compose 会读同目录 .env）
-printf "ZCODE_SERVER_TOKEN=%s\n" "$(openssl rand -hex 16)" > .env
-: > tokens.txt        # compose 会把它挂成令牌文件（追加即可轮换）
-
-# 2) 构建 + 启动（首次会构建镜像，约几分钟）
-docker compose up -d --build
-
-# 3) 探活（本机）
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3030/   # 200
+npx zcode-ce@next --web --no-open
 ```
 
-卷与备份、令牌与轮换、局域网访问、安全边界见[无头服务器：Docker](docs/operations/headless-server-docker.md)；参数、安全默认值与平台支持见[无头服务器发行包](docs/operations/headless-server.md)。
+打开终端打印的 `Local` 地址，通常是 `http://127.0.0.1:3030/`。端口被占用时会自动换一个。工作区默认为当前目录，可用 `--workspace` 指定其他目录。按 `Ctrl+C` 停止服务。
 
-## 入口
+只用终端时，运行 `npx zcode-ce@next`。首次运行会下载并解包原生依赖。
 
-| 入口                  | 用途                                                                     | 开发命令                                                      |
-| --------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------- |
-| Desktop               | Electron 桌面应用                                                        | `pnpm dev:desktop`                                            |
-| Web / ZCode 命令行版  | 终端与浏览器工作台；TUI、Web、后端与 Agent 组装为独立运行包              | `pnpm dev:web`                                                |
-| Agent CLI             | 终端里的 `zcode`，也是 Desktop 与 Web 的 Agent 运行时                    | `pnpm --filter @zcode/cli dev`                                |
-| 无头服务器 + Web 面板 | 无桌面环境：`zcode --web` 起服务，浏览器（含手机）操作这台机器上的工作台 | `pnpm dev:web`（开发）；`pnpm build:zcode` 产出可独立部署的包 |
+#### 从其他设备访问
 
-## 初始化
+默认只监听本机回环地址，不启用令牌。要让同一可信局域网内的手机访问，在启动命令后加 `--host` 和服务器的局域网 IP。非回环监听必须启用令牌，CLI 默认自动生成，也可用 `--token` 指定。
 
-准备 Git、Node.js **24.14.0** 和 pnpm **10.33.2**，版本以 [mise.toml](mise.toml) 为准。以下开发和打包命令均在仓库根目录执行。
+**带令牌的链接能让持有者读写文件、执行命令。** 只在自己的设备上打开，不要分享链接或含令牌的日志。明文 HTTP 仅适合本机或可信局域网；跨网络访问请使用加密隧道或 [TLS 反向代理](docs/operations/headless-server-reverse-proxy.md)，并为转发的服务启用令牌。
+
+#### Docker
+
+在 Linux x64（glibc）上安装[开发工具](#开发与运行)、Docker BuildKit 和 Compose 2.17 或更高版本。镜像在本地构建，先在仓库根目录准备发行包：
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build:zcode --allow-placeholder-base-url
+```
+
+按 [Docker 部署指南](docs/operations/headless-server-docker.md)第一节准备可写的 `./workspace` 和只读的令牌、凭据密钥文件。首次部署时分别生成访问令牌和凭据密钥，升级时保留它们。只挂载需要的项目目录，不要挂载整个主目录。
+
+```bash
+docker compose up -d --build --wait
+```
+
+默认只向宿主机回环地址发布端口。用 `./.zcode-docker/tokens.txt` 中的访问令牌替换 `<访问令牌>`，在本机浏览器打开 `http://127.0.0.1:3030/?token=<访问令牌>`。不要把凭据密钥填入网址。
+
+## 关于本项目
+
+ZCode-CE 由社区独立维护，不是 Z.ai 或智谱的官方发行版。社区版不代理或转售模型服务。客户端支持查看套餐额度和领取可用权益；账号、额度和计费由 [Z.ai / 智谱](https://z.ai/) 或你选择的供应商管理。
+
+已发布的功能以 [Releases](https://github.com/Zcode-CE/Zcode-CE/releases) 为准。根目录 [package.json](package.json) 记录源码版本，可能领先于安装包。[上游同步台账](docs/development/upstream-sync.md) 区分已移植、部分移植和仅核对过的功能。
+
+### 与官方发行版的差异
+
+- [隐私](docs/development/telemetry.md)：移除官方遥测、性能监控和远程崩溃上报。登录、模型调用和计费仍会联系相应服务，官方计费请求使用设备标识。
+- [反馈与诊断](docs/community/feedback.md)：默认在浏览器打开预填的 GitHub Issue，由你检查后提交。也可改用自定义地址或关闭反馈入口。
+- [网页远控](docs/development/web-remote-control.md)：浏览器直连自托管服务，不经过云中继。另有默认关闭的 [IM 机器人](docs/development/bot-management-ui.md)，可在桌面端绑定渠道、授权工作区和设置命令白名单。
+- [工具与权限](docs/development/tool-policy.md)：审批时显示授权范围。危险命令即使允许记住，也只匹配该条命令。[自主模式](docs/development/guarded-mode.md)会在执行命中危险规则的命令前请求确认。MCP 的 `disabledTools` 可停用单个工具，插件则按整包启停。
+- [Office 插件](docs/development/office-plugins.md)：内置工具可生成 `.docx`、`.pptx`、`.xlsx` 并检查文件结构。核对版式、重算公式或转为 PDF 时，可使用已有办公软件或 LibreOffice。
+- [PDF 插件](docs/development/pdf-plugins.md)：可从头生成带中文、表格和页码的 PDF，嵌入系统字体并检查文本和字体。缺字或校验失败时不输出文件。暂不支持 LaTeX 和数学公式排版。
+
+## 已知限制
+
+- 桌面平台：Windows 和 macOS 安装包尚未在真机上完成全面回归。签名和更新方式见[安装](#安装)。
+- [桌面自动化](docs/development/computer-use.md)：Computer Use 默认关闭，使用开源驱动。Windows 正式支持；macOS 需授予辅助功能和屏幕录制权限。Linux 为实验性，已在 X11、Sway 和 KDE Wayland 上验证。Wayland 无法按窗口截图，但仍可操作界面元素。GNOME 未完整验证。
+- [手机浏览器](docs/development/web-remote-control.md)：窄屏下发送和停止按钮偏小，输入区可能错位，软键盘避让未在真机验证。手机和电脑可以分别连接，但同时操作同一会话的结果未经验证，建议一次只在一端输入。
+- CLI 和网页服务：正式支持 Linux x64（glibc）。Alpine / musl 上可启动服务和面板，但内置终端不可用。其他系统的验证范围及 Windows 令牌轮换限制见[平台说明](docs/operations/headless-server.md)。
+- [远程工作区](docs/development/remote-workspace.md)：SSH、Docker 和 WSL 目标需要 POSIX shell 和对应版本的运行时，支持 x64、arm64 的 Linux（glibc）和 macOS，不支持 Windows 或 Alpine 远端。Docker 工作区已实测；WSL 需要 Windows 客户端，尚未实测。常驻会话只在 SSH 上验证过。
+
+远程运行时不随安装包分发。发布的桌面版默认从社区 CDN（`https://cdn.wsdaxl.tech`）下载。若缺少对应版本，或要自建发布点，可在桌面设置中填写「自定义远程资产 CDN 地址」，也可设置 `ZCODE_REMOTE_ASSET_CDN_BASE_URL`。Web 和 CLI 使用环境变量。
+
+## 开发与运行
+
+准备 Git，按 [mise.toml](mise.toml) 安装指定版本的 Node.js 和 pnpm。[Agent CLI 和运行时](apps/zcode-cli/) 随仓库提供。以下命令在仓库根目录执行。
+
+### 初始化
 
 ```bash
 pnpm bootstrap
 ```
 
-`pnpm bootstrap` 安装 workspace 依赖、准备桌面本地运行资源，再执行 `build:bootstrap`。Agent CLI 与运行时源码位于 [apps/zcode-cli/](apps/zcode-cli/)，作为普通目录随本仓库一起克隆，无需单独拉取或初始化 Git submodule。
+这会安装依赖、准备本地桌面运行资源并构建相关包。仅安装依赖用 `pnpm install`。需要远程资源时，改用 `pnpm bootstrap:with-remote`（跳过桌面应用打包），或单独运行 `pnpm prepare:remote-assets`。
 
-根据需要选择其他初始化或构建入口：
+### 运行
 
-| 命令                           | 用途                                                              |
-| ------------------------------ | ----------------------------------------------------------------- |
-| `pnpm install`                 | 安装依赖                                                          |
-| `pnpm prepare:desktop-runtime` | 准备桌面运行资源，默认包含远程资源准备                            |
-| `pnpm prepare:remote-assets`   | 单独准备远程运行资源                                              |
-| `pnpm bootstrap:with-remote`   | 初始化依赖、本地与远程资源，并串行构建相关包；跳过桌面应用 bundle |
-| `pnpm build`                   | 递归执行各 workspace 包的构建脚本，包括包内的资源准备步骤         |
+- 桌面：`pnpm dev:desktop` 启动 Electron，默认连接生产服务；`pnpm dev:desktop:test` 连接测试服务。
+- Web：`pnpm dev:web` 同时启动后端和前端，打开 Vite 打印的地址。
+- Agent CLI：首次运行先用 `pnpm --filter "@zcode/cli..." build` 构建依赖，再用 `pnpm --filter @zcode/cli dev` 启动。
+- 构建：`pnpm build` 构建各工作区包。生成[独立 CLI 和 Web 发行包](docs/operations/headless-server.md)时，先设置 `ZCODE_DIST_BASE_URL` 再运行 `pnpm build:zcode`。仅本地打包可改用上面的 Docker 构建参数。
 
-默认 `bootstrap` 跳过远程资源准备，适合本地桌面开发。使用远程工作区或验证远程发行资源时，再运行对应准备命令。
+### 数据与配置
 
-## 开发与运行
+默认会话库是 `~/.zcode/cli/db/db.sqlite`，凭据、任务索引和设置保存在 `~/.zcode/v2/`。`ZCODE_DATA_BASE_DIR` 只更改服务数据根，不会移动默认会话库。试用源码建议使用独立系统账户，参见[数据目录与回退](docs/operations/data-layout.md)。
 
-### 桌面版
+### 验证
 
-```bash
-pnpm dev:desktop
-
-# 使用测试环境
-pnpm dev:desktop:test
-```
-
-`pnpm dev:desktop` 默认等同于 `pnpm dev:desktop:prod`，使用生产服务配置。启动脚本会准备本地运行资源、构建桌面 Agent，再启动 Electron 和源码监听。需要独立开发数据目录时，可设置 `ZCODE_DATA_BASE_DIR`：
-
-```bash
-ZCODE_DATA_BASE_DIR="$HOME/.zcode-dev-home" pnpm dev:desktop:test
-```
-
-### Web 开发
-
-```bash
-pnpm dev:web
-```
-
-该命令同时启动 Web 开发服务器和后端；浏览器访问前者。
-
-## 验证
-
-| 用途       | 命令                                |
-| ---------- | ----------------------------------- |
-| 类型检查   | `pnpm typecheck`                    |
-| Lint       | `pnpm lint`                         |
-| 测试       | `pnpm test`                         |
-| 架构检查   | `pnpm architecture:check --changed` |
-| 提交前检查 | `pnpm verify:pre-push`              |
-
-改动桌面端 main/renderer 时，额外运行 `bash scripts/desktop-typecheck-baseline.sh diff` —— `pnpm typecheck` 的工程列表不覆盖这两个子工程。
-
-## 数据与配置
-
-| 路径                           | 内容                       |
-| ------------------------------ | -------------------------- |
-| `~/.zcode/v2/`                 | 会话、凭据、任务索引、设置 |
-| `~/.config/ZCode-CE/`（Linux） | Electron 运行时状态        |
-
-ZCode-CE 与官方 ZCode 使用**独立的安装身份**，可以并存。两者共享 `~/.zcode/v2/` 数据目录，因此不建议同时运行并写入同一工作区。
+依次运行 `pnpm typecheck` 和 `pnpm typecheck:cli` 检查类型。其他检查包括 `pnpm lint`、`pnpm fmt:check`、`pnpm test` 和 `pnpm architecture:check --changed`。推送前可用 `pnpm verify:pre-push` 运行组合检查。
 
 ## 文档
 
-开发者文档见 [docs/](docs/)，完整索引在 [docs/README.md](docs/README.md)：
+- [文档索引](docs/README.md) · [本地开发](docs/development/local-setup.md) · [架构与模块边界](docs/development/architecture.md)
+- [与开源上游的差异](docs/development/upstream-diff.md) · [官方发行版对照](docs/development/official-diff.md) · [后续计划](docs/development/backlog.md)
+- [贡献指南](docs/community/contributing.md) · [发布流程](docs/operations/release.md)
 
-- [架构与模块边界](docs/development/architecture.md)
-- [与上游的差异](docs/development/upstream-diff.md)
-- [与官方发行版的差异](docs/development/official-diff.md)
-- [本地开发](docs/development/local-setup.md)
-- [遥测与隐私](docs/development/telemetry.md)
-- [网页远控：无头服务器 + 浏览器面板](docs/development/web-remote-control.md)
-- [远程工作区（SSH / Docker / WSL）](docs/development/remote-workspace.md)
-- [工具与权限：按资源/工具精细启停](docs/development/tool-policy.md)
-- [贡献指南](docs/community/contributing.md)
-- [发布流程](docs/operations/release.md)
+## 致谢
 
-## 开源参考与致谢
-
-ZCode-CE 站在许多开源项目的肩膀上，以下按用途分类列出我们复用或参考的项目；如果你的项目出现在这里但归属或表述有误，欢迎提 issue 指正。
-
-### 复用的代码组件
-
-这些项目的代码被直接引入本仓库，完整清单与许可快照见 [third-party/copied-components.json](third-party/copied-components.json)。
-
-| 项目                                                                                                                | 许可       | 用途                                                       |
-| ------------------------------------------------------------------------------------------------------------------- | ---------- | ---------------------------------------------------------- |
-| [zai-org/ZCode](https://github.com/zai-org/ZCode)                                                                   | Apache-2.0 | 本仓库的上游                                               |
-| [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)                                     | MIT        | Office 文档能力（`skill-office`）；Computer Use 的架构参考 |
-| [vercel/ai-elements](https://github.com/vercel/ai-elements)                                                         | Apache-2.0 | AI 对话界面组件                                            |
-| [shadcn-ui/ui](https://github.com/shadcn-ui/ui)                                                                     | MIT        | UI 基础组件                                                |
-| [microsoft/vscode](https://github.com/microsoft/vscode)                                                             | MIT        | 编辑器相关实现                                             |
-| [withfig/autocomplete](https://github.com/withfig/autocomplete)                                                     | MIT        | 命令补全数据                                               |
-| [material-extensions/vscode-material-icon-theme](https://github.com/material-extensions/vscode-material-icon-theme) | MIT        | 文件图标主题                                               |
-| [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser)                                           | Apache-2.0 | 浏览器自动化                                               |
-| [vercel-labs/agent-skills](https://github.com/vercel-labs/agent-skills)                                             | MIT        | Agent 技能定义                                             |
-| [obra/superpowers](https://github.com/obra/superpowers)                                                             | MIT        | Agent 技能实现                                             |
-
-### 运行时依赖
-
-| 项目                                        | 许可          | 用途                                            |
-| ------------------------------------------- | ------------- | ----------------------------------------------- |
-| [trycua/cua](https://github.com/trycua/cua) | MIT / MPL-2.0 | Computer Use 的桌面驱动（`@trycua/cua-driver`） |
-
-完整的 npm 依赖许可清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
-
-### 设计参考
-
-以下项目未复用代码，但其设计与接口约定对本项目的实现有重要参考价值。
-
-| 项目                                                 | 参考内容                                                                          |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------- |
-| [zcode-api](https://github.com/LX2000WASD/zcode-api) | 官方服务接口的协议还原，用于权益能力（套餐额度、领取、计费）的实现                |
-| [openai/codex](https://github.com/openai/codex)      | Computer Use 的应用级访问控制设计                                                 |
-| [trycua/cua](https://github.com/trycua/cua)          | 平台行为台账与安全语义（`possibly_sent` 防重放、`controller lease`、kill switch） |
-
-感谢上述项目的作者与维护者。
+- 界面和图标：[AI Elements](https://github.com/vercel/ai-elements)（Apache-2.0）、[shadcn/ui](https://github.com/shadcn-ui/ui) 和 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)（MIT）。
+- 通信和命令补全：[VS Code](https://github.com/microsoft/vscode) 和 [Fig](https://github.com/withfig/autocomplete)（MIT）。
+- 开发技能与描述：[agent-browser](https://github.com/vercel-labs/agent-browser)（Apache-2.0）、[agent-skills](https://github.com/vercel-labs/agent-skills) 和 [Superpowers](https://github.com/obra/superpowers)（MIT）。
+- 文档与桌面自动化：[deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)（MIT）提供 Office 实现和自动化架构参考；[Cua](https://github.com/trycua/cua) 提供桌面驱动（MIT，含 MPL-2.0 组件）和安全设计参考。
+- 接口和权限设计参考：[zcode-api](https://github.com/LX2000WASD/zcode-api) 的服务协议分析和 [Codex](https://github.com/openai/codex) 的应用级访问控制。
 
 ## 许可
 
-本项目基于 [zai-org/ZCode](https://github.com/zai-org/ZCode) 构建，遵循 [Apache-2.0](LICENSE)。
-
-第三方组件声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)，功能说明与风险提示见 [NOTICE.md](NOTICE.md)。
+本项目基于 [zai-org/ZCode](https://github.com/zai-org/ZCode)，采用 [Apache-2.0](LICENSE) 许可。参阅[第三方声明](THIRD-PARTY-NOTICES.md)、[复用组件清单](third-party/copied-components.json)和[功能说明与风险提示](NOTICE.md)。

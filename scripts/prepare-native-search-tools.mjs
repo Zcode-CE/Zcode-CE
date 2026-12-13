@@ -1,26 +1,64 @@
 #!/usr/bin/env node
 
-import { chmodSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import unzipper from "unzipper";
 import {
   isNativeSearchBundleCurrent,
   writeNativeSearchBundleMeta,
 } from "./native-search-tools-bundle-meta.mjs";
 import { resolveNativeSearchPrebuiltPlan } from "./native-search-tools-config.mjs";
 import { verifyNativeSearchBinaryTarget } from "./native-search-tools-verify.mjs";
-import { extractPrebuiltBinary, verifyPrebuiltArchiveSha256 } from "./prebuilt-binary-extract.mjs";
+import { runCommand } from "./spawn-command.mjs";
 import { stageNativeSearchNotices } from "./third-party-notices.mjs";
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+async function verifyArchive({ archivePath, archiveSha256 }) {
+  try {
+    const expected = archiveSha256?.trim().toLowerCase();
+    if (!expected || !/^[a-f0-9]{64}$/u.test(expected)) {
+      throw new Error("missing prebuilt archive SHA-256");
+    }
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(archivePath)) hash.update(chunk);
+    const actual = hash.digest("hex");
+    if (actual !== expected) {
+      throw new Error(`Archive SHA-256 mismatch: expected ${expected}, received ${actual}`);
+    }
+  } catch (error) {
+    throw new Error(
+      `Invalid local native search archive ${archivePath}: ${error.message}. Restore the repository dependency before packaging.`,
+      { cause: error },
+    );
+  }
+}
 
-function ensureCachedBinaryExecutable(binaryPath, targetPlatform) {
-  if (process.platform === "win32" || targetPlatform === "win32") return;
-  if ((statSync(binaryPath).mode & 0o111) !== 0) return;
-
-  // 缓存元数据只校验内容，不能让意外丢失的 Unix 可执行权限随 skip 流程继续传递。
-  chmodSync(binaryPath, 0o755);
+async function extractBinary({ archivePath, archiveExt, binaryName }, dir) {
+  if (archiveExt === "zip") {
+    // Windows PowerShell 的解压重载因运行时而异。只读取目标条目，不用归档路径写文件。
+    const archive = await unzipper.Open.file(archivePath);
+    const entry = archive.files.find(
+      (item) => item.type === "File" && basename(item.path) === binaryName,
+    );
+    if (entry) {
+      const target = join(dir, binaryName);
+      await pipeline(entry.stream(), createWriteStream(target, { flags: "wx" }));
+      return target;
+    }
+  } else {
+    // tar 在 Windows 上可能把绝对路径里的盘符当作远程主机名。
+    runCommand("tar", ["-xzf", basename(archivePath), "-C", dir.replaceAll("\\", "/")], {
+      cwd: dirname(archivePath),
+    });
+    const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+    const entry = entries.find((item) => item.isFile() && item.name === binaryName);
+    if (entry) return join(entry.parentPath, binaryName);
+  }
+  throw new Error(`Failed to locate ${binaryName} in ${archivePath}`);
 }
 
 export async function prepareNativeSearchTools({
@@ -32,60 +70,50 @@ export async function prepareNativeSearchTools({
 } = {}) {
   const plan =
     prebuiltPlan ?? resolveNativeSearchPrebuiltPlan({ platform, arch, outputDir, dependenciesDir });
+  console.log(`==> Preparing native search tools (${plan.platformKey}) -> ${plan.outputDir}`);
 
-  console.log("==> Preparing native search tools from repository archives");
-  console.log(`    platform: ${plan.platformKey}`);
-  console.log(`    target:   ${plan.outputDir}`);
-
-  // Even a warm binary cache must not hide a missing or modified repository dependency.
-  // Check the entire target before replacing any prepared binaries.
-  for (const artifact of plan.artifacts) {
-    try {
-      verifyPrebuiltArchiveSha256(artifact.archivePath, artifact.archiveSha256);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `Invalid local native search archive ${artifact.archivePath}: ${reason}. ` +
-          "Restore the repository dependency before packaging.",
-        { cause: error },
-      );
-    }
-  }
+  // 即使命中缓存也要先校验全部归档，避免后一个归档损坏时已替换部分工具。
+  for (const artifact of plan.artifacts) await verifyArchive(artifact);
 
   for (const artifact of plan.artifacts) {
-    const validateBinary = (binaryPath) =>
-      verifyNativeSearchBinaryTarget(binaryPath, {
-        platform: plan.platform,
-        arch: plan.arch,
-      });
+    const { binaryPath, toolId, release } = artifact;
     if (isNativeSearchBundleCurrent(artifact, plan.platformKey)) {
       try {
-        validateBinary(artifact.binaryPath);
-        ensureCachedBinaryExecutable(artifact.binaryPath, plan.platform);
-        console.log(`    [skip] ${artifact.toolId} ${artifact.release} 已存在`);
+        verifyNativeSearchBinaryTarget(binaryPath, plan);
+        if (
+          process.platform !== "win32" &&
+          plan.platform !== "win32" &&
+          ((await stat(binaryPath)).mode & 0o111) === 0
+        ) {
+          await chmod(binaryPath, 0o755);
+        }
+        console.log(`    [skip] ${toolId} ${release} 已存在`);
         continue;
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        console.log(`    [repair] ${artifact.toolId} 目标校验失败: ${reason}`);
+        console.log(`    [repair] ${toolId} 目标校验失败: ${error.message}`);
       }
     }
 
     console.log(`    [extract] ${artifact.archivePath}`);
-    await extractPrebuiltBinary({
-      archiveExt: artifact.archiveExt,
-      archivePath: artifact.archivePath,
-      archiveSha256: artifact.archiveSha256,
-      binaryName: artifact.binaryName,
-      binaryPath: artifact.binaryPath,
-      cwd: repoRoot,
-      targetPlatform: plan.platform,
-      validateBinary,
-    });
-    writeNativeSearchBundleMeta(artifact, plan.platformKey);
+    const parent = dirname(binaryPath);
+    await mkdir(parent, { recursive: true });
+    const dir = await mkdtemp(join(parent, ".extract-"));
+    try {
+      const extracted = await extractBinary(artifact, dir);
+      verifyNativeSearchBinaryTarget(extracted, plan);
+      if (plan.platform !== "win32") await chmod(extracted, 0o755);
+      await rename(extracted, binaryPath);
+      writeNativeSearchBundleMeta(artifact, plan.platformKey);
+    } finally {
+      // Windows 索引服务可能暂时持有句柄，清理失败不覆盖原始校验错误。
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(
+        (error) => {
+          console.warn(`[warn] 清理临时目录失败：${dir}: ${error.message}`);
+        },
+      );
+    }
   }
-
   await stageNativeSearchNotices(plan);
-  console.log(`==> Done! native search tools (${plan.platformKey}) -> ${plan.outputDir}`);
   return plan;
 }
 
@@ -97,17 +125,13 @@ function readOption(name) {
   return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
-async function main() {
-  await prepareNativeSearchTools({
-    platform: readOption("platform") ?? process.env.ZCODE_TARGET_OS ?? process.platform,
-    arch: readOption("arch") ?? process.env.ZCODE_TARGET_ARCH ?? process.arch,
-    outputDir: readOption("output-dir"),
-  });
-}
-
 if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
   try {
-    await main();
+    await prepareNativeSearchTools({
+      platform: readOption("platform"),
+      arch: readOption("arch"),
+      outputDir: readOption("output-dir"),
+    });
   } catch (error) {
     console.error(error instanceof Error ? error.stack : error);
     process.exitCode = 1;

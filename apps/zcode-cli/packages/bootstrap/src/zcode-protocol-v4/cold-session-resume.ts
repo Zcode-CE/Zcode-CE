@@ -12,6 +12,20 @@
 import type { MessageWithParts } from "@zcode/contracts";
 import type { ZCodeWorkspaceRef } from "@zcode/shared";
 
+/** 等待的是同一实例的 READY 水位，不是另一个工作区的访问许可。 */
+export function assertResumeScope(
+  expected: ZCodeWorkspaceRef | undefined,
+  requested: ZCodeWorkspaceRef | undefined,
+): void {
+  if (
+    expected?.workspaceKey !== requested?.workspaceKey ||
+    expected?.workspacePath !== requested?.workspacePath ||
+    expected?.workspaceIdentity?.trim() !== requested?.workspaceIdentity?.trim() ||
+    expected?.remoteSessionId !== requested?.remoteSessionId
+  )
+    throw new Error("Session workspace changed during activation");
+}
+
 export type ColdSessionResumeOutcome =
   | { status: "resumed"; persistedMessages?: MessageWithParts[] }
   | { status: "notFound" };
@@ -43,7 +57,13 @@ class V4SubscribeSessionUnavailableError extends Error {
 
 export class ColdSessionResumeCoordinator {
   /** sessionId → 进行中的 runtime activation；settle 后立即释放。 */
-  private readonly flights = new Map<string, Promise<MessageWithParts[] | undefined>>();
+  private readonly flights = new Map<
+    string,
+    {
+      workspace?: ZCodeWorkspaceRef;
+      pending: Promise<MessageWithParts[] | undefined>;
+    }
+  >();
 
   constructor(private readonly host: ColdSessionResumeHost) {}
 
@@ -56,19 +76,20 @@ export class ColdSessionResumeCoordinator {
     const inFlight = this.flights.get(sessionId);
     if (inFlight) {
       this.host.onDebug?.(`cold resume joined existing flight session=${sessionId}`);
-      return inFlight;
+      assertResumeScope(inFlight.workspace, workspace);
+      return inFlight.pending;
     }
     this.host.onDebug?.(`cold resume flight created session=${sessionId}`);
-    const flight = this.resume(
+    const flight: Promise<MessageWithParts[] | undefined> = this.resume(
       sessionId,
       resumeThoughtLevel,
       workspace,
       additionalDirectories,
     ).finally(() => {
-      this.flights.delete(sessionId);
+      if (this.flights.get(sessionId)?.pending === flight) this.flights.delete(sessionId);
       this.host.onDebug?.(`cold resume flight cleared session=${sessionId}`);
     });
-    this.flights.set(sessionId, flight);
+    this.flights.set(sessionId, { workspace, pending: flight });
     return flight;
   }
 

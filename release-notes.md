@@ -1,105 +1,85 @@
-<!-- 草稿：未发版，发版前删除本行 -->
+## 中文
 
-## 新增功能
+ZCode-CE 4.2.0-ce.1 是基于上游 4.2 的社区正式版，重点改进历史会话恢复、机器人审批和多端协作。
 
-- **登录凭据存进系统钥匙串**：macOS 钥匙串、Windows 凭据管理器、Linux Secret Service 可用时，登录凭据由系统保管；钥匙串不可用时退回本机加密文件，并在设置里能看到当前用的是哪一种。
-- **读不出来的会话数据不再让整段会话打不开**：单条数据损坏或来自更新版本时，只把那一行显示为占位并说明是「可能来自更新版本」还是「数据可能已损坏」，其余内容照常可用。
-- **多段消息按原样分段显示**：一条消息里的多段文字不再被拼成一句。
-- **打开可执行类文件前先确认**：在终端中打开、或用指定应用打开脚本/快捷方式这类文件时会先询问，默认与 Esc 都是取消。
+### 升级前
 
-## 体验优化
+- **首次启动前请退出桌面端、CLI 和后台服务，完整备份数据。** 不同版本默认共用数据。除了 `~/.zcode/`，请备份自定义数据目录、另行指定的会话库，并保留原凭据密钥或重新登录方式。
+- 启动时会话库升级到 `0027`。新会话记录所属项目，旧会话不自动归入项目。只支持 `0026` 的版本无法打开新库，3.17.x 也无法读取新加密的凭据。**回退需恢复升级前的完整备份**，备份后的改动不会自动合并。
+- npm 通过 `next` 分发，`latest` 可能指向旧版。用 `npm view zcode-ce dist-tags` 核对版本；需要固定本版时指定 `zcode-ce@4.2.0-ce.1`。无头部署请保留原密钥，新部署先[配置凭据密钥](https://github.com/Zcode-CE/Zcode-CE/blob/main/docs/operations/headless-server.md#5-凭据与数据目录)。
+- 项目技能目录和文件必须在工作树内。要继续使用工作树外的共享技能，请在用户配置的 `skills.roots` 中添加其目录。
+- 使用脚本入口的工作区钩子需要重新确认信任。之后脚本内容变化也会要求重新确认。
 
-- **会话启动不再长时间卡住**：等待文件系统准备的通用步骤有了上限，超时按降级处理而不是一直等。
-- **恢复会话后不再出现「内容块绑定到了不同会话」的服务商报错**，同一轮里的文字与工具调用顺序保持稳定。
-- **长时间对话的流式回复更少卡顿**：已发送过的系统提示按原样复用，不再每次重建。
+### 变化与修复
 
-## 问题修复
+- 导入历史会话后立即重启，任务列表也能补回记录。重启不会把旧会话误报为刚完成的任务。
+- 个别无法读取的记录可单独标出。恢复对话时保留文字分段和工具调用顺序，桌面和远控同时查看时不再重复显示同一次工具更新。
+- 从列表移除工作区后，连接同一主机的各端都会隐藏它。已打开的标签页和数据保留，重新打开工作区即可恢复显示。
+- 网页远控只列出当前连接。轮换令牌不会断开已连接的浏览器；要停止访问，请同时断开连接。
+- 机器人绑定码只能兑换一次，旧码不能恢复已撤回的工作区权限。用按钮、`/approve` 或 `/deny` 处理过的请求不会重复生效。
+- 定时任务和「立即运行」的结果只在工作台查看，不转发到已绑定的聊天。派发期间暂停任务，迟到的回执不会再让任务自动启用。
 
-- **安全**：工作流脚本无法再逃出沙箱拿到宿主机权限；网页内容与 Mermaid 图里的链接不再能把主窗口导航到外部地址；自定义 CA 只接受完整证书链；`adb` 只采用系统路径里的可执行文件，工作区内同名的 `adb` 不会被使用；项目里换掉钩子脚本后不再沿用旧的信任状态；插件的敏感选项不再写入通用配置文件。
-- **数据完整性**：配置合并不再把「工具与权限」「网络」「存储」里的用户设置重置为默认；导出日志与应用内反馈不再带出凭据；登录资料刷新不再把账号身份指向另一个账号；会话数据库升级到最新结构。
-- **其他**：MCP 服务的错误日志在截断后不再泄露密钥片段；不可读的会话行不再导致会话永久打不开。
+### 数据与工具
 
-## 升级须知（行为变化）
+- 桌面端优先把凭据密钥放在系统凭据库；首次设置时若系统库不可用，可使用本机私有密钥文件。
+- 退出共用数据目录的应用后，可用 `zcode credentials inspect` 检查登录凭据。`recover` 和 `clear-accounts` 需要在终端单独确认，写入前会备份原件。请先尝试找回原密钥。
+- 切换桌面数据目录前，请先停止 Web 服务并退出共用目录的其他实例。确认后应用会关闭窗口、复制数据并验证凭据，再重启。原件保留，已有数据的目标不会被覆盖。取消清除数据也不会退出套餐页。
+- MCP 连接默认按会话隔离。可以在表单或 JSON 中指定同一工作区共享；切换后需重新确认信任。
+- 已启用目录中的技能发生变化后，下一轮输入或调用就能读取新内容。MCP 服务断开后不再展示已失效的工具。
+- 桌面启动后会重新检查更新，不会把遗留的版本说明当成可安装的更新。Linux 下正式版和预览版使用各自的桌面条目和图标。
+- 读取凭据失败时保留原数据。导出的诊断包会跳过二进制和无法解码的日志，并列出跳过原因及数量。
+- 一个输入框最多可添加 10 个附件。预览 SVG 时可下载原文件或添加到聊天。模型能否处理附件仍取决于供应商。
+- Git 自动读取不运行仓库配置的外部转换。修复了 `uniq` 写出文件被误判为只读、中文链接末尾标点进入预览地址及截断文字导致部分模型拒绝请求的问题。
+- 前台写入记忆文件与其他文件遵循同一权限规则。按平台扩展名识别的可执行文件打开前需要确认，默认取消；无扩展名的可执行文件不触发该提示。工作流脚本、窗口导航、自定义 CA 校验及日志脱敏也有改进。
+- 过长的技能描述会截短并告警，正文和源文件不变。SSH 上传中断会返回错误，取消重连后不会再接入旧连接。
+- 修复 Windows 建锁时偶发的权限错误、搜索工具解包失败，以及 macOS 安装包混入其他平台凭据库的问题。
 
-- **使用脚本入口的工作区钩子需要重新信任一次**：信任摘要现在包含脚本内容，所以脚本变化的钩子不会再被当作已信任。没有脚本入口的钩子不受影响。
-- **登录凭据换用新的加密格式，不支持回退到旧版本**：旧版本读不了新格式的密文。如果可能需要回退，请先记下当前登录方式并准备重新登录。
-- **会话数据库会升级到最新结构**：如果这个数据库已被更新版本的官方客户端升级过，本版会明确拒绝写入并提示，而不是尝试混用。
-- **首次打开可执行类文件会多一次确认**：确认框中默认按钮与 Esc 都是取消。
+### 已知限制与反馈
 
-## 同步上游
+- Linux x64 已验证本地会话导入、重启和重新打开。Windows 和 macOS 的安装、升级和系统凭据库恢复，跨版本回退、手机与电脑同时操作及在线模型仍需实机验证。
+- 首次连接 SSH、WSL 或 Docker 工作区需要与客户端版本一致的远端组件。发布根缺少对应清单时无法自动安装。
+- 社区版不含官方浏览器扩展和账户加油包，未覆盖上游全部新增模型。
+- [提交反馈](https://github.com/Zcode-CE/Zcode-CE/issues/new)时请附版本、系统和架构、出错前的操作、预期与实际结果。升级问题请注明原版本。请勿公开密钥、带令牌的链接、完整日志或会话内容。
 
-| 条目                                                                                                                                                           | 上游版本 | 来源     | 依据     | 同步情况                                                                                |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | -------- | -------- | --------------------------------------------------------------------------------------- |
-| 工作流脚本沙箱加固、只读命令判定收紧、会话行逐行降级、内容块顺序、系统提示快照、会话库结构调整、登录资料只更新展示字段                                         | 3.18.x   | 开源仓库 | 源码比对 | 已跟进                                                                                  |
-| 主窗口导航限制、插件敏感选项隔离、`adb` 只允许系统路径、钩子脚本内容纳入信任、文件监听原语、可执行文件打开确认、日志脱敏、自定义 CA 整链校验、配置合并逐项保留 | 4.0.0    | 开源仓库 | 源码比对 | 已跟进                                                                                  |
-| 请求签名器、验证码分流、官方端点路由、官方遥测上报                                                                                                             | 4.0.0    | 闭源包   | 逆向分析 | 不适用（查过：本版不引入签名器与验证码分流，也不上报遥测）                              |
-| 预装工具链（随官方 CDN 下发的办公引擎）、扩展宿主（Extension Host）                                                                                            | 4.0.0    | 开源仓库 | 源码比对 | 未跟进（有意）：与本版「办公能力零外部依赖」的边界冲突，且会引入上百 MB 的原生引擎      |
-| 项目与宿主分离的数据模型                                                                                                                                       | 4.0.0    | 开源仓库 | 源码比对 | 未跟进（有意）：本版的项目身份就是工作区路径，换成宿主+项目两套标识会打断现有工作区数据 |
+## English
 
-## 已知限制
+ZCode-CE 4.2.0-ce.1 is a stable community release based on upstream 4.2. It improves conversation recovery, bot approvals and collaboration across devices.
 
-- 打开可执行文件的确认按扩展名判断，**没有扩展名的可执行文件不会触发确认**；这是为了不对普通源码文件反复打扰。
-- 不可读会话行的占位只给分类提示（更新版本 / 数据损坏），不展示原始内容。
+### Before upgrading
 
-## 本版尚未验证
+- **Quit the desktop app, CLI and background services and make a full backup before first launch.** Versions share data by default. Back up `~/.zcode/` and any custom data or session database locations. Keep the original credential key or a way to sign in again.
+- Startup upgrades the session database to `0027`. New sessions record their project. Existing sessions are not reassigned. Versions that only support `0026` cannot open the upgraded database, and 3.17.x cannot read newly encrypted credentials. **Rolling back requires your full pre-upgrade backup.** Later changes are not merged automatically.
+- We publish to the npm `next` tag. `latest` may point to an older version. Check `npm view zcode-ce dist-tags` or pin `zcode-ce@4.2.0-ce.1` for this release. Keep the original key on headless servers. For new deployments, [configure a credential key](https://github.com/Zcode-CE/Zcode-CE/blob/main/docs/operations/headless-server.md#5-凭据与数据目录) first.
+- Project skills must stay within the working tree, including linked folders and files. Add external shared folders to `skills.roots` in your user settings.
+- Review workspace hooks with script entry points again. Changes to script contents also require renewed trust.
 
-- **Windows 与 macOS 安装包的启动与界面交互未在真机逐项执行**；本期改动里的平台相关部分只在 Linux 上验证。
-- **系统钥匙串只在 Linux 上验证过**：macOS 钥匙串、Windows 凭据管理器，以及安装包形态（AppImage / deb / 系统包 / 安装器）下的原生模块加载，都还没有真机结论。
-- **`rpm` 安装包未在本地产出**（本机缺少打包工具），由 CI 产出；`AppImage` 与 `deb` 已本地产出并核对。
-- **真实服务商下的冷恢复没有端到端验证**：系统提示复用与内容块顺序只有本地用例覆盖。
-- **桌面端与网页端的新界面没有逐项点检**：可执行文件确认框、不可读行占位、钩子信任提示都只做了类型与文案核对。
-- **与官方客户端共用同一数据目录时的互开没有验证**：本版遇到更高版本的会话库会拒绝写入，反向（官方读本版升级后的库）没有实测。
+### Changes and fixes
 
----
+- Imported conversations reappear in the task list even if you restart immediately after importing. Restarting no longer reports old sessions as newly completed.
+- Individual unreadable entries can be flagged separately. Restored sessions preserve text blocks and tool order. Desktop and remote clients no longer show the same live tool update twice.
+- Removing a workspace hides it on all clients connected to the same host. Open tabs and data stay intact. Reopen the workspace to show it again.
+- Web control lists active connections only. Rotating the token does not close existing connections. Disconnect them separately to end access.
+- Bot pairing codes are single-use and cannot restore revoked workspace access. An approval handled by a button, `/approve` or `/deny` cannot take effect twice.
+- Scheduled runs and Run now keep results in the workbench, even when a chat is linked. A late acknowledgment no longer re-enables a task paused during dispatch.
 
-<!-- English -->
+### Data and tools
 
-## New features
+- The desktop app prefers the system credential store for the encryption key. If unavailable at initial setup, a private local key file can be used.
+- Quit apps sharing the data folder before running `zcode credentials inspect`. Try restoring the original key first. Both `recover` and `clear-accounts` require separate terminal confirmation and back up the original before writing.
+- Stop the web service and quit other instances before changing the desktop data folder. After confirmation, the app closes its windows, copies data, verifies credentials and restarts. It keeps the original and refuses to overwrite an existing data set. Canceling a reset also preserves the plan page sign-in.
+- MCP connections are isolated per session by default. You can enable sharing within a workspace in the form or JSON. Changing isolation requires renewed trust.
+- Changes to skills in enabled directories are picked up on the next turn or invocation. Disconnected MCP servers no longer advertise stale tools.
+- Desktop checks for updates again on startup instead of treating cached release notes as a ready installer. On Linux, production and preview builds have separate desktop entries and icons.
+- Failed credential reads leave the original data intact. Diagnostic archives skip binary and undecodable logs and list the counts by reason.
+- Attach up to 10 files per message. Download the original SVG or add it to chat from the preview. Supported formats still depend on the model provider.
+- Automatic Git reads skip external conversions. Fixed file-writing `uniq` commands being classified as read-only, trailing Chinese punctuation in preview links and requests rejected by some models after text truncation.
+- Foreground memory writes follow normal file permissions. Files identified as executable by their platform-specific extension require confirmation, with Cancel as the default. Extensionless executables do not trigger this prompt. Workflow isolation, window navigation, custom CA validation and log redaction have also been tightened.
+- Long skill descriptions are shortened with a warning. Source files and skill bodies remain intact. Interrupted SSH uploads now report a failure, and canceled reconnects cannot restore a stale connection.
+- Fixed transient Windows lock errors, Windows search tool extraction and the inclusion of unrelated native credential modules in macOS packages.
 
-- **Sign-in credentials in the system keychain**: when the macOS Keychain, Windows Credential Manager, or Linux Secret Service is available, credentials are kept there; otherwise they fall back to an encrypted local file. Settings shows which source is in use.
-- **One unreadable row no longer breaks a whole conversation**: a damaged row, or one written by a newer version, is shown as a placeholder that says whether it likely comes from a newer version or from damaged data. The rest of the conversation stays usable.
-- **Multi-part messages keep their paragraphs** instead of being joined into one line.
-- **Opening an executable file asks first**: opening scripts and shortcuts in the terminal or with a chosen app shows a confirmation; the default button and Esc both cancel.
+### Known limitations and feedback
 
-## Improvements
-
-- **Session startup no longer hangs**: the generic step that waits for the file system now has a deadline and degrades instead of waiting indefinitely.
-- **Restored sessions no longer hit the provider error about content blocks bound to a different conversation**, and text and tool calls in a turn keep their order.
-- **Less streaming jank in long conversations**: the system prompt that was already sent is reused instead of being rebuilt each turn.
-
-## Fixes
-
-- **Security**: workflow scripts can no longer escape their sandbox to reach host privileges; links in page content and Mermaid diagrams can no longer navigate the main window to an external address; a custom CA is only accepted as part of a complete chain; `adb` is only taken from the system path, never a same-named file inside the workspace; changing a workspace hook script no longer keeps the old trust state; sensitive plugin options are no longer written to the shared config file.
-- **Data integrity**: merging configs no longer resets your tools-and-permissions, network, or storage settings to defaults; exported logs and in-app feedback no longer carry credentials; refreshing your profile no longer points the account identity at a different account; the session database is upgraded to the current structure.
-- **Other**: truncated MCP error logs no longer leak credential fragments; an unreadable conversation row no longer makes the conversation permanently unopenable.
-
-## Upgrade notes (behaviour changes)
-
-- **Workspace hooks with a script entry need to be trusted again once**: the trust digest now includes the script contents, so a hook whose script changed is not treated as trusted. Hooks without a script entry are unaffected.
-- **Credentials use a new encryption format and cannot be rolled back**: older versions cannot read the new ciphertext. If you may need to roll back, note how you sign in and be ready to sign in again.
-- **The session database is upgraded to the current structure**: if that database was already upgraded by a newer official client, this build refuses to write and tells you instead of mixing formats.
-- **Opening an executable file asks once more**: the confirmation's default button and Esc both cancel.
-
-## Upstream sync
-
-| Item                                                                                                                                                                                                                                                      | Upstream version | Source                 | Basis               | Status                                                                                                                                                                  |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ---------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Workflow sandbox hardening, read-only command tightening, per-row conversation degradation, content block order, system prompt snapshot, session database structure, profile refresh limited to display fields                                            | 3.18.x           | Open-source repository | Source comparison   | Followed                                                                                                                                                                |
-| Main-window navigation guard, plugin sensitive option isolation, `adb` restricted to the system path, hook script contents in trust, file-watch primitive, executable open confirmation, log redaction, full custom CA chain, config merge field by field | 4.0.0            | Open-source repository | Source comparison   | Followed                                                                                                                                                                |
-| Request signer, captcha routing, official endpoint routing, official telemetry                                                                                                                                                                            | 4.0.0            | Closed-source package  | Reverse engineering | Not applicable (checked: this build uses neither a signer nor captcha routing, and reports no telemetry)                                                                |
-| Preinstalled toolchain (document engines fetched from the official CDN), extension host                                                                                                                                                                   | 4.0.0            | Open-source repository | Source comparison   | Not followed (deliberate): conflicts with this build's zero-external-dependency stance for document work and would add a native engine of well over a hundred megabytes |
-| Separate host and project data model                                                                                                                                                                                                                      | 4.0.0            | Open-source repository | Source comparison   | Not followed (deliberate): this build's project identity is the workspace path; two identifiers would break existing workspace data                                     |
-
-## Known limitations
-
-- The executable-open confirmation is based on file extensions, so an **executable without an extension does not trigger it**. This avoids nagging on ordinary source files.
-- The placeholder for an unreadable row only gives a category (newer version or damaged data), not the original content.
-
-## Not verified in this release
-
-- **Windows and macOS installers were not exercised on real machines**; the platform-specific parts of these changes were verified on Linux only.
-- **The system keychain was verified on Linux only**: the macOS Keychain, Windows Credential Manager, and loading the native module from installer packages (AppImage / deb / system package / installer) have no real-device conclusion yet.
-- **The `rpm` package was not produced locally** (the packaging tool is missing on the build host); CI produces it. `AppImage` and `deb` were produced and inspected locally.
-- **Cold restore against a real provider is not end-to-end verified**: prompt reuse and content block order are covered by local tests only.
-- **The new desktop and web surfaces were not walked through**: the executable confirmation, the unreadable-row placeholder, and the hook trust prompts were checked by types and copy only.
-- **Sharing a data directory with the official client was not verified**: this build refuses to write to a newer session database, but the reverse direction (an official client reading the upgraded database) was not tested.
+- Local session import, restart and reopening were verified on Linux x64. Windows and macOS installation, upgrades and credential recovery still need testing on target systems, as do rollback, simultaneous phone and desktop use, and live model providers.
+- First-time setup for SSH, WSL and Docker workspaces needs remote components matching the client version. Automatic installation fails if the distribution server lacks that version's manifest.
+- The community edition does not include the official browser extension or account add-ons, and does not support every new upstream model.
+- When [reporting an issue](https://github.com/Zcode-CE/Zcode-CE/issues/new), include the version, OS and architecture, steps, expected result and actual result. For upgrades, include the previous version. Omit keys, token-bearing links, full logs and private conversations.

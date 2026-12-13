@@ -7,6 +7,7 @@ import {
   unbindRemoteWorkspaceIdentity,
   unbindRemoteWorkspacePath,
   unregisterRemoteWorkspaceSession,
+  useRemoteWorkspaceSessionStore,
 } from "@/store/remoteWorkspaceSessionStore.js";
 import { isWorkspaceTab, type WindowTabState, type WorkspaceTabState } from "@/store/tabStore.js";
 
@@ -18,48 +19,32 @@ function remoteWorkspaceKey(tab: WorkspaceTabState): string | null {
   return tab.workspaceIdentity?.trim() || tab.workspacePath;
 }
 
-function collectClosedRemoteWorkspaceKeys(
-  previousWorkspaceTabs: WorkspaceTabState[],
-  nextWorkspaceTabs: WorkspaceTabState[],
-): string[] {
-  const nextRemoteWorkspaceKeys = new Set(
-    nextWorkspaceTabs.flatMap((tab) => {
-      const workspaceKey = remoteWorkspaceKey(tab);
-      return workspaceKey ? [workspaceKey] : [];
-    }),
-  );
-  const closedRemoteWorkspaceKeys = new Set<string>();
-
-  for (const previousTab of previousWorkspaceTabs) {
-    const workspaceKey = remoteWorkspaceKey(previousTab);
-    if (!workspaceKey || nextRemoteWorkspaceKeys.has(workspaceKey)) {
-      continue;
-    }
-    closedRemoteWorkspaceKeys.add(workspaceKey);
+/** 关闭的身份、应释放的连接是不同集合。断连占位只持有上一次的连接号。 */
+export function reconcileClosedRemoteTabs(
+  previous: WorkspaceTabState[],
+  next: WorkspaceTabState[],
+  remembered: ReadonlyMap<string, string>,
+) {
+  const remainingKeys = new Map<string, string | undefined>();
+  const liveSessions = new Set<string>();
+  for (const tab of next) {
+    const key = remoteWorkspaceKey(tab);
+    if (key) remainingKeys.set(key, tab.remoteSessionId);
+    if (tab.remoteSessionId) liveSessions.add(tab.remoteSessionId);
   }
-
-  return [...closedRemoteWorkspaceKeys];
-}
-
-function collectClosedRemoteWorkspaceSessionIds(
-  previousWorkspaceTabs: WorkspaceTabState[],
-  nextWorkspaceTabs: WorkspaceTabState[],
-  rememberedSessionIdsByWorkspaceKey: ReadonlyMap<string, string>,
-): string[] {
-  const previousLiveSessionIds = new Set(
-    previousWorkspaceTabs
-      .map((tab) => tab.remoteSessionId)
-      .filter((sessionId): sessionId is string => Boolean(sessionId)),
-  );
-
-  return collectClosedRemoteWorkspaceKeys(previousWorkspaceTabs, nextWorkspaceTabs).flatMap(
-    (workspaceKey) => {
-      const sessionId = rememberedSessionIdsByWorkspaceKey.get(workspaceKey);
-      // 仍带 remoteSessionId 的 tab 会由本 hook 下方的正常移除流程释放，
-      // 这里只补释放“先断连、后清掉 tab 字段”的 session，避免重复 dispose。
-      return sessionId && !previousLiveSessionIds.has(sessionId) ? [sessionId] : [];
-    },
-  );
+  const workspaceKeys = new Set<string>();
+  const sessionIds = new Set<string>();
+  for (const tab of previous) {
+    const key = remoteWorkspaceKey(tab);
+    if (!key) continue;
+    const closed = !remainingKeys.has(key);
+    if (closed) workspaceKeys.add(key);
+    const sessionId = tab.remoteSessionId ?? remembered.get(key);
+    // 连接刚断开时先保留占位的旧 id；真正关闭或新附件接管时才需释放一次。
+    if (!closed && !remainingKeys.get(key)) continue;
+    if (sessionId && !liveSessions.has(sessionId)) sessionIds.add(sessionId);
+  }
+  return { workspaceKeys, sessionIds };
 }
 
 export function useRemoteWorkspaceTabLifecycle({
@@ -73,126 +58,55 @@ export function useRemoteWorkspaceTabLifecycle({
   platform: IPlatformService;
   onRemoteWorkspaceTabsClosed?: (workspaceKeys: string[]) => void;
 }) {
-  const previousWorkspaceTabsRef = useRef<WindowTabState[]>([]);
+  const previousWorkspaceTabsRef = useRef<WorkspaceTabState[]>([]);
   const rememberedSessionIdsByWorkspaceKeyRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
-    const previousWorkspaceTabs = previousWorkspaceTabsRef.current.filter(isWorkspaceTab);
-    const nextWorkspaceTabs = tabs.filter(isWorkspaceTab);
-    const closedRemoteWorkspaceKeys = collectClosedRemoteWorkspaceKeys(
-      previousWorkspaceTabs,
-      nextWorkspaceTabs,
-    );
-    const closedRemoteSessionIds = collectClosedRemoteWorkspaceSessionIds(
-      previousWorkspaceTabs,
-      nextWorkspaceTabs,
-      rememberedSessionIdsByWorkspaceKeyRef.current,
-    );
-    if (closedRemoteWorkspaceKeys.length > 0) {
-      onRemoteWorkspaceTabsClosed?.(closedRemoteWorkspaceKeys);
-      for (const workspaceKey of closedRemoteWorkspaceKeys) {
-        rememberedSessionIdsByWorkspaceKeyRef.current.delete(workspaceKey);
-      }
+    const previous = previousWorkspaceTabsRef.current;
+    const next = tabs.filter(isWorkspaceTab);
+    const remembered = rememberedSessionIdsByWorkspaceKeyRef.current;
+    const { workspaceKeys, sessionIds } = reconcileClosedRemoteTabs(previous, next, remembered);
+    if (workspaceKeys.size) {
+      onRemoteWorkspaceTabsClosed?.([...workspaceKeys]);
+      for (const key of workspaceKeys) remembered.delete(key);
     }
-    for (const tab of nextWorkspaceTabs) {
-      const workspaceKey = remoteWorkspaceKey(tab);
-      if (workspaceKey && tab.remoteSessionId) {
-        rememberedSessionIdsByWorkspaceKeyRef.current.set(workspaceKey, tab.remoteSessionId);
-      }
+    for (const tab of next) {
+      const key = remoteWorkspaceKey(tab);
+      if (key && tab.remoteSessionId) remembered.set(key, tab.remoteSessionId);
     }
-
-    for (const sessionId of closedRemoteSessionIds) {
-      void (async () => {
-        try {
-          // 断连事件会先清掉 tab 上的 remoteSessionId，导致下方正常移除流程
-          // 无法释放该 session。这里使用记忆的 sessionId 补齐“断连后再关闭 tab”的清理路径。
-          await platform.disposeRemoteSession(sessionId);
-        } catch (error) {
-          logger.warn("[Root] 释放断连远程 session 失败:", { sessionId, error });
-        } finally {
-          unregisterRemoteWorkspaceSession(sessionId);
-        }
-      })();
-    }
-
-    const nextRemoteSessionIds = new Set(
-      nextWorkspaceTabs
-        .map((tab) => tab.remoteSessionId)
-        .filter((sessionId): sessionId is string => Boolean(sessionId)),
-    );
-
-    for (const previousTab of previousWorkspaceTabs) {
-      const stillExists = nextWorkspaceTabs.some((nextTab) => nextTab.id === previousTab.id);
-      if (stillExists) {
+    for (const tab of previous) {
+      if (
+        !tab.remoteSessionId ||
+        !workspaceKeys.has(tab.workspaceIdentity?.trim() || tab.workspacePath)
+      )
         continue;
+      const current = useRemoteWorkspaceSessionStore.getState();
+      if (
+        tab.workspaceIdentity &&
+        current.sessionIdByWorkspaceIdentity[tab.workspaceIdentity] === tab.remoteSessionId
+      ) {
+        unbindRemoteWorkspaceIdentity(tab.workspaceIdentity);
       }
-
-      if (!previousTab.remoteSessionId) {
-        continue;
-      }
-
-      const survivingRemoteTab = nextWorkspaceTabs.find((nextTab) => {
-        if (!nextTab.remoteSessionId) {
-          return false;
-        }
-
-        if (previousTab.workspaceIdentity && nextTab.workspaceIdentity) {
-          return nextTab.workspaceIdentity === previousTab.workspaceIdentity;
-        }
-
-        return nextTab.workspacePath === previousTab.workspacePath;
-      });
-
-      if (survivingRemoteTab?.remoteSessionId) {
-        // 之前只按 workspacePath 维护映射，关闭同路径 remote tab 时会把另一个远端 tab 一起“解绑”。
-        // 这里优先复用幸存 tab 的绑定，并同步刷新 workspaceIdentity 映射，避免后续 RPC 命中错误 session。
-        bindRemoteWorkspacePath(
-          survivingRemoteTab.workspacePath,
-          survivingRemoteTab.remoteSessionId,
-        );
-        if (survivingRemoteTab.workspaceIdentity) {
-          bindRemoteWorkspaceIdentity(
-            survivingRemoteTab.workspaceIdentity,
-            survivingRemoteTab.remoteSessionId,
-          );
-        }
+      // path 仅用于没有稳定 identity 的旧入口；绝不撤下另一连接刚写入的映射。
+      if (current.sessionIdByWorkspacePath[tab.workspacePath] !== tab.remoteSessionId) continue;
+      const surviving = next.find(
+        (item) => item.workspacePath === tab.workspacePath && item.remoteSessionId,
+      );
+      if (surviving?.remoteSessionId) {
+        bindRemoteWorkspacePath(tab.workspacePath, surviving.remoteSessionId);
       } else {
-        unbindRemoteWorkspacePath(previousTab.workspacePath);
-        if (previousTab.workspaceIdentity) {
-          unbindRemoteWorkspaceIdentity(previousTab.workspaceIdentity);
-        }
+        unbindRemoteWorkspacePath(tab.workspacePath);
       }
     }
-
-    const disposedSessionIds = new Set<string>();
-    for (const previousTab of previousWorkspaceTabs) {
-      const sessionId = previousTab.remoteSessionId;
-      if (!sessionId || nextRemoteSessionIds.has(sessionId) || disposedSessionIds.has(sessionId)) {
-        continue;
-      }
-
-      disposedSessionIds.add(sessionId);
-      const workspacePath = previousTab.workspacePath;
-      void (async () => {
-        try {
-          logger.info("[Root] remote workspace tab 已移除，主动释放远程 session", {
-            workspacePath,
-            workspaceIdentity: previousTab.workspaceIdentity,
-            sessionId,
-          });
-          await platform.disposeRemoteSession(sessionId);
-        } catch (error) {
-          logger.warn("[Root] 释放远程 session 失败:", {
-            sessionId,
-            error,
-          });
-        } finally {
-          unregisterRemoteWorkspaceSession(sessionId);
-        }
-      })();
+    for (const sessionId of sessionIds) {
+      void platform
+        .disposeRemoteSession(sessionId)
+        .catch((error) => {
+          logger.warn("[Root] 释放远程 session 失败:", { sessionId, error });
+        })
+        .finally(() => unregisterRemoteWorkspaceSession(sessionId));
     }
-
-    previousWorkspaceTabsRef.current = nextWorkspaceTabs;
+    previousWorkspaceTabsRef.current = next;
   }, [onRemoteWorkspaceTabsClosed, platform, tabs]);
 
   useEffect(() => {

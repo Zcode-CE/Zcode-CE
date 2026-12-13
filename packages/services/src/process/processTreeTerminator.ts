@@ -1,4 +1,3 @@
-/* eslint-disable max-lines -- Windows 进程树清理需要集中维护跨阶段的安全边界与 deadline。 */
 import type { ChildProcess } from "node:child_process";
 import {
   captureProcessGroupSnapshot,
@@ -6,7 +5,6 @@ import {
 } from "#src/process/processTreeSnapshot.js";
 import {
   captureExitedRootDescendantsSnapshotAsync,
-  captureProcessTreeSnapshotAsync,
   verifyWindowsProcessIdentityAsync,
 } from "#src/process/processTreeSnapshotAsync.js";
 import {
@@ -78,16 +76,6 @@ function debug(options: ProcessTreeTerminatorOptions, message: string, ...args: 
   options.log?.debug?.(options.traceId, message, ...args);
 }
 
-function getErrorCode(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error
-    ? String((error as { code?: unknown }).code)
-    : undefined;
-}
-
-function isMissingProcessError(error: unknown): boolean {
-  return getErrorCode(error) === "ESRCH";
-}
-
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -109,7 +97,7 @@ function scheduleForceCleanup(
   return timer;
 }
 
-function killPid(
+function signalPosix(
   pid: number,
   signal: NodeJS.Signals,
   options: ProcessTreeTerminatorOptions,
@@ -118,24 +106,9 @@ function killPid(
     process.kill(pid, signal);
     return true;
   } catch (error) {
-    if (!isMissingProcessError(error)) {
-      warn(options, `发送 runtime 进程终止信号失败 pid=${pid} signal=${signal}:`, error);
-    }
-    return false;
-  }
-}
-
-function killPosixProcessGroup(
-  pid: number,
-  signal: NodeJS.Signals,
-  options: ProcessTreeTerminatorOptions,
-): boolean {
-  try {
-    process.kill(-pid, signal);
-    return true;
-  } catch (error) {
-    if (!isMissingProcessError(error)) {
-      warn(options, `发送 runtime 进程组终止信号失败 pgid=${pid} signal=${signal}:`, error);
+    if (!(error && typeof error === "object" && "code" in error && error.code === "ESRCH")) {
+      const target = pid < 0 ? `进程组终止信号失败 pgid=${-pid}` : `进程终止信号失败 pid=${pid}`;
+      warn(options, `发送 runtime ${target} signal=${signal}:`, error);
     }
     return false;
   }
@@ -178,46 +151,33 @@ async function runWindowsTaskkill(
 
 async function forceTerminateWindowsProcessTree(
   child: ChildProcess,
-  knownIdentities: readonly ProcessIdentity[],
-  options: ProcessTreeTerminatorOptions,
-  verifiedOwnership?: ProcessTreeOwnershipResolution,
-  deadlineSnapshotOnly = false,
-  deadlineVerifiedIdentities: readonly ProcessIdentity[] = [],
+  { childStillOwned, currentIdentities }: ProcessTreeOwnershipResolution,
+  verified: readonly ProcessIdentity[],
+  options: InternalProcessTreeTerminatorOptions,
 ): Promise<ForceCleanupResult> {
-  const { childStillOwned, currentIdentities } =
-    verifiedOwnership ??
-    (await resolveCurrentOwnedIdentitiesAsync(child, knownIdentities, options, false));
-  // 旧快照和滞后的 Node exitCode 都不能证明 deadline 时 PID 仍属于原进程树。
-  // deadline 路径只允许强杀预留窗口内重新核对过 CreationDate 的 root/后代；查询失败的
-  // 旧身份继续交给 waiter 报告残留，但绝不作为 /F 目标，避免 PID 复用误杀。
-  const targets = new Set(
-    deadlineSnapshotOnly
-      ? deadlineVerifiedIdentities.map((identity) => identity.pid)
-      : currentIdentities.map((identity) => identity.pid),
-  );
-  const unverifiedRootOnly = (options as InternalProcessTreeTerminatorOptions).unverifiedRootOnly;
-  if (childStillOwned && child.pid != null && !unverifiedRootOnly && !deadlineSnapshotOnly) {
-    targets.add(child.pid);
-  }
-  // 定向 CIM 复核超时不应让仍由 ChildProcess 句柄持有的 root 永久残留。
-  // 句柄确认 root 仍存活后，taskkill /T 只针对该 root，不会按失效快照认领新 PID。
-  if (
-    deadlineSnapshotOnly &&
-    !unverifiedRootOnly &&
-    child.pid != null &&
-    typeof child.kill === "function" &&
-    child.exitCode === null &&
-    child.signalCode === null &&
-    isPidAlive(child.pid)
-  ) {
-    targets.add(child.pid);
-  }
+  // 旧快照只用于向 waiter 报告残留；强杀目标必须在本轮复核通过，或仍由活的子进程句柄持有。
+  const targets = new Set(verified.map((identity) => identity.pid));
+  if (childHandleOwnsLiveRoot(child, options)) targets.add(child.pid!);
   await Promise.all([...targets].map((targetPid) => runWindowsTaskkill(targetPid, true, options)));
   const hasVerifiedRoot = currentIdentities.some((identity) => identity.pid === child.pid);
   return {
     identities: currentIdentities,
     ...(childStillOwned && !hasVerifiedRoot ? { unverifiedRootPid: child.pid } : {}),
   };
+}
+
+function childHandleOwnsLiveRoot(
+  child: ChildProcess,
+  options: InternalProcessTreeTerminatorOptions,
+) {
+  return (
+    !options.unverifiedRootOnly &&
+    child.pid != null &&
+    typeof child.kill === "function" &&
+    child.exitCode === null &&
+    child.signalCode === null &&
+    isPidAlive(child.pid)
+  );
 }
 
 function terminateWindowsProcessTreeWithOwnership(
@@ -228,28 +188,18 @@ function terminateWindowsProcessTreeWithOwnership(
 ): void {
   const pid = child.pid!;
   const internalOptions = options as InternalProcessTreeTerminatorOptions;
-  const childHandleOwnsLiveRoot =
-    !internalOptions.unverifiedRootOnly &&
-    typeof child.kill === "function" &&
-    child.exitCode === null &&
-    child.signalCode === null &&
-    isPidAlive(pid);
   const gracefulTargets =
     ownership.childStillOwned && !internalOptions.unverifiedRootOnly
       ? [pid]
       : ownership.currentIdentities.map((identity) => identity.pid);
-  // CIM 查询在系统高负载下可能超过一次 cleanup deadline，但仍存活的
-  // ChildProcess 句柄可以证明 root 属于当前 Host。此时允许用 root /T 作为安全兜底，
-  // 只扩大到该句柄对应的活进程，不沿裸 PID 重新发现或认领进程树。
-  if (gracefulTargets.length === 0 && childHandleOwnsLiveRoot) gracefulTargets.push(pid);
+  if (gracefulTargets.length === 0 && childHandleOwnsLiveRoot(child, internalOptions)) {
+    gracefulTargets.push(pid);
+  }
   const gracefulFlight = Promise.all(
     [...new Set(gracefulTargets)].map((targetPid) => runWindowsTaskkill(targetPid, false, options)),
   ).then(() => undefined);
-  // 等待式清理过去把 graceful taskkill fire-and-forget 后只等 force 窗口，
-  // taskkill callback/ChildProcess exit 稍晚到达时会把正常退出误报为 remaining PID。
-  // 非等待式调用仍不 await；等待式 waiter 通过回调把同一 flight 纳入完成屏障。
+  // 等待式关闭须等这批 taskkill 完成，不能只等强制清理的定时器。
   internalOptions.onGracefulCleanupScheduled?.(gracefulFlight);
-  void gracefulFlight;
   const forceDelayMs = Math.max(
     (options.forceAfterMs ?? DEFAULT_FORCE_AFTER_MS) - (Date.now() - startedAtMs),
     0,
@@ -264,10 +214,7 @@ function terminateWindowsProcessTreeWithOwnership(
       // 非等待式关闭不会注入观察回调；强制回收必须先独立执行，
       // 不能作为 optional call 的参数，否则回调缺失时参数也不会求值。
       void (async () => {
-        // 只定向复核并强杀 root 是不够的：当 graceful /T 失败或后代已经
-        // reparent 时，已知 MCP/runtime 后代永远没有 force flight。这里在 force 前预留的
-        // 同一份预算内并发复核所有已知身份，不增加总 deadline；每个 PID 只有 CreationDate
-        // 本次仍匹配才进入 /F，查询失败继续 fail-closed。
+        // 已脱离进程树的子进程也要逐个按 CreationDate 复核，所有查询共用同一截止时间。
         const deadlineVerifiedIdentities = canRecheckIdentitiesWithinDeadline
           ? (
               await Promise.all(
@@ -283,13 +230,11 @@ function terminateWindowsProcessTreeWithOwnership(
               )
             ).filter((identity): identity is ProcessIdentity => identity !== undefined)
           : [];
-        return await forceTerminateWindowsProcessTree(
+        return forceTerminateWindowsProcessTree(
           child,
-          ownership.knownIdentities,
-          options,
           ownership,
-          true,
           deadlineVerifiedIdentities,
+          internalOptions,
         );
       })().then((result) => internalOptions.onForceCleanup?.(result));
     },
@@ -340,20 +285,15 @@ function forceTerminatePosixProcessTree(
   const canSignalOwnedGroup =
     childStillOwned || currentIdentities.some((identity) => identity.processGroupId === pid);
   if (canSignalOwnedGroup) {
-    killPosixProcessGroup(pid, POSIX_FORCE_SIGNAL, options);
+    signalPosix(-pid, POSIX_FORCE_SIGNAL, options);
   }
   for (const identity of currentIdentities.toReversed()) {
     if (identity.pid !== pid) {
-      killPid(identity.pid, POSIX_FORCE_SIGNAL, options);
-    }
-  }
-  if (!canSignalOwnedGroup) {
-    const rootIdentity = currentIdentities.find((identity) => identity.pid === pid);
-    if (rootIdentity) {
-      killPid(rootIdentity.pid, POSIX_FORCE_SIGNAL, options);
+      signalPosix(identity.pid, POSIX_FORCE_SIGNAL, options);
     }
   }
   const hasVerifiedRoot = currentIdentities.some((identity) => identity.pid === pid);
+  if (!canSignalOwnedGroup && hasVerifiedRoot) signalPosix(pid, POSIX_FORCE_SIGNAL, options);
   return {
     identities: currentIdentities,
     ...(childStillOwned && !hasVerifiedRoot ? { unverifiedRootPid: pid } : {}),
@@ -373,18 +313,18 @@ function terminatePosixProcessTree(
     ownership.childStillOwned ||
     ownership.currentIdentities.some((identity) => identity.processGroupId === pid);
   const signaledProcessGroup = canSignalOwnedGroup
-    ? killPosixProcessGroup(pid, POSIX_TERMINATION_SIGNAL, options)
+    ? signalPosix(-pid, POSIX_TERMINATION_SIGNAL, options)
     : false;
 
   // detached runtime/MCP 后代不在 root 进程组内；只对创建标识仍匹配的
   // 生前快照成员发信号，避免延迟回收把复用后的同 PID 进程当成旧后代误杀。
   for (const identity of ownership.currentIdentities) {
     if (identity.pid !== pid) {
-      killPid(identity.pid, POSIX_TERMINATION_SIGNAL, options);
+      signalPosix(identity.pid, POSIX_TERMINATION_SIGNAL, options);
     }
   }
   if (!signaledProcessGroup && ownership.childStillOwned) {
-    killPid(pid, POSIX_TERMINATION_SIGNAL, options);
+    signalPosix(pid, POSIX_TERMINATION_SIGNAL, options);
   }
 
   const forceTimer = scheduleForceCleanup(

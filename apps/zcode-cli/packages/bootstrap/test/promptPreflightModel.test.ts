@@ -55,6 +55,20 @@ test("可用模型与 execution Selection 都放行", async () => {
   );
 });
 
+test("独立 requireQueue 不得借 execution 标记绕过常驻目录检查", async () => {
+  await assert.rejects(
+    preflightPromptTurn(
+      host,
+      makeRecord(),
+      params(
+        { providerId: "p", modelId: "missing" },
+        { modelExecution: { selectionScope: "execution" }, requireQueue: true },
+      ),
+    ),
+    { reasonCode: "modelUnavailable" },
+  );
+});
+
 test("过期 restoreWarning 在模型目录恢复后清除", async () => {
   const record = makeRecord({
     restoreWarning: { type: "modelUnavailable", message: "stale" },

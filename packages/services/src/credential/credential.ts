@@ -1,4 +1,8 @@
-import type { CredentialFileGuard } from "@zcode/shared/credential-security";
+import type {
+  CredentialFileGuard,
+  UnreadableCredential,
+  UpdateCredentialValuesOptions,
+} from "@zcode/shared/credential-security";
 import { ServiceChannels } from "@zcode/shared";
 import { createServiceDescriptor } from "../descriptors.js";
 
@@ -35,12 +39,7 @@ export interface CredentialMutationEvent {
   keys: readonly string[];
 }
 
-export interface UpdateManyOptions {
-  /** 整组 CAS 期望值（明文；null = 必须不存在）。 */
-  expected?: Readonly<Record<string, string | null>>;
-  /** 锁内复核调用方前提（如 session revision 未变）；抛错即放弃提交且不写盘。 */
-  assertCurrent?: () => void;
-}
+export type UpdateManyOptions = UpdateCredentialValuesOptions;
 
 export interface DeleteUnreadableOptions {
   expected?: Readonly<Record<string, string | null>>;
@@ -58,7 +57,10 @@ export interface DeleteUnreadableOptions {
  */
 export interface LocalCredentialService extends ICredentialService {
   /** 一次读多键（普通读取不取写锁，由读取前后代次校验拒绝旧结果）；null 只表示键不存在。 */
-  loadMany(keys: readonly string[]): Promise<Record<string, string | null>>;
+  loadMany(
+    keys: readonly string[],
+    unreadable?: Map<string, UnreadableCredential>,
+  ): Promise<Record<string, string | null>>;
   /**
    * 整组条件写：expected 全部相等才应用 changes（null = 删除）。
    * 返回 false = CAS 失败且未写盘（正常竞态，不抛错）；true = 已提交。

@@ -14,6 +14,7 @@ import {
   ZCODE_BUILTIN_PROVIDER_CONFIG_FILE_ENV,
 } from "@zcode/provider-node";
 import type { ProviderFamilyDomain } from "@zcode/shared";
+import type { UnreadableCredential } from "@zcode/shared/credential-security";
 
 interface StandaloneCodingPlanProvider {
   readonly family: ProviderFamilyDomain;
@@ -114,7 +115,9 @@ export async function readStandaloneAccountProviderConfigSnapshot(
   const identityKeys = configuredProviders.map(({ providerId }) =>
     standaloneAccountIdentityCredentialKey(providerId),
   );
-  const identities = await credentialStore.loadMany(identityKeys);
+  // 账号组彼此独立，一个坏 identity 或 API key 不能阻断其他可用连接。这里仅投影，不修复。
+  const unreadable = new Map<string, UnreadableCredential>();
+  const identities = await credentialStore.loadMany(identityKeys, unreadable);
   const candidates = configuredProviders.flatMap(({ family, providerId }) => {
     const accountIdentity = identities[standaloneAccountIdentityCredentialKey(providerId)]?.trim();
     if (!accountIdentity) return [];
@@ -126,10 +129,12 @@ export async function readStandaloneAccountProviderConfigSnapshot(
   });
   const apiKeyByCredentialKey = await credentialStore.loadMany(
     candidates.map(({ credentialKey }) => credentialKey),
+    unreadable,
   );
   const candidateByProviderId = new Map(
     candidates.map((candidate) => [candidate.providerId, candidate]),
   );
+  let hasConnection = false;
   const providers = new ProviderConfigMap(
     configuredProviders.map(({ family, providerId }) => {
       const candidate = candidateByProviderId.get(providerId);
@@ -144,6 +149,7 @@ export async function readStandaloneAccountProviderConfigSnapshot(
           }),
         ] as const;
       }
+      hasConnection = true;
       return [
         providerId,
         new ProviderConfig({
@@ -152,6 +158,10 @@ export async function readStandaloneAccountProviderConfigSnapshot(
       ] as const;
     }),
   );
+  if (!hasConnection) {
+    const failure = unreadable.values().next().value;
+    if (failure) throw failure.toError();
+  }
   return createAccountProviderConfigSnapshot(catalog.zcodeBuiltinRevision, providers);
 }
 

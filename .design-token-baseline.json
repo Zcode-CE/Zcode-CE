@@ -1,5 +1,5 @@
 {
-  "total": 62,
+  "total": 61,
   "files": {
     "packages/ui/src/ChatErrorBanner.tsx": {
       "size": 0,
@@ -30,10 +30,6 @@
       "color": 1
     },
     "packages/ui/src/gen-ui/components/GenUiCard.tsx": {
-      "size": 0,
-      "color": 1
-    },
-    "packages/ui/src/highspeed/HighspeedShareNoticeCard.tsx": {
       "size": 0,
       "color": 1
     },

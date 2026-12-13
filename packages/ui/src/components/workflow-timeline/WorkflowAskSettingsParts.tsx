@@ -1,5 +1,6 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 // ============================================================
-// 确认窗两句设置的零件（docs/dynamic-workflow/presentation.md「The confirmation window」）
+// 确认窗两句设置的零件
 // ============================================================
 // 从 WorkflowAskSettingsLines.tsx 拆出（max-lines 门）：两句共用的类名与「· 原为 X ↺」尾巴、上界那一句、
 // 以及块缺席（旧 agent）时的纯文本条件行。状态都在 WorkflowAskSettings 里，这里的组件只收烹熟的值。

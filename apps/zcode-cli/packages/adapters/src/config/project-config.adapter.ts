@@ -20,6 +20,8 @@ export interface ProjectConfigFile {
 }
 
 export interface ProjectConfigDiscovery {
+  /** 含解析失败的配置；技能刷新不能把损坏的项目文件当作没有限制。 */
+  discoveredPaths: string[];
   files: ProjectConfigFile[];
   diagnostics: LoadedConfig["diagnostics"];
   hookCandidates: WorkspaceHookSourceInput[];
@@ -120,6 +122,7 @@ export function summarizeProjectConfigs(files: ProjectConfigFile[]): ProjectConf
   }
 
   return {
+    discoveredPaths: files.map((file) => file.path),
     diagnostics: files.flatMap((file) => file.diagnostics),
     files: loadedFiles,
     hookCandidates: loadedFiles.flatMap((file) => (file.hookCandidate ? [file.hookCandidate] : [])),

@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 // ============================================================
 // 「配置」弹层的两个字段
 // ============================================================
@@ -139,8 +140,7 @@ export function WorkflowRunSettingsModelField({
 }
 
 /**
- * 「最大并发数」步进器：减、等宽数字、加，从 1 起、没有上限——默认并发 D 是起点不是天花板
- * （docs/dynamic-workflow/presentation.md「The settings popover」）。提示写「默认 N」，停在 D 上即
+ * 「最大并发数」步进器：减、等宽数字、加，从 1 起、没有上限——默认并发 D 是起点不是天花板。提示写「默认 N」，停在 D 上即
  * 「本 run 没有自己的界」，提示改写成「= 默认」。D 未知（老 CLI）时没有提示，数字照样可以直接敲。
  */
 export function WorkflowRunSettingsBoundField({

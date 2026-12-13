@@ -287,12 +287,17 @@ export async function runGenerateText(input: {
       }
       const completedAt = Date.now();
 
+      // 结构化输出的 text 是序列化结果，不对应模型块，不编号。
+      const textBlocks = input.request.responseJsonSchema
+        ? undefined
+        : orderGeneratedContent(result, { text, reasoning, toolCalls, toolResults });
       recordGenerateTextDebug({
         modelIoFullRetentionEnabled: input.modelIoFullRetentionEnabled,
         attempt,
         debugDir: input.debugDir,
         isDev,
         normalizedToolCalls: toolCalls,
+        normalizedToolResults: toolResults,
         options,
         recordModelIO,
         request: attemptRequest,
@@ -329,10 +334,6 @@ export async function runGenerateText(input: {
         statusPublishOptions(input, admission),
       );
 
-      // 结构化输出的 text 是序列化结果，不对应模型块，不编号。
-      const textBlocks = input.request.responseJsonSchema
-        ? undefined
-        : orderGeneratedContent(result, { text, reasoning, toolCalls });
       return {
         text,
         ...(textBlocks ? { textBlocks } : {}),

@@ -30,12 +30,7 @@ interface NativeKeyringModule {
   ) => NativeKeyringEntry;
 }
 
-/**
- * 惰性加载原生钥匙串模块。它目前不是声明的依赖（平台变体、asarUnpack 与打包期
- * fail-closed 校验必须与桌面打包同批落地），所以必须容忍模块不存在：import 失败归到
- * `load` 阶段，由上层决定回退到私有文件还是报错。用变量做说明符是有意的 ——
- * 让打包器不要静态解析这个可选模块。
- */
+/** 桌面包携带目标平台变体，无头包不带。动态加载让缺模块走受控的 `load` 诊断。 */
 async function importNativeKeyring(): Promise<NativeKeyringModule> {
   const loaded = (await import(KEYRING_MODULE_ID)) as unknown;
   return loaded as NativeKeyringModule;

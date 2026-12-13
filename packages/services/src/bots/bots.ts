@@ -12,7 +12,6 @@ import type {
   BotServiceStatus,
   BotWorkspaceRef,
   BotsConfigFile,
-  ZCodeAutomationBotDeliveryTarget,
 } from "@zcode/shared";
 import type { ZCodeAgentAppRuntimePreferences } from "../zcode-agent/zcodeAgent.js";
 
@@ -48,15 +47,6 @@ export interface BotUserConfigOptionsParams {
   workspacePath: string;
   workspaceIdentity?: string;
   provider: ZCodeProvider;
-}
-
-export interface BotAutomationRunWatchParams {
-  /** 与该次 sendPrompt.traceId 一致，避免排队期间污染其他轮次。 */
-  runId?: string;
-  target: ZCodeAutomationBotDeliveryTarget;
-  taskId: string;
-  workspacePath: string;
-  workspaceIdentity?: string;
 }
 
 export interface BotWeixinRegistrationBeginResult {
@@ -200,10 +190,7 @@ export interface IBotsService {
   }): Promise<import("@zcode/shared").BotGroupDelivery>;
   retryPrivateDelivery?(params: { botId: string; deliveryId: string }): Promise<void>;
   getBotStates(): Promise<BotContextState[]>;
-  getBotStates(): Promise<BotContextState[]>;
   resetBotState(contextKey: string): Promise<void>;
-  /** 在 automation prompt 派发前订阅终态，并把结果回推到创建它的 Bot 会话。 */
-  watchAutomationRun(params: BotAutomationRunWatchParams): Promise<void>;
   handleInboundMessage(message: BotInboundMessage): Promise<BotOutboundMessage[]>;
   handleProviderCallback(provider: BotProvider, payload: unknown): Promise<BotOutboundMessage[]>;
   handleProviderCallbackResponse(

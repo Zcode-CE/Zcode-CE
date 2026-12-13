@@ -77,13 +77,16 @@ export namespace Event {
   export function once<T>(event: Event<T>): Event<T> {
     return (listener) => {
       let fired = false;
-      const disposable = event((e) => {
+      // 上游可在注册返回之前同步发出多帧，此时句柄尚未赋值，先挡住后续帧再补退订。
+      let disposable: IDisposable | undefined;
+      disposable = event((e) => {
         if (!fired) {
           fired = true;
-          disposable.dispose();
+          disposable?.dispose();
           listener(e);
         }
       });
+      if (fired) disposable.dispose();
       return disposable;
     };
   }
@@ -113,15 +116,14 @@ export namespace Event {
  * Emitter<T> 是事件的发射器。
  *
  * 关键设计：
- * - onWillAddFirstListener: 第一个订阅者到来时触发（懒初始化资源）
+ * - onWillAddFirstListener: 首个监听者入集合后触发，允许上游同步发送首帧
  * - onDidRemoveLastListener: 最后一个订阅者离开时触发（释放资源）
  *
- * 这个"懒订阅"机制在 IPC 框架中至关重要——
- * ChannelClient 的 requestEvent 正是利用它来实现
- * "有人监听才发送 EventListen 请求，无人监听就发 EventDispose"。
+ * dispose() 清空监听者，不代替资源所有者执行末次退订。
  */
 export class Emitter<T> implements IDisposable {
   private listeners = new Set<(e: T) => void>();
+  private snapshot?: readonly ((e: T) => void)[];
   private disposed = false;
   private options?: EmitterOptions;
 
@@ -137,13 +139,22 @@ export class Emitter<T> implements IDisposable {
 
       const isFirst = this.listeners.size === 0;
       this.listeners.add(listener);
+      this.snapshot = undefined;
 
       if (isFirst) {
-        this.options?.onWillAddFirstListener?.();
+        try {
+          this.options?.onWillAddFirstListener?.();
+        } catch (error) {
+          // 注册失败时调用者拿不到退订句柄，必须回滚，下一次才能再次启动上游。
+          this.listeners.delete(listener);
+          this.snapshot = undefined;
+          throw error;
+        }
       }
 
       return toDisposable(() => {
-        this.listeners.delete(listener);
+        if (!this.listeners.delete(listener)) return;
+        this.snapshot = undefined;
         if (this.listeners.size === 0) {
           this.options?.onDidRemoveLastListener?.();
         }
@@ -152,10 +163,10 @@ export class Emitter<T> implements IDisposable {
   }
 
   fire(event: T): void {
-    if (this.disposed) {
-      return;
-    }
-    for (const listener of [...this.listeners]) {
+    if (!this.listeners.size) return;
+    // 回调可能增删监听；同帧仍按开始时的集合分发，集合不变时复用快照。
+    const listeners = (this.snapshot ??= Array.from(this.listeners));
+    for (const listener of listeners) {
       listener(event);
     }
   }
@@ -163,6 +174,7 @@ export class Emitter<T> implements IDisposable {
   dispose(): void {
     this.disposed = true;
     this.listeners.clear();
+    this.snapshot = undefined;
   }
 }
 
@@ -172,23 +184,48 @@ interface EmitterOptions {
 }
 
 /**
- * Relay 是一个"事件中继器"，可以动态切换输入源。
- * 用于 getDelayedChannel 中：先创建 Relay，等 channel promise resolve 后切换 input。
+ * Relay 按需共享一个上游订阅。可先提供输入，也可等延迟通道就绪后再接入。
  */
 export class Relay<T> implements IDisposable {
-  private emitter = new Emitter<T>();
-  private inputDisposable: IDisposable = { dispose() {} };
+  private source: Event<T> = Event.None;
+  private subscription?: IDisposable;
+  private generation = 0;
+  private readonly emitter = new Emitter<T>({
+    onWillAddFirstListener: () => this.connect(),
+    onDidRemoveLastListener: () => this.disconnect(),
+  });
 
   readonly event = this.emitter.event;
 
   set input(event: Event<T>) {
-    this.inputDisposable.dispose();
-    this.inputDisposable = event((e) => this.emitter.fire(e));
+    this.source = event;
+    if (this.subscription) {
+      this.disconnect();
+      this.connect();
+    }
+  }
+
+  private connect(): void {
+    // 首监听者已经登记，直接转发同步首帧；旧轮次即便迟到也不能进入新订阅。
+    const generation = ++this.generation;
+    const subscription = this.source((value) => {
+      if (generation === this.generation) this.emitter.fire(value);
+    });
+    if (generation === this.generation) this.subscription = subscription;
+    else subscription.dispose();
+  }
+
+  private disconnect(): void {
+    this.generation++;
+    const subscription = this.subscription;
+    this.subscription = undefined;
+    subscription?.dispose();
   }
 
   dispose(): void {
-    this.inputDisposable.dispose();
     this.emitter.dispose();
+    this.disconnect();
+    this.source = Event.None;
   }
 }
 

@@ -20,7 +20,7 @@ import { parseCommandEnvelope } from "@zcode/shared/zcode-protocol-v4";
  * 运行：cd packages/shared && node --import tsx --test test/protocolV4BotDeliveryTarget.test.ts
  */
 
-/** 一条合法回推地址：定时任务完成后 Bot 回推用的稳定会话地址。 */
+/** 旧版发送端可能带的地址，解析通过不代表允许投递。 */
 const DELIVERY_TARGET = {
   provider: "feishu",
   botId: "bot-1",
@@ -40,7 +40,7 @@ function sendTextEnvelope(payload: Record<string, unknown>) {
   };
 }
 
-test("① 事实：带 botDeliveryTarget 的 sendText 载荷被接受，且该值活着穿过 admission", () => {
+test("① 兼容：旧版 sendText 的 botDeliveryTarget 仍可解析", () => {
   const parsed = parseCommandEnvelope(
     sendTextEnvelope({ text: "hi", botDeliveryTarget: DELIVERY_TARGET }),
   );
@@ -104,7 +104,7 @@ test("④ 事实：该键的取值域仍然硬拒 —— 不是 passthrough 的�
 
 test("⑤ 事实：该键与既有的 automationId 共存，且不触发互斥校验", () => {
   // superRefine 只对 automationId/offPeakTaskId、offPeakRunType、modelExecution 三组互斥，
-  // botDeliveryTarget 不属于任何一组 —— 定时任务会话会同时带 automationId 与回推地址。
+  // 旧载荷允许 automationId 与地址共存，实际轮次归属只能看 automationId。
   const parsed = parseCommandEnvelope(
     sendTextEnvelope({
       text: "hi",

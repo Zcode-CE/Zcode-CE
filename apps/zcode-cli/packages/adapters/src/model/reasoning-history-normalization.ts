@@ -1,10 +1,11 @@
-import type {
-  ModelInputMessage,
-  ModelMessageContent,
-  ModelMessageContentBlock,
-  ModelReasoningContentBlock,
-  ModelId,
-  ModelProviderId,
+import {
+  sortByCompleteIndex,
+  type ModelInputMessage,
+  type ModelMessageContent,
+  type ModelMessageContentBlock,
+  type ModelReasoningContentBlock,
+  type ModelId,
+  type ModelProviderId,
 } from "@zcode/contracts";
 import { BUILTIN_MODEL_PROVIDER_IDS } from "@zcode/shared";
 import { getStatusCode, unwrapRetryError } from "./failure-inspection.js";
@@ -155,17 +156,21 @@ function removeTrailingReasoning(messages: ModelInputMessage[]): ModelInputMessa
   const last = messages.at(-1);
   if (last?.role !== "assistant" || !Array.isArray(last.content)) return messages;
 
-  let end = last.content.length;
-  while (end > 0 && last.content[end - 1]?.type === "reasoning") {
+  // 预填消息的文字和思考可能分组存放。按数组尾裁剪会误删前缀签名、留下真正的尾部思考。
+  if (hasToolCalls(last) || !last.content.some((block) => block.type === "reasoning")) {
+    return messages;
+  }
+  const content =
+    sortByCompleteIndex(last.content, (block) => ("blockIndex" in block ? block.blockIndex : undefined)) ??
+    last.content;
+  let end = content.length;
+  while (end > 0 && content[end - 1]?.type === "reasoning") {
     end -= 1;
   }
-  if (end === last.content.length) return messages;
+  if (end === content.length) return messages;
 
   const result = messages.slice();
-  result[result.length - 1] = {
-    ...last,
-    content: last.content.slice(0, end),
-  };
+  result[result.length - 1] = { ...last, content: content.slice(0, end) };
   return result;
 }
 

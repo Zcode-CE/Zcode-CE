@@ -15,6 +15,7 @@ import { createConfig } from "@zcode/adapters/config";
 import { createNodeHttpClientAdapter } from "@zcode/adapters/http";
 import type { EnvRecord } from "@zcode/adapters/model";
 import { buildZCodeEndpointUrls, resolveRuntimeZCodeEndpointOrigin } from "@zcode/shared";
+import { isCredentialStorageUnavailableError } from "@zcode/shared/credential-security";
 import {
   NodeModelSelectionConfigRepository,
   NodePersonalProviderConfigRepository,
@@ -35,6 +36,9 @@ import {
   captureStandaloneAccountSnapshot,
   commitLoginSessionChange,
   commitStandaloneAccountCredentials,
+  createLoginSessionRevision,
+  serializeLoginUserInfo,
+  supersededLoginError,
   type LoginProviderId,
 } from "./auth-login-credentials.js";
 import { throwIfAborted, waitWithAbort } from "./auth-login-abort.js";
@@ -42,11 +46,10 @@ import { ZCodeCliLoginError } from "./auth-login-error.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { pollUntilReady } from "./auth-login-polling.js";
 
-// 错误类型单独成模块（账号组自愈也要构造它），对外仍从本入口导出。
+// 登录与账号组快照共用错误契约，对外仍从本入口导出。
 export { ZCodeCliLoginError };
 
-// 登出与登录的键集合同源、语义相反（登出不比较期望值），拆到单独模块后仍从本入口导出，
-// 调用方（CLI / TUI）不感知文件拆分。
+// 登出与登录共用键表和整组 CAS，调用方（CLI / TUI）仍从本入口导入。
 export { logoutZCodeCli } from "./auth-logout.js";
 export type { LogoutZCodeCliOptions, LogoutZCodeCliResult } from "./auth-logout.js";
 
@@ -132,7 +135,7 @@ export async function loginZCodeCli(
     const credentialStore = options.credentialStore ?? createSharedZCodeCredentialStore({ env });
     // 快照必须在发起登录时读：待授权期间另一进程可能已经完成登录，只有这份快照能让提交
     // 识别出「本轮结果已陈旧」并整组丢弃，而不是用旧响应覆盖新会话。
-    const loginSnapshot = await captureLoginSessionSnapshot(credentialStore);
+    const loginSnapshot = await captureLoginSessionSnapshot(credentialStore, signal);
     const oauthClient = createOAuthClient(options, env);
     const initData = await waitWithAbort(oauthClient.init({ pollToken }, { signal }), signal);
     const remainingMs = Math.min(deadlineMs, initData.expires_at * 1_000) - now();
@@ -175,22 +178,33 @@ export async function loginZCodeCli(
     );
     // A cancelled/expired attempt must not persist a late ready response or API key.
     throwIfAborted(signal);
+    const loginRevision = createLoginSessionRevision();
     try {
-      const committed = await commitLoginSessionChange(credentialStore, loginSnapshot, {
-        providerId,
-        accessToken: readyData.accessToken,
-        zcodeJwtToken: readyData.token,
-        userInfoRaw: serializeLoginUserInfo(providerId, readyData.user),
-        // zai 的授权响应不带 refresh token（Host 也只取 bigmodel 下发的那一枚），
-        // 因此 zai 登录不写这个键：落盘字段集合与 Host 侧保持一致。
-        ...(providerId === "bigmodel" && readyData.refreshToken
-          ? { refreshToken: readyData.refreshToken }
-          : {}),
-      });
+      const committed = await commitLoginSessionChange(
+        credentialStore,
+        loginSnapshot,
+        {
+          providerId,
+          accessToken: readyData.accessToken,
+          zcodeJwtToken: readyData.token,
+          userInfoRaw: serializeLoginUserInfo(providerId, readyData.user),
+          // zai 的授权响应不带 refresh token（Host 也只取 bigmodel 下发的那一枚），
+          // 因此 zai 登录不写这个键：落盘字段集合与 Host 侧保持一致。
+          ...(providerId === "bigmodel" && readyData.refreshToken
+            ? { refreshToken: readyData.refreshToken }
+            : {}),
+        },
+        loginRevision,
+      );
       if (!committed) throw supersededLoginError();
     } catch (error) {
       // CAS 失败不是写盘故障，已带「重新登录」的可操作提示，不能被包装成 credential_write_failed。
-      if (error instanceof ZCodeCliLoginError) throw error;
+      if (
+        error === signal.reason ||
+        error instanceof ZCodeCliLoginError ||
+        isCredentialStorageUnavailableError(error)
+      )
+        throw error;
       throw new ZCodeCliLoginError(
         "credential_write_failed",
         "Login succeeded but writing credentials failed.",
@@ -202,6 +216,8 @@ export async function loginZCodeCli(
     try {
       configPatch = await persistStandaloneCodingPlanConnection({
         accountIdentity: readyData.user.user_id,
+        loginRevision,
+        signal,
         apiKey,
         credentialStore,
         env,
@@ -210,7 +226,12 @@ export async function loginZCodeCli(
       });
     } catch (error) {
       // 凭据冲突发生在配置写入之前，已带可操作提示，不能被归因成 config_update_failed。
-      if (error instanceof ZCodeCliLoginError) throw error;
+      if (
+        error === signal.reason ||
+        error instanceof ZCodeCliLoginError ||
+        isCredentialStorageUnavailableError(error)
+      )
+        throw error;
       throw new ZCodeCliLoginError(
         "config_update_failed",
         "Login succeeded but updating ZCode config failed.",
@@ -270,6 +291,8 @@ interface StandaloneCodingPlanPersistenceResult {
 
 async function persistStandaloneCodingPlanConnection(input: {
   readonly accountIdentity: string;
+  readonly loginRevision?: string;
+  readonly signal?: AbortSignal;
   readonly apiKey: string;
   readonly credentialStore: SharedZCodeCredentialStore;
   readonly env: EnvRecord;
@@ -291,11 +314,13 @@ async function persistStandaloneCodingPlanConnection(input: {
   const credentialSnapshot = await captureStandaloneAccountSnapshot(
     input.credentialStore,
     credentialKeys,
+    input.signal,
   );
   const credentialsCommitted = await commitStandaloneAccountCredentials(
     input.credentialStore,
     credentialSnapshot,
     { ...credentialKeys, accountIdentity: input.accountIdentity, apiKey: input.apiKey },
+    input.loginRevision,
   );
   if (!credentialsCommitted) throw supersededLoginError();
   const path =
@@ -319,36 +344,6 @@ async function persistStandaloneCodingPlanConnection(input: {
     mainModel: `${providerId}/${modelId}`,
     path,
   };
-}
-
-/**
- * user_info 的落盘形态按 provider 分开：Host 读 zai 时按后端 data.user 原样解析，
- * 读 bigmodel 时要求归一化的 id/username/displayName。写错一侧不会报错，只会让会话恢复
- * 时「登录过却读不到 profile」，所以两种形态在这里各固定一次。
- */
-function serializeLoginUserInfo(providerId: CodingPlanProviderId, user: CliOAuthUser): string {
-  if (providerId === "zai") {
-    return JSON.stringify(user);
-  }
-  const username = user.name || user.email || user.user_id;
-  return JSON.stringify({
-    id: user.user_id,
-    username,
-    displayName: username,
-    rawProfile: user,
-  });
-}
-
-/**
- * 快照过期 = 期间另一处登录已经提交（常见于 Desktop Host 与 CLI 同时登录）。
- * 结果整组丢弃，绝不用旧响应覆盖新会话；提示必须指向「重新登录」这个可操作动作。
- */
-function supersededLoginError(): ZCodeCliLoginError {
-  return new ZCodeCliLoginError(
-    "credential_conflict",
-    "Another sign-in updated the stored credentials during this login, so this result was discarded. " +
-      "Please retry login.",
-  );
 }
 
 function createOAuthClient(options: LoginZCodeCliOptions, env: EnvRecord): CliOAuthClient {

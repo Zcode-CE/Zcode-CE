@@ -6,7 +6,7 @@ import { MessageCirclePlus } from "lucide-react";
 import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { GroupedTaskRow } from "@/workspace-grouped-tasks/task-row.js";
-import type { TaskGroupMenuItem } from "@/workspace-grouped-tasks/shared.js";
+import type { SelectGroupedTask, TaskGroupMenuItem } from "@/workspace-grouped-tasks/types.js";
 
 export function EmptyGroupDropZone({
   groupId,
@@ -77,7 +77,7 @@ function GroupedTaskItemComponent({
   activeWorkspaceIdentity?: string;
   activeTaskId: string | null;
   workspaceLabel: string;
-  onSelectTask: (workspacePath: string, taskId: string, workspaceIdentity?: string) => void;
+  onSelectTask: SelectGroupedTask;
   onCloseTask: (task: ZCodeTaskMeta) => void;
   onOpenFileTree?: (task: ZCodeTaskMeta) => void;
   onMoveTaskToGroup: (task: ZCodeTaskMeta, groupId: string | null) => void;

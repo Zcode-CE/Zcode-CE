@@ -213,6 +213,8 @@ export const queueItemSchema = conversationInputIntentSchema.extend({
     state: z.enum(["queued", "reserved", "promoting"]),
   }),
   toolDisallowlist: z.array(z.string().min(1)).optional(),
+  /** 自动化以独立输入排队，提升时连同 sourceCommandId 一起恢复。 */
+  automationId: z.string().min(1).optional(),
 });
 export type QueueItem = z.infer<typeof queueItemSchema>;
 

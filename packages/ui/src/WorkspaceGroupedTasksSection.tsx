@@ -11,7 +11,6 @@ import {
 } from "@dnd-kit/core";
 import type {
   CollisionDetection,
-  DragCancelEvent,
   DragEndEvent,
   DragMoveEvent,
   DragOverEvent,
@@ -35,8 +34,6 @@ import { selectWorkspaceZCodeState, useZCodeSessionStore } from "@/store/zcodeSe
 import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
 import { buildWorkspaceServiceLookup } from "@/lib/workspaceServiceResolver.js";
 import { applyTaskQueryCacheMutation } from "@/store/taskQueryCacheStore.js";
-import { useRemotePinnedTaskStore } from "@/store/remotePinnedTaskStore.js";
-import { useRemoteTimelineTaskStore } from "@/store/remoteTimelineTaskStore.js";
 import { bumpTaskListMembershipVersion } from "@/v4/taskListMembershipVersion.js";
 import { GroupItem, GroupedTaskItem } from "@/workspace-grouped-tasks/items.js";
 import { GroupDragOverlay } from "@/workspace-grouped-tasks/group-drag-overlay.js";
@@ -59,7 +56,9 @@ import {
   resolveGroupedDraftTaskPlacementForTask,
   taskKey,
 } from "@/workspace-grouped-tasks/shared.js";
-import type { TaskGroupMenuItem } from "@/workspace-grouped-tasks/shared.js";
+import type { SelectGroupedTask, TaskGroupMenuItem } from "@/workspace-grouped-tasks/types.js";
+import { sameGroupedOrder } from "@/workspace-grouped-tasks/order.js";
+import { Button } from "@/components/ui/button.js";
 import type { WorkbenchSessionDragPayload } from "@/v4/workbenchDragDrop.js";
 import {
   cancelWorkbenchPointerDrag,
@@ -326,16 +325,6 @@ function getGroupedGroupOverTaskPreviewView(
   });
 }
 
-function getGroupedTaskViewSignature(view: ZCodeGroupedTaskView): string {
-  return view.nodes
-    .map((node) =>
-      node.type === "task"
-        ? `t:${taskKey(node.task)}`
-        : `g:${node.group.id}[${node.tasks.map(taskKey).join(",")}]`,
-    )
-    .join("|");
-}
-
 type GroupedTaskLayoutRects = Map<
   string,
   {
@@ -538,7 +527,7 @@ export function WorkspaceGroupedTasksSection({
   activeWorkspacePath: string;
   activeWorkspaceIdentity?: string;
   activeTaskId: string | null;
-  onSelectTask: (workspacePath: string, taskId: string, workspaceIdentity?: string) => void;
+  onSelectTask: SelectGroupedTask;
   onCreateTask: (request?: CreateTaskRequest) => void;
   onOpenFileTree?: (target: {
     workspacePath: string;
@@ -580,7 +569,6 @@ export function WorkspaceGroupedTasksSection({
   const upsertOptimisticTaskListItem = useZCodeSessionStore(
     (state) => state.upsertOptimisticTaskListItem,
   );
-  const setTaskUnreadIndicator = useZCodeSessionStore((state) => state.setTaskUnreadIndicator);
   const groupedDraftTask = useZCodeSessionStore(
     (state) =>
       selectWorkspaceZCodeState(state, activeWorkspacePath, activeWorkspaceIdentity)
@@ -595,6 +583,9 @@ export function WorkspaceGroupedTasksSection({
   const {
     view: authoritativeView,
     setView,
+    source,
+    failed,
+    refresh,
     loading,
     initialized,
     saving,
@@ -607,9 +598,19 @@ export function WorkspaceGroupedTasksSection({
     workspaceTabs,
   });
   const [archivingTaskKeys, setArchivingTaskKeys] = useState<ReadonlySet<string>>(() => new Set());
+  // 拖拽是一次临时预览，不能通过 setView 写成权威树。取消或失败时直接露出最近一次成功读取。
+  const [preview, setPreview] = useState<{
+    origin: ZCodeGroupedTaskView;
+    source: typeof source;
+    view: ZCodeGroupedTaskView;
+  } | null>(null);
+  const projectedView =
+    preview && preview.source === source && sameGroupedOrder(preview.origin, authoritativeView)
+      ? preview.view
+      : authoritativeView;
   const view = useMemo(
-    () => filterGroupedViewByTaskKeys(authoritativeView, archivingTaskKeys),
-    [archivingTaskKeys, authoritativeView],
+    () => filterGroupedViewByTaskKeys(projectedView, archivingTaskKeys),
+    [archivingTaskKeys, projectedView],
   );
 
   useEffect(() => {
@@ -625,13 +626,11 @@ export function WorkspaceGroupedTasksSection({
   }, [archivingTaskKeys.size, authoritativeView]);
   const groupedSectionRootRef = useRef<HTMLDivElement | null>(null);
   // 已经画出过 grouped 列表：之后任何 loading/未初始化帧都不再回到空白门禁。
-  // 挂载时若模块级缓存已种出非空 view，本帧就会画出列表，闩锁直接种 true——把「渲染期置位」
-  // 的窗口收窄到只剩真正的首屏。
   const hasPaintedGroupedListRef = useRef(view.nodes.length > 0);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const groupMenuItemsRef = useRef<TaskGroupMenuItem[]>([]);
   const groupIdsRef = useRef<string[]>([]);
-  const dragOriginViewRef = useRef<ZCodeGroupedTaskView | null>(null);
+  const dragOriginRef = useRef<{ view: ZCodeGroupedTaskView; source: typeof source } | null>(null);
   const dragPreviewViewRef = useRef<ZCodeGroupedTaskView | null>(null);
   const lastDragOverEventRef = useRef<DragOverEvent | null>(null);
   const createDraftContextRef = useRef({
@@ -798,8 +797,8 @@ export function WorkspaceGroupedTasksSection({
     return nextGroupIds;
   }, [view]);
   useEffect(() => {
-    onGroupedTaskGroupIdsChange?.(groupIds);
-  }, [groupIds, onGroupedTaskGroupIdsChange]);
+    if (!loading && !failed) onGroupedTaskGroupIdsChange?.(groupIds);
+  }, [failed, groupIds, loading, onGroupedTaskGroupIdsChange]);
   useEffect(() => {
     const rootElement = groupedSectionRootRef.current;
     if (!rootElement || activeDragTaskKey !== null || activeDragGroupId !== null) {
@@ -956,7 +955,7 @@ export function WorkspaceGroupedTasksSection({
       if (nextView === authoritativeView) {
         return;
       }
-      void applyOrder(nextView).catch(() => {
+      void applyOrder(authoritativeView, nextView).catch(() => {
         toast(intl.formatMessage({ id: "taskGroup.updateFailed" }));
       });
     },
@@ -969,7 +968,7 @@ export function WorkspaceGroupedTasksSection({
       if (nextView === authoritativeView) {
         return;
       }
-      void applyOrder(nextView).catch(() => {
+      void applyOrder(authoritativeView, nextView).catch(() => {
         toast(intl.formatMessage({ id: "taskGroup.updateFailed" }));
       });
     },
@@ -1053,7 +1052,6 @@ export function WorkspaceGroupedTasksSection({
           ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
         })
         .then((meta) => {
-          setTaskUnreadIndicator(task.workspacePath, task.taskId, true, task.workspaceIdentity);
           setView((currentView) => replaceTaskInGroupedView(currentView, meta));
           upsertOptimisticTaskListItem(task.workspacePath, meta, task.workspaceIdentity);
           applyTaskQueryCacheMutation({
@@ -1067,7 +1065,7 @@ export function WorkspaceGroupedTasksSection({
           toast(intl.formatMessage({ id: "taskList.markAsUnreadFailed" }));
         });
     },
-    [intl, setTaskUnreadIndicator, setView, upsertOptimisticTaskListItem, workspaceServiceLookup],
+    [intl, setView, upsertOptimisticTaskListItem, workspaceServiceLookup],
   );
 
   const handleCloseTask = useCallback(
@@ -1098,14 +1096,6 @@ export function WorkspaceGroupedTasksSection({
           // 归档成功后主动换代 membership；渲染层在权威列表确认消失前继续屏蔽该 task。
           bumpTaskListMembershipVersion();
           removeTaskState(task.workspacePath, task.taskId, task.workspaceIdentity);
-          if (task.workspaceIdentity) {
-            useRemoteTimelineTaskStore
-              .getState()
-              .removeTask(task.workspacePath, task.taskId, task.workspaceIdentity);
-            useRemotePinnedTaskStore
-              .getState()
-              .removeTask(task.workspacePath, task.taskId, task.workspaceIdentity);
-          }
           applyTaskQueryCacheMutation({
             previousTask: task,
             nextTask: meta,
@@ -1163,20 +1153,19 @@ export function WorkspaceGroupedTasksSection({
     };
   }, []);
 
-  const setViewWithGroupedTaskAnimation = useCallback(
-    (nextView: ZCodeGroupedTaskView) => {
-      const previousRects = collectGroupedTaskLayoutRects(groupedSectionRootRef.current);
-      setView(nextView);
-      if (layoutAnimationFrameRef.current !== null) {
-        window.cancelAnimationFrame(layoutAnimationFrameRef.current);
-      }
-      layoutAnimationFrameRef.current = window.requestAnimationFrame(() => {
-        layoutAnimationFrameRef.current = null;
-        animateGroupedTaskLayoutFrom(groupedSectionRootRef.current, previousRects);
-      });
-    },
-    [setView],
-  );
+  const setDragPreviewWithAnimation = useCallback((nextView: ZCodeGroupedTaskView) => {
+    const origin = dragOriginRef.current;
+    if (!origin) return;
+    const previousRects = collectGroupedTaskLayoutRects(groupedSectionRootRef.current);
+    setPreview({ origin: origin.view, source: origin.source, view: nextView });
+    if (layoutAnimationFrameRef.current !== null) {
+      window.cancelAnimationFrame(layoutAnimationFrameRef.current);
+    }
+    layoutAnimationFrameRef.current = window.requestAnimationFrame(() => {
+      layoutAnimationFrameRef.current = null;
+      animateGroupedTaskLayoutFrom(groupedSectionRootRef.current, previousRects);
+    });
+  }, []);
 
   useEffect(() => {
     if (!renamingTaskKey) {
@@ -1211,7 +1200,7 @@ export function WorkspaceGroupedTasksSection({
       lastDragOverEventRef.current = null;
       const nextActiveGroupId = getGroupedTaskDragGroupId(event.active.data.current);
       if (nextActiveGroupId) {
-        dragOriginViewRef.current = authoritativeView;
+        dragOriginRef.current = { view: authoritativeView, source };
         dragPreviewViewRef.current = authoritativeView;
         groupDragCollapsedSnapshotRef.current = new Set(collapsedGroupIds);
         setActiveDragGroupId(nextActiveGroupId);
@@ -1246,7 +1235,7 @@ export function WorkspaceGroupedTasksSection({
           sessionId: activeTask.taskId,
         };
       }
-      dragOriginViewRef.current = authoritativeView;
+      dragOriginRef.current = { view: authoritativeView, source };
       dragPreviewViewRef.current = authoritativeView;
       // task overlay 宽度只在 drag start 测一次。
       // 之前依赖 view 的 layout effect 会在每次拖拽 preview 重排后同步 setState，容易和 dnd-kit 测量形成嵌套更新循环。
@@ -1259,7 +1248,14 @@ export function WorkspaceGroupedTasksSection({
       }
       setActiveDragTaskKey(nextActiveTaskKey);
     },
-    [collapsedGroupIds, getTaskRemoteSessionId, onCollapsedGroupIdsChange, authoritativeView, view],
+    [
+      collapsedGroupIds,
+      getTaskRemoteSessionId,
+      onCollapsedGroupIdsChange,
+      authoritativeView,
+      source,
+      view,
+    ],
   );
 
   const applyGroupedTaskDragOverPreview = useCallback(
@@ -1269,7 +1265,8 @@ export function WorkspaceGroupedTasksSection({
       if ((!activeTaskKey && !activeGroupId) || !event.over) {
         return;
       }
-      const currentPreviewView = dragPreviewViewRef.current ?? authoritativeView;
+      const currentPreviewView = dragPreviewViewRef.current;
+      if (!currentPreviewView) return;
       const dragDirection = dragDirectionRef.current;
       const nextView = activeGroupId
         ? getGroupedGroupOverTaskPreviewView(
@@ -1297,16 +1294,11 @@ export function WorkspaceGroupedTasksSection({
             event,
             dragDirection,
           );
-      if (
-        nextView === currentPreviewView ||
-        getGroupedTaskViewSignature(nextView) === getGroupedTaskViewSignature(currentPreviewView)
-      ) {
-        return;
-      }
+      if (sameGroupedOrder(nextView, currentPreviewView)) return;
       dragPreviewViewRef.current = nextView;
-      setViewWithGroupedTaskAnimation(nextView);
+      setDragPreviewWithAnimation(nextView);
     },
-    [authoritativeView, setViewWithGroupedTaskAnimation],
+    [setDragPreviewWithAnimation],
   );
 
   const handleGroupedTaskDragMove = useCallback(
@@ -1350,103 +1342,41 @@ export function WorkspaceGroupedTasksSection({
     dragDirectionRef.current = "after";
     lastDragDeltaYRef.current = 0;
     lastDragOverEventRef.current = null;
-    dragOriginViewRef.current = null;
+    dragOriginRef.current = null;
     dragPreviewViewRef.current = null;
+    setPreview(null);
   }, []);
 
-  const handleGroupedTaskDragCancel = useCallback(
-    (event?: DragCancelEvent) => {
-      const activeGroupId =
-        getGroupedTaskDragGroupId(event?.active.data.current) ?? activeDragGroupId;
-      if (activeGroupId) {
-        restoreGroupDragCollapsedState();
-        resetGroupedTaskDrag();
-        return;
-      }
-      if (dragOriginViewRef.current) {
-        setViewWithGroupedTaskAnimation(dragOriginViewRef.current);
-      }
-      resetGroupedTaskDrag();
-    },
-    [
-      activeDragGroupId,
-      resetGroupedTaskDrag,
-      restoreGroupDragCollapsedState,
-      setViewWithGroupedTaskAnimation,
-    ],
-  );
+  const handleGroupedTaskDragCancel = useCallback(() => {
+    restoreGroupDragCollapsedState();
+    resetGroupedTaskDrag();
+  }, [resetGroupedTaskDrag, restoreGroupDragCollapsedState]);
+
+  useEffect(() => {
+    const origin = dragOriginRef.current;
+    if (origin && (origin.source !== source || !sameGroupedOrder(origin.view, authoritativeView))) {
+      handleGroupedTaskDragCancel();
+    }
+  }, [authoritativeView, handleGroupedTaskDragCancel, source]);
 
   const handleGroupedTaskDragEnd = useCallback(
     (event: DragEndEvent) => {
-      const activeGroupId =
-        getGroupedTaskDragGroupId(event.active.data.current) ?? activeDragGroupId;
-      if (activeGroupId) {
-        const originView = dragOriginViewRef.current;
-        const currentPreviewView = dragPreviewViewRef.current ?? authoritativeView;
-        const nextView = currentPreviewView;
-        restoreGroupDragCollapsedState();
-        resetGroupedTaskDrag();
-        if (
-          !originView ||
-          getGroupedTaskViewSignature(nextView) === getGroupedTaskViewSignature(originView)
-        ) {
-          if (originView) {
-            setViewWithGroupedTaskAnimation(originView);
-          }
-          return;
-        }
-        setViewWithGroupedTaskAnimation(nextView);
-        void applyOrder(nextView).catch(() => {
-          setViewWithGroupedTaskAnimation(originView);
-          toast(intl.formatMessage({ id: "taskGroup.updateFailed" }));
-        });
+      const origin = dragOriginRef.current;
+      const next = dragPreviewViewRef.current;
+      const payload = workbenchDragPayloadRef.current;
+      const position = workbenchPointerPositionTrackerRef.current?.getPosition();
+      const valid =
+        origin && origin.source === source && sameGroupedOrder(origin.view, authoritativeView);
+      const handedOff =
+        valid && payload && position && finishWorkbenchPointerDrag(payload, position.x, position.y);
+      handleGroupedTaskDragCancel();
+      if (!valid || handedOff || !event.over || !next || sameGroupedOrder(origin.view, next))
         return;
-      }
-      const originView = dragOriginViewRef.current;
-      const workbenchPayload = workbenchDragPayloadRef.current;
-      const workbenchDropPosition =
-        workbenchPointerPositionTrackerRef.current?.getPosition() ?? null;
-      if (
-        originView &&
-        workbenchPayload &&
-        workbenchDropPosition &&
-        finishWorkbenchPointerDrag(
-          workbenchPayload,
-          workbenchDropPosition.x,
-          workbenchDropPosition.y,
-        )
-      ) {
-        resetGroupedTaskDrag();
-        setViewWithGroupedTaskAnimation(originView);
-        return;
-      }
-      const currentPreviewView = dragPreviewViewRef.current ?? authoritativeView;
-      const nextView = currentPreviewView;
-      resetGroupedTaskDrag();
-      if (
-        !originView ||
-        getGroupedTaskViewSignature(nextView) === getGroupedTaskViewSignature(originView)
-      ) {
-        if (originView) {
-          setViewWithGroupedTaskAnimation(originView);
-        }
-        return;
-      }
-      setViewWithGroupedTaskAnimation(nextView);
-      void applyOrder(nextView).catch(() => {
-        setViewWithGroupedTaskAnimation(originView);
+      void applyOrder(origin.view, next).catch(() => {
         toast(intl.formatMessage({ id: "taskGroup.updateFailed" }));
       });
     },
-    [
-      activeDragGroupId,
-      applyOrder,
-      authoritativeView,
-      intl,
-      resetGroupedTaskDrag,
-      restoreGroupDragCollapsedState,
-      setViewWithGroupedTaskAnimation,
-    ],
+    [applyOrder, authoritativeView, handleGroupedTaskDragCancel, intl, source],
   );
 
   const activeDragTask = useMemo(
@@ -1727,7 +1657,17 @@ export function WorkspaceGroupedTasksSection({
             isGroupCollapsed={isGroupCollapsed}
             renderNode={renderTopLevelNode}
           />
-          {view.nodes.length === 0 && !groupedDraftTask && !loading ? (
+          {failed ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mx-3"
+              onClick={() => void refresh()}
+            >
+              {intl.formatMessage({ id: "common.retry" })}
+            </Button>
+          ) : view.nodes.length === 0 && !groupedDraftTask && !loading ? (
             <div className="px-3 py-2 text-ui-base text-foreground-subtle">
               {intl.formatMessage({ id: "taskList.noTasks" })}
             </div>

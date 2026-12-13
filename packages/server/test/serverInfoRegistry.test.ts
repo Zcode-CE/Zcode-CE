@@ -91,7 +91,9 @@ test("server-info.workspaces 来自注册表默认视图（含 identity），且
     assert.equal(response.status, 200);
     const info = (await response.json()) as {
       workspaces: Array<{ path: string; label?: string; workspaceIdentity?: string }>;
+      workspaceSource: string;
     };
+    assert.equal(info.workspaceSource, "registry");
     const after = await countChildProcesses();
     if (before !== null && after !== null) {
       assert.equal(after, before, "server-info 列出工作区不得产生任何子进程（§3.1）");
@@ -157,7 +159,11 @@ test("显式传入的 workspaces 仍然优先（server-core 与测试的显式�
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/server-info?token=m13`);
     assert.equal(response.status, 200);
-    const info = (await response.json()) as { workspaces: Array<{ path: string }> };
+    const info = (await response.json()) as {
+      workspaces: Array<{ path: string }>;
+      workspaceSource: string;
+    };
+    assert.equal(info.workspaceSource, "explicit");
     assert.deepEqual(
       info.workspaces.map((workspace) => workspace.path),
       ["/explicit/only"],

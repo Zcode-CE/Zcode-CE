@@ -24,12 +24,28 @@ export function createProtocolBrowserControlBroker(
 ): BrowserControlPort {
   const connectionsBySession = new Map<
     string,
-    Map<string, { browserId: string; browserGeneration: number }>
+    Map<
+      string,
+      {
+        browserId: string;
+        browserGeneration: number;
+        binding: ReturnType<typeof buildBrowserRequestContext>;
+      }
+    >
   >();
 
-  const rememberConnection = (sessionId: string, browserId: string, browserGeneration: number) => {
+  const rememberConnection = (
+    binding: ReturnType<typeof buildBrowserRequestContext>,
+    browserId: string,
+    browserGeneration: number,
+  ) => {
+    const { sessionId } = binding;
     const connections = connectionsBySession.get(sessionId) ?? new Map();
-    connections.set(`${browserId}\u0000${browserGeneration}`, { browserId, browserGeneration });
+    connections.set(`${browserId}\u0000${browserGeneration}`, {
+      browserId,
+      browserGeneration,
+      binding,
+    });
     connectionsBySession.set(sessionId, connections);
   };
 
@@ -40,11 +56,14 @@ export function createProtocolBrowserControlBroker(
   ): Promise<void> => {
     const connections = [...(connectionsBySession.get(sessionId)?.values() ?? [])];
     await Promise.allSettled(
-      connections.map(({ browserId, browserGeneration }) =>
+      connections.map(({ browserId, browserGeneration, binding }) =>
         context.requestClient(
           zcodeProtocolMethods.interactionBrowserExecute,
           {
-            ...buildBrowserRequestContext(context, { sessionId, turnId }),
+            // 关闭时 record 已摘除，不能再按同名 ID 查新实例，必须释放原连接的租约。
+            ...binding,
+            requestId: randomUUID(),
+            turnId,
             browserId,
             browserGeneration,
             command,
@@ -75,12 +94,12 @@ export function createProtocolBrowserControlBroker(
       traceContext,
       signal,
     }) {
-      rememberConnection(sessionId, browserId, browserGeneration);
       const requestContext = buildBrowserRequestContext(context, {
         sessionId,
         turnId,
         traceContext,
       });
+      rememberConnection(requestContext, browserId, browserGeneration);
       const cancelBackendRequest = () => {
         // 只取消 agent 侧 requestClient 会让 host/main 的 CDP 动作继续执行。
         // 这里用同一 backend/generation 发送内部 cancelRequest，main 再按原 requestId 中断 waiter；
@@ -89,7 +108,8 @@ export function createProtocolBrowserControlBroker(
           .requestClient(
             zcodeProtocolMethods.interactionBrowserExecute,
             {
-              ...buildBrowserRequestContext(context, { sessionId, turnId, traceContext }),
+              ...requestContext,
+              requestId: randomUUID(),
               browserId,
               browserGeneration,
               command: { method: "cancelRequest", requestId: requestContext.requestId },

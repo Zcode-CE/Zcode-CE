@@ -1,22 +1,21 @@
 type AppBadgeSetter = (count: number) => void;
 type OverlayIconSetter = (count: number) => void;
 
-export function parseWindowUnreadCount(payload: unknown): number | null {
-  if (typeof payload !== "number" || !Number.isInteger(payload) || payload < 0) {
-    return null;
-  }
-
-  return payload;
+export function parseWindowUnreadTasks(payload: unknown): readonly string[] | null {
+  return Array.isArray(payload) && payload.every((key) => typeof key === "string" && key.length > 0)
+    ? payload
+    : null;
 }
 
-export function sumWindowUnreadCounts(windowUnreadCountMap: ReadonlyMap<number, number>): number {
-  let totalUnreadCount = 0;
-
-  for (const unreadCount of windowUnreadCountMap.values()) {
-    totalUnreadCount += unreadCount;
+export function countDistinctUnreadTasks(
+  unreadTasksByWindow: ReadonlyMap<number, readonly string[]>,
+): number {
+  // 同一工作区可以在多个窗口打开，角标只统计一次。
+  const unique = new Set<string>();
+  for (const keys of unreadTasksByWindow.values()) {
+    for (const key of keys) unique.add(key);
   }
-
-  return totalUnreadCount;
+  return unique.size;
 }
 
 function supportsAppUnreadBadge(platform: NodeJS.Platform): boolean {

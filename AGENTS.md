@@ -54,18 +54,18 @@
 
 以下命令从仓库根目录执行：
 
-| 用途             | 命令                                      |
-| ---------------- | ----------------------------------------- |
-| 类型检查         | `pnpm typecheck`                          |
-| Lint             | `pnpm lint` / `pnpm lint:fix`             |
-| 格式检查         | `pnpm fmt:check`                          |
-| 桌面开发         | `pnpm dev:desktop`                        |
-| Web 开发         | `pnpm dev:web`                            |
-| 提交前检查       | `pnpm verify:pre-push`（Lint 与架构检查） |
-| 架构检查         | `pnpm architecture:check --changed`       |
-| 模块阅读包       | `pnpm architecture:context <module-id>`   |
-| 未使用依赖与导出 | `pnpm knip`                               |
-| 导出引用查询     | `pnpm dep:refs --list-exports <file>`     |
+| 用途             | 命令                                                                           |
+| ---------------- | ------------------------------------------------------------------------------ |
+| 类型检查         | `pnpm typecheck`、`pnpm typecheck:cli`                                         |
+| Lint             | `pnpm lint` / `pnpm lint:fix`                                                  |
+| 格式检查         | `pnpm fmt:check`                                                               |
+| 桌面开发         | `pnpm dev:desktop`                                                             |
+| Web 开发         | `pnpm dev:web`                                                                 |
+| 推送前检查       | `pnpm verify:pre-push`（类型、Lint、格式、文档、许可新鲜度、构建、测试与架构） |
+| 架构检查         | `pnpm architecture:check --changed`                                            |
+| 模块阅读包       | `pnpm architecture:context <module-id>`                                        |
+| 未使用依赖与导出 | `pnpm knip`                                                                    |
+| 导出引用查询     | `pnpm dep:refs --list-exports <file>`                                          |
 
 测试入口以目标包当前的 `package.json` 和实际测试文件为准，不假定存在统一的单测或 E2E 命令。
 
@@ -114,7 +114,7 @@
 - 版本号按**改动意图**定，不按改动量定。`3.14.1-ce.N.fix.M` 的意图是「修补既有版本的缺陷、让本应可用的能力恢复可用」—— 即使涉及多个插件、跨模块或大量文件，只要意图是修补，就仍是 `fix.M`；语义新增才升 `ce.N`。
 - 预览版用 `-alpha.ce.N`（`alpha` 必须带前缀），热修用点分隔的 `.fix.M` —— 符合 semver 预发布排序规则。
 - 打 tag 前必须确认 CI 已绿：先 push 代码、等 CI 通过、再单独打 tag。**tag 必须指向 CI 通过的那个提交**，不要与代码同时推。
-- 发布后同步四处：`package.json` 版本、AUR `PKGBUILD` 的 `pkgver` 与 `_upstream_tag`、`release-notes.md`、以及随包 `THIRD-PARTY-NOTICES.md` 的再生成。
+- 发布前同步根版本、`release-notes.md` 和第三方声明。稳定包公开后，核对实际资产再更新 AUR `PKGBUILD` 的 `_upstream_ver` 与摘要，生成 `.SRCINFO`。详见 [发布流程](docs/operations/release.md)。
 
 ## UI 与平台边界
 

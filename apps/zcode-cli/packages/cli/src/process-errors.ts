@@ -20,11 +20,6 @@ interface CliProcessErrorBoundaryOptions {
   };
 }
 
-interface MonitoredException {
-  error: unknown;
-  origin: string;
-}
-
 /**
  * 为协议型 CLI 安装最后一道进程级异常边界。
  *
@@ -36,55 +31,34 @@ export function installCliProcessErrorBoundary(
 ): () => void {
   const target = options.target ?? (process as unknown as CliProcessErrorBoundaryTarget);
   const stderr = options.stderr ?? process.stderr;
-  let monitoredException: MonitoredException | undefined;
   let fatal = false;
-  const reportFatal = (
-    kind: "uncaughtException" | "unhandledRejection",
-    origin: string,
-    reason: unknown,
-  ) => {
+  const reportFatal = (kind: ZCodeProcessDiagnostic["kind"], reason: unknown) => {
     if (fatal) return;
     fatal = true;
-    writeProcessErrorDiagnostic(stderr, kind, origin, reason);
+    writeProcessErrorDiagnostic(stderr, kind, reason);
     options.onFatal(reason);
   };
 
-  const onUncaughtExceptionMonitor = (error: unknown, origin: unknown): void => {
-    monitoredException = {
-      error,
-      origin: typeof origin === "string" ? origin : "uncaughtException",
-    };
-  };
-  const onUncaughtException = (error: unknown): void => {
-    const matchingMonitor = monitoredException?.error === error ? monitoredException : undefined;
-    const origin = matchingMonitor ? matchingMonitor.origin : "uncaughtException";
-    monitoredException = undefined;
-    // Node strict 模式先触发 uncaughtException，处理后再触发 unhandledRejection。
-    // 统一由 rejection listener 报告，避免同一 Promise 错误生成两个不同 errorId。
-    if (origin === "unhandledRejection") return;
-    reportFatal("uncaughtException", origin, error);
+  const onUncaughtException = (error: unknown, origin: unknown): void => {
+    // Node 直接提供 origin。strict 先交付包装异常，再交付原始拒绝原因，只由后者关闭一次。
+    if (origin !== "unhandledRejection") reportFatal("uncaughtException", error);
   };
   const onUnhandledRejection = (reason: unknown): void => {
-    monitoredException = undefined;
-    reportFatal("unhandledRejection", "unhandledRejection", reason);
+    reportFatal("unhandledRejection", reason);
   };
 
-  target.on("uncaughtExceptionMonitor", onUncaughtExceptionMonitor);
   target.on("uncaughtException", onUncaughtException);
   target.on("unhandledRejection", onUnhandledRejection);
 
   return () => {
-    target.off("uncaughtExceptionMonitor", onUncaughtExceptionMonitor);
     target.off("uncaughtException", onUncaughtException);
     target.off("unhandledRejection", onUnhandledRejection);
-    monitoredException = undefined;
   };
 }
 
 function writeProcessErrorDiagnostic(
   stderr: { write(chunk: string): unknown },
-  kind: "uncaughtException" | "unhandledRejection",
-  origin: string,
+  kind: ZCodeProcessDiagnostic["kind"],
   reason: unknown,
 ): void {
   try {
@@ -93,7 +67,7 @@ function writeProcessErrorDiagnostic(
       version: 1,
       errorId: randomUUID(),
       kind,
-      origin: origin === "unhandledRejection" ? origin : "uncaughtException",
+      origin: kind,
       name: (reason instanceof Error ? reason.name || "Error" : "Error").slice(
         0,
         ZCODE_PROCESS_DIAGNOSTIC_NAME_MAX_CHARS,
@@ -105,10 +79,9 @@ function writeProcessErrorDiagnostic(
       ...(reason instanceof Error && reason.stack ? { stack: detail } : {}),
       occurredAt: Date.now(),
     };
-    // 根因：进程存活时旧 stderr 只进 debug，Electron SDK 无法捕获子进程异常。
-    // 增加单行结构化事件供 Host 立即转发，保留可读文本兼容旧 Host 和 crash tail。
+    // Host 从首行提取本地退出摘要；可读尾部兼容只收集 stderr 的旧 Host。
     stderr.write(
-      `${ZCODE_PROCESS_DIAGNOSTIC_PREFIX}${JSON.stringify(diagnostic)}\n[zcode] process error kind=${kind} origin=${origin}\n${detail}\n`,
+      `${ZCODE_PROCESS_DIAGNOSTIC_PREFIX}${JSON.stringify(diagnostic)}\n[zcode] process error kind=${kind} origin=${kind}\n${detail}\n`,
     );
   } catch {
     // 诊断输出不能再次击穿进程级异常边界。

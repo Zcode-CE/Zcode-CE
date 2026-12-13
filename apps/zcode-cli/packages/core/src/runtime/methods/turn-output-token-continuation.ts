@@ -116,6 +116,15 @@ export function commitAssistantToTurnRequest(
   // provider result metadata 可能报告别的模型；assistant 归因必须使用
   // Turn 已绑定的 Model，避免恢复链重新引入旧的 provider-owned 模型身份。
   const modelRef = { providerId: state.model.providerId, modelId: state.model.modelId };
+  if (result.toolCalls?.some((call) => call.providerExecuted && call.providerResult)) {
+    // 本地调用可能已经解包；历史取准入后的身份，服务端调用取原始配对，二者沿用声明顺序。
+    const localById = new Map(toolCalls?.map((call) => [call.id, call]));
+    toolCalls = result.toolCalls.flatMap((call) => {
+      if (call.providerExecuted) return call.providerResult ? [call] : [];
+      const local = localById.get(call.id);
+      return local ? [local] : [];
+    });
+  }
   const orderedBlocks = orderedAssistantHistoryBlocks(result, toolCalls);
   if (orderedBlocks) {
     // 有序结果与冷恢复共用 buildAssistantEntries：条目内容与工具顺序逐块一致，

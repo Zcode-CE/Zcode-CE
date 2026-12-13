@@ -187,17 +187,15 @@ export class OffPeakTaskRepo {
   }
 
   close(options?: { throwOnError?: boolean }): void {
-    let closeError: unknown;
-    try {
-      this.db?.close();
-    } catch (error) {
-      closeError = error;
-      // ignore
-    }
+    const db = this.db;
     this.db = null;
     this.dbPath = null;
     this.initializePromise = null;
-    if (options?.throwOnError && closeError) throw closeError;
+    try {
+      db?.close();
+    } catch (error) {
+      if (options?.throwOnError) throw error;
+    }
   }
 
   private async initialize(path: string): Promise<void> {

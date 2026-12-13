@@ -2,7 +2,6 @@
 import {
   ServiceCollection,
   IFileService,
-  IMediaPreviewService,
   IGitService,
   IGitCheckpointService,
   ISystemService,
@@ -55,7 +54,6 @@ import {
   resolveAccountTeamPlanRuntimeApiKey,
   createSettingsSyncService,
   createUsageStatsService,
-  createMediaPreviewService,
   createCodingPlanSubscriptionService,
   createClientScenesService,
   createServiceLogger,
@@ -112,21 +110,12 @@ export function createRemoteWorkspaceServiceCollection(params: {
     fetchImpl: hostApiNetworkTransport.fetch,
   });
   const localBroadcastService = createBroadcastService(params.parentPort);
-  let handleOAuthProviderLogout: ReturnType<typeof createOAuthProviderLogoutHandler> | null = null;
-  const localOAuthCredentialRepo = new OAuthCredentialRepo(localCredentialService, {
-    onCorruptOAuthSessionCleared: async (providers) => {
-      // remote workspace host 读写的是本机 OAuth 凭据。
-      // 损坏恢复必须和 local host 一样清理 Start/Coding Plan 派生 provider，避免手机 remote 残留旧 key。
-      await Promise.all(
-        providers.map((provider) => handleOAuthProviderLogout?.(provider) ?? Promise.resolve()),
-      );
-    },
-  });
+  const localOAuthCredentialRepo = new OAuthCredentialRepo(localCredentialService);
   const localAccountProviderCredentialService = createAccountProviderCredentialService({
     credentialStore: localAccountProviderCredentialStore,
-    async loadOAuthAccessToken(family) {
+    loadOAuthAccessToken(family) {
       const providerId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
-      return (await localOAuthCredentialRepo.loadTokenSet(providerId))?.accessToken ?? null;
+      return localOAuthCredentialRepo.loadAccessToken(providerId);
     },
     // desktop-attached remote 只复用本机已解析或旧存储中的 Key；远端刷新仍由本机正式账号链负责。
     resolveProviderApiKey: async () => null,
@@ -174,7 +163,7 @@ export function createRemoteWorkspaceServiceCollection(params: {
     apiClient: localApiClient,
     credentialService: localCredentialService,
   });
-  handleOAuthProviderLogout = createOAuthProviderLogoutHandler({
+  const handleOAuthProviderLogout = createOAuthProviderLogoutHandler({
     accountProviderCredentialStore: localAccountProviderCredentialStore,
   });
   const conversationShareClient = new ConversationShareHttpClient({

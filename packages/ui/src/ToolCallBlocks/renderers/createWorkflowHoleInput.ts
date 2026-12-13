@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import {
   isSyntheticLaneId,
   type WorkflowCausalityGraphData,
@@ -5,7 +6,7 @@ import {
 import { isPlainRecord } from "@/ToolCallBlocks/renderers/createWorkflowInput.js";
 
 /**
- * FillWorkflowHole 行的目标留白（docs/dynamic-workflow/presentation.md「The fill row」）：`run_id` /
+ * FillWorkflowHole 行的目标留白：`run_id` /
  * `hole_id` 来自行的入参（模型写的）；名字、草稿路径与行号来自 display 的 `fill` 块，工具从解析
  * 出的留白写进输出、投影原样带上。入参里的 `hole` 块是 resolveInput 给权限规则回填的，transcript
  * 不存它（2026-09-28 首次接龙实测：只读入参的行标题成了 `hole#1`）——这里仍读它，只为确认窗那条

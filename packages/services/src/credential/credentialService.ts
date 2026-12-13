@@ -19,6 +19,7 @@ import {
   updateCredentialValuesMany,
   type CredentialCipher,
   type CredentialRecordTarget,
+  type UnreadableCredential,
 } from "@zcode/shared/credential-security";
 import type {
   CredentialMutationEvent,
@@ -188,9 +189,16 @@ export function createCredentialService(
       notify({ operation: "delete", keys: [validatedKey] });
     },
 
-    async loadMany(keys: readonly string[]): Promise<Record<string, string | null>> {
+    async loadMany(
+      keys: readonly string[],
+      unreadable?: Map<string, UnreadableCredential>,
+    ): Promise<Record<string, string | null>> {
       const validatedKeys = keys.map((key) => credentialKeySchema.parse(key));
-      return await loadManyCredentialValues(recordTarget(getCredentialsFile()), validatedKeys);
+      return await loadManyCredentialValues(
+        recordTarget(getCredentialsFile()),
+        validatedKeys,
+        unreadable,
+      );
     },
 
     async updateMany(
@@ -201,7 +209,7 @@ export function createCredentialService(
       const committed = await updateCredentialValuesMany(
         recordTarget(getCredentialsFile()),
         validatedChanges,
-        { expected: validateExpected(options.expected), assertCurrent: options.assertCurrent },
+        { ...options, expected: validateExpected(options.expected) },
       );
       if (committed) notify({ operation: "batch", keys: Object.keys(validatedChanges) });
       return committed;

@@ -41,10 +41,17 @@ const NESTED_FIELD_MERGERS: Record<
   commandOverrides: (previous, next) =>
     next.commandOverrides ? { ...previous.commandOverrides, ...next.commandOverrides } : undefined,
   features: (previous, next) =>
-    next.features ? { ...previous.features, ...next.features } : undefined,
+    next.features
+      ? {
+          ...previous.features,
+          ...next.features,
+          ...(previous.features?.skill === false ? { skill: false } : {}),
+        }
+      : undefined,
   hooks: (previous, next) =>
     next.hooks ? mergeHooksConfig(previous.hooks, next.hooks) : undefined,
-  logging: (previous, next) => (next.logging ? { ...previous.logging, ...next.logging } : undefined),
+  logging: (previous, next) =>
+    next.logging ? { ...previous.logging, ...next.logging } : undefined,
   mcp: (previous, next) =>
     next.mcp
       ? {
@@ -60,19 +67,42 @@ const NESTED_FIELD_MERGERS: Record<
       : undefined,
   modelStream: (previous, next) =>
     next.modelStream ? { ...previous.modelStream, ...next.modelStream } : undefined,
-  network: (previous, next) => (next.network ? { ...previous.network, ...next.network } : undefined),
+  network: (previous, next) =>
+    next.network ? { ...previous.network, ...next.network } : undefined,
   permission: (previous, next) =>
     next.permission ? { ...previous.permission, ...next.permission } : undefined,
   plugins: (previous, next) =>
     next.plugins ? mergePluginsConfig(previous.plugins, next.plugins) : undefined,
   skillOverrides: (previous, next) =>
-    next.skillOverrides ? { ...previous.skillOverrides, ...next.skillOverrides } : undefined,
-  skills: (previous, next) => (next.skills ? { ...previous.skills, ...next.skills } : undefined),
-  storage: (previous, next) => (next.storage ? { ...previous.storage, ...next.storage } : undefined),
+    next.skillOverrides
+      ? mergeSkillOverrides(previous.skillOverrides, next.skillOverrides)
+      : undefined,
+  skills: (previous, next) =>
+    next.skills
+      ? {
+          ...previous.skills,
+          ...next.skills,
+          ...(previous.skills?.enabled === false ? { enabled: false } : {}),
+        }
+      : undefined,
+  storage: (previous, next) =>
+    next.storage ? { ...previous.storage, ...next.storage } : undefined,
   toolConcurrency: (previous, next) =>
     next.toolConcurrency ? { ...previous.toolConcurrency, ...next.toolConcurrency } : undefined,
   ui: (previous, next) => (next.ui ? { ...previous.ui, ...next.ui } : undefined),
 };
+
+/** 技能禁用是收窄，不是普通覆盖；同一文件的新旧写法与不同配置层遵循相同规则。 */
+export function mergeSkillOverrides(
+  previous: RuntimeConfigPatch["skillOverrides"],
+  next: NonNullable<RuntimeConfigPatch["skillOverrides"]>,
+): NonNullable<RuntimeConfigPatch["skillOverrides"]> {
+  const merged = { ...previous };
+  for (const [path, value] of Object.entries(next)) {
+    if (previous?.[path]?.enable !== false) merged[path] = value;
+  }
+  return merged;
+}
 
 /**
  * Merge multiple configs by scope priority
@@ -145,9 +175,7 @@ function mergePluginsConfig(
   return {
     ...previous,
     ...next,
-    ...(next.dirs
-      ? { dirs: [...new Set([...(previous?.dirs ?? []), ...next.dirs])] }
-      : {}),
+    ...(next.dirs ? { dirs: [...new Set([...(previous?.dirs ?? []), ...next.dirs])] } : {}),
     ...(next.enabledPlugins
       ? {
           enabledPlugins: {
@@ -164,9 +192,7 @@ function mergePluginsConfig(
           },
         }
       : {}),
-    ...(next.options
-      ? { options: mergePluginOptions(previous?.options, next.options) }
-      : {}),
+    ...(next.options ? { options: mergePluginOptions(previous?.options, next.options) } : {}),
   };
 }
 

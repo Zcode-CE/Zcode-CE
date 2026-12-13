@@ -13,25 +13,22 @@ export function wrapStdioStream(stream: StdioStream): ISocket {
   const onClose = new Emitter<void>();
   const onEnd = new Emitter<void>();
 
-  stream.stdout.on("data", (chunk: Buffer) => {
-    onData.fire(VSBuffer.wrap(new Uint8Array(chunk)));
-  });
-
-  stream.stdout.on("end", () => {
-    onEnd.fire();
-  });
-
-  stream.onClose(() => {
+  const data = (chunk: Buffer) => onData.fire(VSBuffer.wrap(chunk));
+  const end = () => onEnd.fire();
+  stream.stdout.on("data", data);
+  stream.stdout.on("end", end);
+  const close = stream.onClose(() => {
     onClose.fire();
-    onEnd.fire();
+    end();
   });
+  let disposed = false;
 
   return {
     onData: onData.event,
     onClose: onClose.event,
     onEnd: onEnd.event,
     write(buffer: VSBuffer) {
-      stream.stdin.write(Buffer.from(buffer.buffer));
+      stream.stdin.write(buffer.buffer);
     },
     end() {
       stream.stdin.end();
@@ -50,6 +47,14 @@ export function wrapStdioStream(stream: StdioStream): ISocket {
       });
     },
     dispose() {
+      if (disposed) return;
+      disposed = true;
+      stream.stdout.off("data", data);
+      stream.stdout.off("end", end);
+      close.dispose();
+      onData.dispose();
+      onEnd.dispose();
+      onClose.dispose();
       stream.stdin.end();
     },
   };

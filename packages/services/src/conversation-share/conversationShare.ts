@@ -1,4 +1,3 @@
-/* oxlint-disable eslint(max-lines) -- Share 的错误/预检公共契约与跨 RPC 脱敏规则必须保持在同一边界，避免 UI、Host 和 API 各自漂移。 */
 import type {
   ConversationShareAccessMode,
   ConversationShareCapabilities,
@@ -19,14 +18,9 @@ export type ConversationShareSelection =
   | { kind: "productTurns"; productTurnIds: string[] }
   | { kind: "rowAnchors"; rowIds: number[] };
 
-export interface PublishTextConversationInput {
-  workspacePath: string;
-  workspaceIdentity?: string;
-  remoteSessionId?: string;
-  sessionId: string;
+export interface PublishTextConversationInput extends ConversationSharePreflightInput {
   title: string;
   accessMode: ConversationShareAccessMode;
-  selection: ConversationShareSelection;
   clientRequestId: string;
   disclosureAcceptedAt: number;
   /** 界面语言；决定返回的 share_url 落在中文站还是英文站。缺省不改写服务端下发的链接。 */
@@ -48,21 +42,21 @@ export interface ConversationShareAllowedArtifact {
   displayName?: string;
 }
 
-export interface ConversationShareTurnPreflightResult {
-  productTurnId: string;
-  turnFingerprint?: string;
+interface PreflightIssues {
   blockingIssues: readonly ConversationShareFailureIssue[];
   skippableWarnings: readonly ConversationShareFailureIssue[];
   deferredIssues: readonly ConversationShareFailureIssue[];
 }
 
-export interface ConversationSharePreflightResult {
+export interface ConversationShareTurnPreflightResult extends PreflightIssues {
+  productTurnId: string;
+  turnFingerprint?: string;
+}
+
+export interface ConversationSharePreflightResult extends PreflightIssues {
   revision: number;
   logEpoch: string;
   capabilitiesFingerprint: string;
-  blockingIssues: readonly ConversationShareFailureIssue[];
-  skippableWarnings: readonly ConversationShareFailureIssue[];
-  deferredIssues: readonly ConversationShareFailureIssue[];
   supportedArtifactTypes: readonly ConversationShareAllowedArtifact[];
   turnResults: readonly ConversationShareTurnPreflightResult[];
 }
@@ -115,14 +109,7 @@ export interface ConversationShareFailureIssue {
   scope: "conversation" | "turn" | "artifact" | "transport";
   rowId?: number;
   turnOrdinal?: number;
-  /**
-   * 问题所属的 product turn 身份。
-   *
-   * UI 的「取消选择该轮」曾用 turnOrdinal 去索引自己的 per-query 列表，
-   * 而 turnOrdinal 是 service 按全部 turnHeader 编号的序号，两套编号在含系统上下文轮
-   * 或多 steer query 的会话里必然错位，导致取消到别的轮次。轮次定位必须按身份，
-   * turnOrdinal 只用于展示文案。
-   */
+  /** 按身份取消选择。turnOrdinal 仅供展示，不是多次 steer 后的列表下标。 */
   productTurnId?: string;
   artifactDisplayName?: string;
   artifactType?: string;
@@ -170,8 +157,6 @@ function inferFailureReasonCode(message: string): ConversationShareFailureReason
   if (/extension is missing/iu.test(message)) return "artifact_extension_missing";
   if (/outside the workspace/iu.test(message)) return "artifact_outside_workspace";
   if (/changed after|file changed|size\/mtime/iu.test(message)) return "artifact_changed";
-  // 本地/远程 artifact source 的兜底消息是 "artifact cannot be read"，
-  // 旧正则只覆盖 ended|source|chunk|readable，读失败因此被误判为 invalid_conversation。
   if (/artifact (?:ended|source|chunk|readable|cannot be read)/iu.test(message)) {
     return "artifact_read_failed";
   }
@@ -209,27 +194,18 @@ const SAFE_FAILURE_DIAGNOSTIC_KEYS = new Set([
 
 const MAX_FAILURE_ISSUES = 5;
 
-function sanitizeFailureIssue(
-  issue: ConversationShareFailureIssue,
-): ConversationShareFailureIssue | null {
-  const safeString = (value: string | undefined): string | undefined =>
-    value && value.length <= 128 && !/[\\/]|:\/\//u.test(value) ? value : undefined;
-  const safeMimeType = (value: string | undefined): string | undefined =>
-    value && value.length <= 128 && /^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/u.test(value)
-      ? value
-      : undefined;
-  const artifactDisplayName = issue.artifactDisplayName?.trim();
-  // displayName 含路径/URL 或超长时，整条 issue 返回 null 会被过滤——脱敏目标是
-  // 不泄露路径，而不是丢掉整条诊断信息。改为只剥离该字段，保留 code/scope 等定位信息。
-  const safeArtifactDisplayName =
-    artifactDisplayName &&
-    artifactDisplayName.length <= 128 &&
-    !/[\\/]|:\/\//u.test(artifactDisplayName)
-      ? artifactDisplayName
-      : undefined;
+const MIME_TYPE = /^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/u;
+
+function isSafeLabel(value: string | undefined, limit = 128): value is string {
+  return !!value && value.length <= limit && !/[\\/]/u.test(value);
+}
+
+function sanitizeFailureIssue(issue: ConversationShareFailureIssue): ConversationShareFailureIssue {
+  // 路径和 URL 只剥离对应字段，保留定位问题所需的 code、scope 和轮次身份。
+  const displayName = issue.artifactDisplayName?.trim();
   const allowedFormats = issue.allowedFormats
     ?.map((value) => value.trim())
-    .filter((value) => value.length > 0 && value.length <= 128 && !/[\\/]|:\/\//u.test(value));
+    .filter((value) => isSafeLabel(value));
   const allowedArtifacts = issue.allowedArtifacts
     ?.map((artifact) => ({
       type: artifact.type.trim(),
@@ -238,10 +214,8 @@ function sanitizeFailureIssue(
         .filter((extension) => extension.length > 0 && extension.length <= 32),
       mimeTypes: artifact.mimeTypes
         .map((mimeType) => mimeType.trim().toLowerCase())
-        .filter((mimeType) => /^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/u.test(mimeType)),
-      ...(artifact.displayName &&
-      artifact.displayName.length <= 64 &&
-      !/[\\/]|:\/\//u.test(artifact.displayName)
+        .filter((mimeType) => MIME_TYPE.test(mimeType)),
+      ...(isSafeLabel(artifact.displayName, 64)
         ? { displayName: artifact.displayName.trim() }
         : {}),
     }))
@@ -259,10 +233,12 @@ function sanitizeFailureIssue(
     ...(typeof issue.productTurnId === "string" && issue.productTurnId.length > 0
       ? { productTurnId: issue.productTurnId }
       : {}),
-    ...(safeArtifactDisplayName ? { artifactDisplayName: safeArtifactDisplayName } : {}),
-    ...(safeString(issue.artifactType) ? { artifactType: safeString(issue.artifactType) } : {}),
-    ...(safeString(issue.extension) ? { extension: safeString(issue.extension) } : {}),
-    ...(safeMimeType(issue.mimeType) ? { mimeType: safeMimeType(issue.mimeType) } : {}),
+    ...(isSafeLabel(displayName) ? { artifactDisplayName: displayName } : {}),
+    ...(isSafeLabel(issue.artifactType) ? { artifactType: issue.artifactType } : {}),
+    ...(isSafeLabel(issue.extension) ? { extension: issue.extension } : {}),
+    ...(issue.mimeType && issue.mimeType.length <= 128 && MIME_TYPE.test(issue.mimeType)
+      ? { mimeType: issue.mimeType }
+      : {}),
     ...(issue.actual === undefined ? {} : { actual: issue.actual }),
     ...(issue.limit === undefined ? {} : { limit: issue.limit }),
     ...(issue.retryAfterMs === undefined ? {} : { retryAfterMs: issue.retryAfterMs }),
@@ -282,14 +258,15 @@ export function sanitizeConversationShareIssues(issues: readonly ConversationSha
   issueCount: number;
   omittedIssueCount: number;
 } {
-  const sanitized = issues
-    .slice(0, MAX_FAILURE_ISSUES)
-    .map(sanitizeFailureIssue)
-    .filter((issue): issue is ConversationShareFailureIssue => issue !== null);
+  const sanitized = [];
+  for (const issue of issues) {
+    if (sanitized.length === MAX_FAILURE_ISSUES) break;
+    sanitized.push(sanitizeFailureIssue(issue));
+  }
   return {
     issues: sanitized,
     issueCount: issues.length,
-    omittedIssueCount: Math.max(0, issues.length - sanitized.length),
+    omittedIssueCount: issues.length - sanitized.length,
   };
 }
 
@@ -344,27 +321,28 @@ export class ConversationShareServiceError extends Error {
     if (sanitized.issues.length > 0) {
       this.issues = sanitized.issues;
     }
-    const safeDetails: ConversationShareFailureDetails = {
+    this.details = {
       ...(this.requestId === undefined ? {} : { requestId: this.requestId }),
       ...(this.status === undefined ? {} : { status: this.status }),
       ...(this.code === undefined ? {} : { code: this.code }),
       reasonCode: this.reasonCode,
       ...(this.diagnostics === undefined ? {} : { diagnostics: this.diagnostics }),
       ...(this.issues === undefined ? {} : { issues: this.issues }),
-      ...(this.issueCount > 0 ? { issueCount: this.issueCount } : {}),
-      ...(this.issueCount > 0 ? { omittedIssueCount: this.omittedIssueCount } : {}),
+      ...(this.issueCount > 0
+        ? { issueCount: this.issueCount, omittedIssueCount: this.omittedIssueCount }
+        : {}),
     };
-    if (Object.keys(safeDetails).length > 0) {
-      this.details = safeDetails;
-    }
   }
 }
 
-export interface ConversationSharePublishProgress {
+interface ArtifactProgress {
   operationId: string;
-  phase: "collecting" | "uploading" | "checking" | "complete";
   completedArtifacts: number;
   totalArtifacts: number;
+}
+
+export interface ConversationSharePublishProgress extends ArtifactProgress {
+  phase: "collecting" | "uploading" | "checking" | "complete";
   /**
    * 非阻断提示：发布照常继续，但这些结果物被跳过（例如正文引用的文件已不存在）。
    * 已过 sanitizeConversationShareIssues 脱敏，可安全跨 RPC。
@@ -373,11 +351,8 @@ export interface ConversationSharePublishProgress {
   omittedWarningCount?: number;
 }
 
-export interface ConversationShareImportProgress {
-  operationId: string;
+export interface ConversationShareImportProgress extends ArtifactProgress {
   phase: "downloading" | "installing" | "committing" | "complete";
-  completedArtifacts: number;
-  totalArtifacts: number;
 }
 
 export interface ImportConversationShareInput {

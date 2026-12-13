@@ -21,6 +21,7 @@ import {
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
 import { orderedAssistantHistoryBlocks } from "../helpers/assistant-history-blocks.js";
+import { commitProviderToolResults } from "./provider-tool-results.js";
 import {
   createContentFilteredModelResultError,
   createModelContextExceededFinishError,
@@ -477,8 +478,12 @@ async function runModelBackedTurnStepImpl(
     this.messageHistory.setCacheHit(result.usage.cacheReadTokens);
   }
 
-  let toolCalls = this.extractToolCallsFromResult(result);
-  const providerToolCallCount = toolCalls.length;
+  const responseCalls = this.extractToolCallsFromResult(result);
+  const hasProviderCalls = responseCalls.some((call) => call.providerExecuted);
+  let toolCalls = hasProviderCalls
+    ? responseCalls.filter((call) => !call.providerExecuted)
+    : responseCalls;
+  if (hasProviderCalls) result.toolCalls = responseCalls;
   const localTerminalResponse = state.automationCreateLimitReached === true;
   if (state.automationCreateLimitReached && toolCalls.length > 0) {
     // 即使 provider 在 tools=[] 后仍幻觉出工具调用，也不能重新进入执行器；
@@ -516,7 +521,7 @@ async function runModelBackedTurnStepImpl(
         continuationCount: state.turnRequestState.outputTokenContinuationCount,
         finishReason: result.finishReason,
         rawFinishReason,
-        toolCallCount: providerToolCallCount,
+        toolCallCount: toolCalls.length,
       });
   this.logger?.info("Model response diagnostics", {
     ...traceContextToLogContext(modelTraceContext),
@@ -539,7 +544,7 @@ async function runModelBackedTurnStepImpl(
   if (
     !localTerminalResponse &&
     outputTokenContinuation === "none" &&
-    toolCalls.length === 0 &&
+    responseCalls.length === 0 &&
     isContextExceededFinishReason(result.finishReason, rawFinishReason)
   ) {
     // 超窗 provider 可能返回空内容和 zero usage；必须先识别 overflow，
@@ -567,7 +572,7 @@ async function runModelBackedTurnStepImpl(
       result.finishReason,
       rawFinishReason,
       responseLength,
-      toolCalls.length,
+      responseCalls.length,
     )
   ) {
     // 内容安全拦截不是可恢复的空回复：重发同一上下文会再被拦一次，必须快速报错（retryable:false）。
@@ -588,7 +593,7 @@ async function runModelBackedTurnStepImpl(
   if (
     !localTerminalResponse &&
     outputTokenContinuation === "none" &&
-    isSuspiciousEmptyModelResult(result.finishReason, responseLength, toolCalls.length, usage)
+    isSuspiciousEmptyModelResult(result.finishReason, responseLength, responseCalls.length, usage)
   ) {
     this.logger?.warn("Model returned an empty non-stop result", {
       ...traceContextToLogContext(modelTraceContext),
@@ -641,6 +646,15 @@ async function runModelBackedTurnStepImpl(
     modelTraceContext,
   );
 
+  if (hasProviderCalls) {
+    await commitProviderToolResults(
+      this,
+      state.events,
+      assistantMessageId,
+      modelTraceContext,
+      result,
+    );
+  }
   const cacheHit =
     querySource === "main_turn" ? recordMainTurnCacheHitUsage(this, result.usage) : undefined;
   // subagent 的文件 checkpoint 已经持久化，但旧 gate 只允许 main_turn 把
@@ -702,11 +716,10 @@ async function runModelBackedTurnStepImpl(
 
   // 包装调用在进入历史与执行之前解包：assistant tool_use 与 tool result 必须同为目标身份，
   // 包装标记随调用进入 part metadata，只在模型协议出口还原外层调用。
-  const executableToolCalls: ToolCall[] = toolCalls
-    .filter((toolCall) => !toolCall.providerExecuted)
-    .map((toolCall) =>
+  const executableToolCalls: ToolCall[] = toolCalls.map(
+    (toolCall) =>
       resolveDeferredToolCall<ToolCall>({ ...toolCall }, options.toolSearch, this.registry).call,
-    );
+  );
   const streamedToolResults = await streamingToolCoordinator.drain(executableToolCalls);
   if (outputTokenContinuation !== "none") {
     // 首次命中 output-limit 时，当前 request 可能带有一次性的 project-memory attachment；

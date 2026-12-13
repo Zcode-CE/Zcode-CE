@@ -1,5 +1,6 @@
 // Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入本波数据完整性与
 // 内容块顺序修复（会话行逐行降级 / blockIndex / 迁移 0023–0026 / schema_too_new 守卫）。
+// Modified by ZCode: 对齐 zai-org/ZCode 82a618d4 的 0027，保留 CE 的整库备份与重入守卫。
 import type { DatabaseSync } from "node:sqlite";
 import { PROVIDER_MODEL_SELECTION_MIGRATION_SQL } from "./migrations/0020-provider-model-selection.js";
 import {
@@ -12,13 +13,17 @@ import {
   SESSION_PERMANENT_DELETION_MIGRATION_SQL,
 } from "./migrations/0025-session-permanent-deletion.js";
 import { DWF_RUN_PARENT_SESSION_INDEX_MIGRATION_SQL } from "./migrations/0026-dwf-run-parent-session-index.js";
+import {
+  applySessionOwnerProjectPathMigration,
+  SESSION_OWNER_PROJECT_PATH_MIGRATION_SQL,
+} from "./migrations/0027-session-owner-project-path.js";
 
 interface SqliteMigration {
   appVersion: string;
   id: string;
   sql: string;
   /**
-   * 结构已存在但账本未记账时的幂等执行入口（0023/0025）。
+   * 结构已存在但账本未记账时的幂等执行入口。
    *
    * 已发布 SQL 参与 checksum（sha256(sql.trim())），和官方共用同一张账本，因此幂等性
    * 只能用 apply 表达，绝不能靠改写 SQL：改写后官方打开 CE 库会抛 checksum_mismatch。
@@ -970,6 +975,12 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     appVersion: "0.17.3",
     id: "0026_dwf_run_parent_session_index",
     sql: DWF_RUN_PARENT_SESSION_INDEX_MIGRATION_SQL,
+  },
+  {
+    appVersion: "0.17.3",
+    id: "0027_session_owner_project_path",
+    sql: SESSION_OWNER_PROJECT_PATH_MIGRATION_SQL,
+    apply: applySessionOwnerProjectPathMigration,
   },
 ];
 import { OFFICIAL_GLM_SELECTION_MIGRATION_SQL } from "./migrations/0021-official-glm-selection.js";

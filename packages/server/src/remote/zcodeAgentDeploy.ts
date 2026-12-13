@@ -24,7 +24,7 @@ import {
 } from "@zcode/server/remote/zcodeAgentWrapperDeploy.js";
 import {
   buildRemoteAgentOfficialPluginDir,
-  buildRemoteAgentOfficialPluginRequiredPaths,
+  findMissingRemoteOfficialPluginAssets,
   buildRemoteAgentOfficialPluginSourceRelativePath,
   REMOTE_AGENT_OFFICIAL_PLUGIN_REQUIRED_RELATIVE_PATHS,
 } from "@zcode/server/remote/zcodeAgentOfficialPluginAssets.js";
@@ -62,7 +62,7 @@ async function shouldSkipZCodeAgentDeploy(params: {
   componentId: string;
   platformArch: string;
   force: boolean;
-  missingOfficialPluginAssetPaths: string[];
+  remoteProviderDir: string;
   installer: RemoteAssetInstaller;
   loggers: DeployLoggers;
 }): Promise<boolean> {
@@ -118,9 +118,13 @@ async function shouldSkipZCodeAgentDeploy(params: {
     return false;
   }
 
-  if (params.missingOfficialPluginAssetPaths.length > 0) {
+  const missing = await findMissingRemoteOfficialPluginAssets(
+    params.backend,
+    params.remoteProviderDir,
+  );
+  if (missing.length > 0) {
     params.loggers.logWarn(
-      `[remote-assets] ${params.installer.mode === "remote-download" ? "download required" : "upload required"}: component=${params.componentId} reason=official plugin assets missing paths=${params.missingOfficialPluginAssetPaths.join(",")}`,
+      `[remote-assets] ${params.installer.mode === "remote-download" ? "download required" : "upload required"}: component=${params.componentId} reason=official plugin assets missing paths=${missing.join(",")}`,
     );
     return false;
   }
@@ -129,19 +133,6 @@ async function shouldSkipZCodeAgentDeploy(params: {
     `[zcode-agent-deploy] ${ZCODE_AGENT_PROVIDER}: 制品 SHA ${params.expectedArtifactSha256} 已部署，跳过`,
   );
   return true;
-}
-
-async function findMissingRemoteOfficialPluginAssetPaths(
-  backend: IRemoteBackend,
-  remoteProviderDir: string,
-): Promise<string[]> {
-  const missingPaths: string[] = [];
-  for (const remotePath of buildRemoteAgentOfficialPluginRequiredPaths(remoteProviderDir)) {
-    if (!(await backend.exists(remotePath))) {
-      missingPaths.push(remotePath);
-    }
-  }
-  return missingPaths;
 }
 
 /**
@@ -176,10 +167,6 @@ export async function deployZCodeAgentRuntime(
   const remoteBinaryPath = `${remoteProviderDir}/${binaryName}`;
   const remoteBundlePath = `${remoteProviderDir}/${REMOTE_AGENT_BUNDLE_NAME}`;
   const remoteOfficialPluginDir = buildRemoteAgentOfficialPluginDir(remoteProviderDir);
-  const missingOfficialPluginAssetPaths = await findMissingRemoteOfficialPluginAssetPaths(
-    backend,
-    remoteProviderDir,
-  );
 
   if (
     await deployDevelopmentZCodeAgentRuntime(
@@ -218,7 +205,7 @@ export async function deployZCodeAgentRuntime(
       componentId,
       platformArch: options.platformArch,
       force: Boolean(options.force),
-      missingOfficialPluginAssetPaths,
+      remoteProviderDir,
       installer: options.installer,
       loggers,
     })

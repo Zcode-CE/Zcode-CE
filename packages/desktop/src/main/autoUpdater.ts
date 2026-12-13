@@ -1,4 +1,4 @@
-// Modified by ZCode: X3 下载失败重检(可见轮询缩短、失败后重检、安装就绪目标校验、非 win32 before-quit 主动安装);自上游 3.15.1/3.15.3 形态对齐的 CE 适配(自研更新链路保留)。
+// Modified by ZCode: X3 下载复查与 4.1/4.2 冷启动确认；保留 CE 更新源、平台分流和退出安装策略。
 /* eslint-disable max-lines -- autoUpdater 需要集中维护 Electron 事件、菜单状态与 IPC 交互，过度拆分会让更新状态流更难追踪 */
 import type { ISettingService } from "@zcode/services";
 import {
@@ -37,7 +37,6 @@ const DEV_AUTO_UPDATE_VERSION_ENV = "ZCODE_AUTO_UPDATE_DEV_VERSION";
 const DEV_AUTO_UPDATE_VERSION_SWITCH = "--zcode-auto-update-dev-version";
 let readyUpdateVersion: string | null = null;
 let readyUpdateReleaseNotes: PostUpdateReleaseNotesPayload | null = null;
-let readyUpdateRestoredFromPendingReleaseNotes = false;
 let menuLocale: Locale = DEFAULT_LOCALE;
 let manualCheckWebContentsId: number | null = null;
 let pendingPostUpdateReleaseNotes: PostUpdateReleaseNotesPayload | null = null;
@@ -70,10 +69,7 @@ let autoUpdaterSettingService: SettingServiceLike | undefined;
 // （占位 feed、autoDownload 默认值）。任何漏改成按身份判断的入口若仍调用手动检查，
 // 都会对占位 feed 发真实请求。这里记住“本 flavor 已禁用”，让手动检查在模块内部 fail-closed。
 let autoUpdaterDisabledForProductFlavor = false;
-// darwin 正式包（无更新源覆盖）不支持自动更新：发行的 macOS 包为未签名（ad-hoc 签名、不公证），
-// electron-updater 在 macOS 保持关闭，新版本经 GitHub Releases 手动获取（spec 136）。
-// initAutoUpdater 命中后置 true，手动检查与强更入口据此 fail-closed
-// （回传 unsupported-platform / dev-skipped，而不是发更新请求）。
+// 未公证的 macOS 正式包没有默认更新源；手动检查回传 unsupported-platform。
 let autoUpdateUnavailableOnDarwinRelease = false;
 
 type SettingServiceLike = Pick<ISettingService, "get" | "update">;
@@ -111,17 +107,7 @@ type RuntimeUpdateFeedSource = { url: string };
 type AutoUpdaterMenuState = UpdateStatePayload;
 let menuState: AutoUpdaterMenuState = { kind: "idle", enabled: true };
 
-export type ForceAutoUpdateState =
-  | { kind: "checking" }
-  | { kind: "downloading"; version?: string; progress?: string }
-  | { kind: "ready"; version?: string }
-  | { kind: "installing" }
-  | { kind: "error"; message: string }
-  | { kind: "dev-skipped"; message?: string };
-
-let activeForceAutoUpdateListener: ((state: ForceAutoUpdateState) => void) | null = null;
 const autoUpdaterStateListeners = new Set<(state: UpdateStatePayload) => void>();
-let forceAutoUpdateLastLoggedProgressBucket: number | null = null;
 
 interface InitAutoUpdaterOptions {
   enabled?: boolean;
@@ -135,9 +121,7 @@ interface InitAutoUpdaterOptions {
 
 let quitAndInstallInFlight = false;
 let devAutoUpdateVersionOverride: string | null = null;
-// X3:下载失败/完成后的复查门面。下载失败也是一次下载结束——没有强更在进行时立即复查,
-// 避免弱网失败期间错过更高版本;失败可能发生在启动检查的结果处理里,此时记下原因,
-// 等这次检查收口(finishAutoUpdateCheck)后再查,避免复查被进行中的检查直接丢掉。
+// 下载失败也要复查。若检查尚未结束，等它结束后再查。
 let recheckAfterDownload: ((reason: string) => void) | null = null;
 let pendingFailedDownloadRecheck = false;
 
@@ -220,7 +204,9 @@ function applyDevAutoUpdateRuntimeOverrides(): void {
 }
 
 function normalizeVersionForCompare(version: string): string | null {
-  return semver.valid(semver.coerce(version.trim()));
+  // coerce 会把同一基础版本的 -alpha.ce.N 和 -ce.N 全部抹掉，导致提前展示并确认未安装版本的说明。
+  const trimmed = version.trim();
+  return semver.valid(trimmed) ?? semver.valid(semver.coerce(trimmed));
 }
 
 function isVersionGreaterThan(candidateVersion: string, baselineVersion: string): boolean {
@@ -231,14 +217,6 @@ function isVersionGreaterThan(candidateVersion: string, baselineVersion: string)
   }
 
   return candidateVersion.trim() !== baselineVersion.trim();
-}
-
-function shouldDownloadAvailableUpdate(version: string): boolean {
-  if (readyUpdateRestoredFromPendingReleaseNotes) {
-    return true;
-  }
-
-  return !readyUpdateVersion || isVersionGreaterThan(version, readyUpdateVersion);
 }
 
 function canPollForUpdatesFromState(state: AutoUpdaterMenuState): boolean {
@@ -301,7 +279,7 @@ function completeAutoUpdateCheck(reason: string, checkId: number | null): void {
   // X3:下载失败发生在本次检查收口前时,标记在收口时消费——检查已结束,复查不会再被丢弃。
   const shouldRecheckFailedDownload = pendingFailedDownloadRecheck;
   pendingFailedDownloadRecheck = false;
-  if (shouldRecheckFailedDownload && !pendingChannel && !activeForceAutoUpdateListener) {
+  if (shouldRecheckFailedDownload && !pendingChannel) {
     queueMicrotask(() => recheckAfterDownload?.("download-failed"));
   }
   if (!pendingChannel) {
@@ -350,9 +328,15 @@ function settleAutoUpdateCheckResult(
   }
 }
 
-function shouldIgnoreStaleAvailableUpdate(infoChannel: ElectronReleaseChannel | null): boolean {
-  const expectedChannel = activeAutoUpdateCheckChannel ?? availableUpdateChannel;
-  return Boolean(infoChannel && infoChannel !== expectedChannel);
+function shouldIgnoreStaleUpdate(infoChannel: ElectronReleaseChannel | null): boolean {
+  // 通道切换会延迟到检查收口。旧通道既不能启动下载，也不能以“无更新”清除待展示说明。
+  const expectedChannel =
+    pendingManifestReleaseChannelRefresh ?? activeAutoUpdateCheckChannel ?? availableUpdateChannel;
+  if (!infoChannel || infoChannel === expectedChannel) return false;
+  logger.info(
+    `[auto-update] ignore stale update channel=${infoChannel} expected=${expectedChannel}`,
+  );
+  return true;
 }
 
 // X3:ready 包必须仍是当前目标。renderer 可能因旧 UpdateReady 缓存残留而展示“重启以更新”,
@@ -389,16 +373,6 @@ function buildUpdateAvailableState(
   };
 }
 
-function notifyForceAutoUpdate(state: ForceAutoUpdateState) {
-  activeForceAutoUpdateListener?.(state);
-}
-
-function getForceAutoUpdateNoUpdateMessage(): string {
-  return menuLocale === "zh-CN"
-    ? "未找到可安装更新，请使用手动升级。"
-    : "No installable update was found. Use manual update instead.";
-}
-
 function normalizeProgressPercent(progress: unknown): string | undefined {
   if (typeof progress !== "object" || progress === null || !("percent" in progress)) {
     return undefined;
@@ -410,19 +384,6 @@ function normalizeProgressPercent(progress: unknown): string | undefined {
   }
 
   return Math.max(0, Math.min(100, percent)).toFixed(0);
-}
-
-function logForceAutoUpdateProgress(progress: string | undefined) {
-  if (!progress) {
-    return;
-  }
-
-  const bucket = Math.floor(Number(progress) / 10) * 10;
-  if (bucket === forceAutoUpdateLastLoggedProgressBucket) {
-    return;
-  }
-  forceAutoUpdateLastLoggedProgressBucket = bucket;
-  logger.info(`[force-update] 自动升级下载进度 ${progress}%`);
 }
 
 function buildDownloadProgressState(
@@ -441,33 +402,16 @@ function buildDownloadProgressState(
 }
 
 async function quitAndInstallUpdate(rejectUnavailable = false) {
-  if (
-    menuState.kind === "update-downloaded" &&
-    readyUpdateVersion &&
-    readyUpdateRestoredFromPendingReleaseNotes
-  ) {
-    const restoredVersion = readyUpdateVersion;
-    const restoredReleaseNotes = readyUpdateReleaseNotes;
-    const restoredChannel = readyUpdateChannel ?? availableUpdateChannel;
-    logger.warn(
-      `[auto-update] restage restored pending update before install version=${restoredVersion}`,
-    );
-    clearReadyUpdateState();
-    availableUpdateReleaseNotes = restoredReleaseNotes;
-    setAutoUpdaterMenuState(
-      buildUpdateAvailableState(restoredVersion, restoredReleaseNotes, restoredChannel),
-    );
-    if (await shouldAutoDownloadAndInstallUpdates(autoUpdaterSettingService)) {
-      downloadAvailableUpdate("restored-pending-install");
+  if (!isReadyUpdateCurrentTarget()) {
+    if (
+      menuState.kind === "idle" &&
+      pendingPostUpdateReleaseNotes &&
+      isPendingReleaseNotesForFutureVersion(pendingPostUpdateReleaseNotes)
+    ) {
+      // 冷启动检查失败后，旧窗口的安装请求只能要求重查。未确认前直接下载会触发
+      // electron-updater 的 “Please check update first”，也不能向窗口应答安装已接管。
+      recheckAfterDownload?.("restored-pending-install");
     }
-    return;
-  }
-
-  if (
-    menuState.kind !== "update-downloaded" ||
-    !readyUpdateVersion ||
-    !isReadyUpdateCurrentTarget()
-  ) {
     // renderer 可能因为旧 UpdateReady 缓存残留而展示“重启以更新”，
     // 但 main 在 staging error 后已经清掉 ready。此时不能再执行退出准备或调用
     // quitAndInstall，否则会杀掉 host 进程却没有安装器接管，表现成按钮没反应。
@@ -960,13 +904,9 @@ function shouldDiscardStalePendingReleaseNotes(
     return false;
   }
 
-  const pendingCoerced = semver.valid(semver.coerce(pending));
-  const appCoerced = semver.valid(semver.coerce(current));
-  if (!pendingCoerced || !appCoerced) {
-    return false;
-  }
-
-  return semver.lt(pendingCoerced, appCoerced);
+  const pendingSemver = normalizeVersionForCompare(pending);
+  const currentSemver = normalizeVersionForCompare(current);
+  return Boolean(pendingSemver && currentSemver && semver.lt(pendingSemver, currentSemver));
 }
 
 function isPendingReleaseNotesForFutureVersion(payload: PostUpdateReleaseNotesPayload): boolean {
@@ -1031,7 +971,6 @@ function clearReadyUpdateState() {
   readyUpdateVersion = null;
   readyUpdateReleaseNotes = null;
   readyUpdateChannel = null;
-  readyUpdateRestoredFromPendingReleaseNotes = false;
 }
 
 function clearPersistedPostUpdateReleaseNotesForVersion(version: string, reason: string) {
@@ -1117,13 +1056,8 @@ function handleAutoUpdateFailure(error: unknown, source: string) {
   }
 
   logger.error(`[auto-update] ${source}:`, error);
-  // X3:检查失败时若已有可见更新目标,保留该目标(用户仍可下载/安装),不清空 available/downloading。
-  if (
-    source.endsWith("check failed") &&
-    hasVisibleUpdateTarget(menuState) &&
-    !activeForceAutoUpdateListener
-  ) {
-    notifyForceAutoUpdate({ kind: "error", message });
+  // 检查失败不应让已发现的版本或下载进度消失。
+  if (source.endsWith("check failed") && hasVisibleUpdateTarget(menuState)) {
     sendManualCheckResult({ kind: "error", message });
     return;
   }
@@ -1140,7 +1074,7 @@ function handleAutoUpdateFailure(error: unknown, source: string) {
   }
   clearAvailableUpdateState();
   clearDownloadingUpdateState();
-  if (failedDownload?.version && !readyUpdateVersion && !activeForceAutoUpdateListener) {
+  if (failedDownload?.version && !readyUpdateVersion) {
     // 用户点击“下载更新”后如果下载启动或 staging 很快失败，
     // 清空 available/downloading 并广播 idle 会让 renderer 入口和弹窗同时消失。
     // 失败并不等同于用户跳过该版本，应退回“发现更新”状态，让用户能看到并重试下载。
@@ -1160,12 +1094,8 @@ function handleAutoUpdateFailure(error: unknown, source: string) {
         : { kind: "idle", enabled: true },
     );
   }
-  notifyForceAutoUpdate({ kind: "error", message });
   sendManualCheckResult({ kind: "error", message });
-  // X3:下载失败也是一次下载结束,无论来自 Promise reject 还是 error 事件。
-  // 没有强更在进行时立即复查,避免弱网失败期间错过更高版本。
-  // 失败可能发生在启动检查的结果处理里,此时记下原因,等这次检查收口后再查。
-  if (failedDownload && !activeForceAutoUpdateListener) {
+  if (failedDownload) {
     recheckAfterDownload?.("download-failed");
   }
 }
@@ -1175,7 +1105,7 @@ async function isSkippedUpdateVersion(
   channel: ElectronReleaseChannel,
   settingService: SettingServiceLike | undefined,
 ): Promise<boolean> {
-  if (!settingService || activeForceAutoUpdateListener) {
+  if (!settingService) {
     return false;
   }
 
@@ -1213,11 +1143,6 @@ async function skipAvailableUpdateVersion(
   version: string,
   settingService: SettingServiceLike | undefined,
 ): Promise<void> {
-  if (activeForceAutoUpdateListener) {
-    logger.info(`[auto-update] ignore skip version=${version}: force update active`);
-    return;
-  }
-
   if (
     (menuState.kind !== "update-available" && menuState.kind !== "download-progress") ||
     menuState.version !== version
@@ -1331,12 +1256,6 @@ function downloadAvailableUpdate(reason = "renderer") {
   // electron-updater 如果命中本地已下载缓存，会在 downloadUpdate() 内直接触发
   // update-downloaded。这里不能先广播 0% 下载态，否则用户会先看到“下载中”，
   // 再跳到“已下载”；真实下载态改由第一条 download-progress 事件驱动。
-  notifyForceAutoUpdate({
-    kind: "downloading",
-    version: downloadingUpdateVersion,
-    progress: "0",
-  });
-
   const cancellationToken = new CancellationToken();
   downloadCancellationToken = cancellationToken;
   void autoUpdater
@@ -1346,8 +1265,7 @@ function downloadAvailableUpdate(reason = "renderer") {
         logger.info(`[auto-update] ${reason} download cancelled`);
         return;
       }
-      // 下载由用户点击或强更 gate 显式触发，Promise reject 也必须立即反馈。
-      // 不能只依赖 electron-updater 后续是否额外触发 error 事件，否则 UI 会卡在下载态。
+      // Promise 拒绝后不一定还有 error 事件，立即退出下载态。
       handleAutoUpdateFailure(error, "download update failed");
     })
     .finally(() => {
@@ -1359,11 +1277,6 @@ function downloadAvailableUpdate(reason = "renderer") {
 }
 
 function cancelDownloadingUpdate(reason = "renderer") {
-  if (activeForceAutoUpdateListener) {
-    logger.info(`[auto-update] skip ${reason} cancel download: force update active`);
-    return;
-  }
-
   if (menuState.kind !== "download-progress" || !downloadCancellationToken) {
     logger.info(`[auto-update] skip ${reason} cancel download: state=${menuState.kind}`);
     return;
@@ -1409,6 +1322,8 @@ export function setAutoUpdaterMenuLocale(locale: Locale) {
 
 export async function hydratePendingPostUpdateReleaseNotes(settingService: SettingServiceLike) {
   const settings = await settingService.get();
+  // 这里只恢复安装后要展示的说明。此时尚未选择更新源，甚至可能是禁用更新的发行包。
+  // 缓存必须由本进程检查并经 downloadUpdate 验证，只有 update-downloaded 能建立安装上下文。
   pendingPostUpdateReleaseNotes = settings.pendingPostUpdateReleaseNotes ?? null;
   deliveredPostUpdateReleaseNotesWebContentsId = null;
 
@@ -1431,22 +1346,6 @@ export async function hydratePendingPostUpdateReleaseNotes(settingService: Setti
     await clearPendingPostUpdateReleaseNotes(
       settingService,
       "hydrate-pending-older-than-installed-app",
-    );
-  }
-
-  if (
-    pendingPostUpdateReleaseNotes &&
-    isPendingReleaseNotesForFutureVersion(pendingPostUpdateReleaseNotes)
-  ) {
-    // 用户下载完成但尚未安装时重启应用，electron-updater 的内存 ready 状态会丢失，
-    // 但本地 pending 包和版本说明仍在。这里用“pending 版本高于当前版本”恢复待安装状态，
-    // 避免已有缓存时仍提示“下载更新”，点击后又被 dev staging 错误打回 idle。
-    readyUpdateVersion = pendingPostUpdateReleaseNotes.version;
-    readyUpdateReleaseNotes = pendingPostUpdateReleaseNotes;
-    readyUpdateRestoredFromPendingReleaseNotes = true;
-    setAutoUpdaterMenuState(buildUpdateDownloadedState(readyUpdateVersion));
-    logger.info(
-      `[auto-update] restored ready update from pending release notes version=${readyUpdateVersion}`,
     );
   }
 }
@@ -1684,8 +1583,6 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
 
     checkForUpdatesPromise
       .catch((err) => {
-        // 强更弹窗可能复用启动期后台检查；如果 checkForUpdates 直接 reject 且没有后续 error 事件，
-        // 只写日志会让弹窗停在 checking。这里复用失败收敛逻辑，把状态恢复并反馈给强更监听。
         handleAutoUpdateFailure(err, `${reason} check failed`);
       })
       .finally(() => {
@@ -1719,18 +1616,13 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
   autoUpdater.on("update-available", (info: UpdateDownloadedInfoLike) => {
     logger.info(`[auto-update] new version available: ${info.version}`);
     const infoChannel = readUpdateInfoReleaseChannel(info);
-    if (shouldIgnoreStaleAvailableUpdate(infoChannel)) {
-      // 用户切换“接收 preview 版本”时，旧通道的 manifest 请求可能晚于新请求返回。
-      // 旧结果如果继续写 menuState，或提前结束当前 generation，会让独立更新弹窗继续显示旧版本/旧 release notes。
-      logger.info(
-        `[auto-update] ignore stale update channel=${infoChannel} expected=${activeAutoUpdateCheckChannel ?? availableUpdateChannel} version=${info.version}`,
-      );
+    if (shouldIgnoreStaleUpdate(infoChannel)) {
       return;
     }
 
     void settleAutoUpdateCheckResult("update available", async () => {
-      if (!shouldDownloadAvailableUpdate(info.version)) {
-        const readyVersion = readyUpdateVersion ?? info.version;
+      if (readyUpdateVersion && !isVersionGreaterThan(info.version, readyUpdateVersion)) {
+        const readyVersion = readyUpdateVersion;
         logger.info(
           `[auto-update] keep downloaded update version=${readyVersion}; remote=${info.version}`,
         );
@@ -1740,7 +1632,10 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
       }
 
       const channel = infoChannel ?? availableUpdateChannel;
-      if (await isSkippedUpdateVersion(info.version, channel, options.settingService)) {
+      const skipped = await isSkippedUpdateVersion(info.version, channel, options.settingService);
+      // 读设置期间用户仍能切换通道，写菜单和启动下载前都要复核这次检查的归属。
+      if (shouldIgnoreStaleUpdate(infoChannel)) return;
+      if (skipped) {
         logger.info(
           `[auto-update] ignore skipped update channel=${channel} version=${info.version}`,
         );
@@ -1754,23 +1649,13 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
       }
 
       availableUpdateReleaseNotes = toPostUpdateReleaseNotesPayload(info);
-      if (readyUpdateRestoredFromPendingReleaseNotes) {
-        // pendingPostUpdateReleaseNotes 只能证明“曾经下载完成并持久化了版本说明”，
-        // 不能恢复当前进程里的 electron-updater downloadedUpdateHelper、Squirrel.Mac proxy server
-        // 或 native staged update。遇到 manifest 再次确认同版本可用时必须清掉伪 ready，
-        // 重新 downloadUpdate，让缓存命中/重新下载后的 update-downloaded 建立真实安装上下文。
-        clearReadyUpdateState();
-      }
       setAutoUpdaterMenuState(
         buildUpdateAvailableState(info.version, availableUpdateReleaseNotes, channel),
       );
 
-      if (activeForceAutoUpdateListener) {
-        downloadAvailableUpdate("force-update");
-        return;
-      }
-
-      if (await shouldAutoDownloadAndInstallUpdates(options.settingService)) {
+      const autoDownload = await shouldAutoDownloadAndInstallUpdates(options.settingService);
+      if (shouldIgnoreStaleUpdate(infoChannel)) return;
+      if (autoDownload) {
         // 功能原因：自动下载偏好属于 main 进程更新状态机，不能依赖 renderer 弹窗是否打开。
         // 检测到更新后复用手动下载入口，保持取消、缓存命中、失败恢复等行为完全一致。
         downloadAvailableUpdate("auto-download");
@@ -1789,6 +1674,9 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
   });
 
   autoUpdater.on("update-not-available", (info) => {
+    if (shouldIgnoreStaleUpdate(readUpdateInfoReleaseChannel(info))) {
+      return;
+    }
     void settleAutoUpdateCheckResult("update not available", () => {
       logger.info(
         `[auto-update] already up to date (local=${getCurrentAppVersionForUpdate()}, remote=${info.version})`,
@@ -1810,14 +1698,20 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
         return;
       }
 
+      if (
+        !readyUpdateVersion &&
+        pendingPostUpdateReleaseNotes &&
+        isPendingReleaseNotesForFutureVersion(pendingPostUpdateReleaseNotes)
+      ) {
+        // 当前通道明确撤回了尚未安装的更新。失败或离线不代表撤回，不能在错误路径删除说明。
+        clearPersistedPostUpdateReleaseNotesForVersion(
+          pendingPostUpdateReleaseNotes.version,
+          "remote-no-longer-offers-pending-update",
+        );
+      }
       clearAvailableUpdateState();
       clearDownloadingUpdateState();
       setAutoUpdaterMenuState({ kind: "idle", enabled: true });
-      // 强制升级弹窗复用启动期检查时，也必须在无可用更新时给出闭环反馈，避免一直停在 checking。
-      notifyForceAutoUpdate({
-        kind: "error",
-        message: getForceAutoUpdateNoUpdateMessage(),
-      });
       sendManualCheckResult({
         kind: "up-to-date",
         currentVersion: getCurrentAppVersionForUpdate(),
@@ -1849,17 +1743,10 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
         totalBytes: progress.total,
       }),
     );
-    logForceAutoUpdateProgress(normalizedProgress);
-    notifyForceAutoUpdate({
-      kind: "downloading",
-      ...(downloadingUpdateVersion ? { version: downloadingUpdateVersion } : {}),
-      progress: normalizedProgress,
-    });
   });
 
   autoUpdater.on("update-downloaded", (info: UpdateDownloadedInfoLike) => {
     readyUpdateVersion = info.version;
-    readyUpdateRestoredFromPendingReleaseNotes = false;
     readyUpdateChannel = downloadingUpdateChannel ?? availableUpdateChannel;
     readyUpdateReleaseNotes =
       toPostUpdateReleaseNotesPayload(info) ?? downloadingUpdateReleaseNotes;
@@ -1869,17 +1756,7 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
       `[auto-update] downloaded: ${info.version}, ${process.platform === "win32" ? "waiting for explicit install" : "ready to install on quit or explicit install"}`,
     );
     setAutoUpdaterMenuState(buildUpdateDownloadedState(info.version));
-    notifyForceAutoUpdate({ kind: "ready", version: info.version });
-    // X3:下载完成也复查一次——已展示的目标可能已被 feed 推进到更高版本,
-    // 复查能及时发现并替换目标(强更进行中不复查,避免打断安装)。
-    if (!activeForceAutoUpdateListener) {
-      recheckAfterDownload?.("download-finished");
-    }
-
-    if (activeForceAutoUpdateListener) {
-      notifyForceAutoUpdate({ kind: "installing" });
-      void quitAndInstallUpdate();
-    }
+    recheckAfterDownload?.("download-finished");
 
     if (options.settingService) {
       const releaseNotesPayload = readyUpdateReleaseNotes;
@@ -1904,11 +1781,24 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
     }
   });
 
-  autoUpdater.on("error", (err) => {
+  autoUpdater.on("error", (err, message) => {
     if (shouldIgnoreCancelledDownloadError(err)) {
       // electron-updater 在取消下载后可能异步补发 error("cancelled")。
       // 用户取消已经把状态恢复到可重试的 update-available，迟到取消事件不能再清空入口。
       logger.info("[auto-update] ignore delayed error from cancelled download");
+      return;
+    }
+
+    // electron-updater 检查失败会先发带说明的 error，再以同一错误拒绝检查 Promise。
+    // 由检查入口收口，避免先把可见目标误当作暂存失败清除。原生 Squirrel 错误只传 err；
+    // 下载、安装期间的错误也仍由下方处理。
+    if (
+      message !== undefined &&
+      checkForUpdatesInFlight &&
+      hasVisibleUpdateTarget(menuState) &&
+      !downloadingUpdateVersion &&
+      !quitAndInstallInFlight
+    ) {
       return;
     }
 
@@ -1978,92 +1868,6 @@ function ensureAutoUpdatePollInterval() {
     recheckAfterDownload?.("poll");
   }, nextInterval);
   autoUpdatePollTimer.unref?.();
-}
-
-export function requestForceAutoUpdate(
-  onStateChange: (state: ForceAutoUpdateState) => void,
-  reason = "force-update",
-  _minimumVersion?: string,
-) {
-  const dispose = () => {
-    if (activeForceAutoUpdateListener === onStateChange) {
-      activeForceAutoUpdateListener = null;
-    }
-  };
-
-  activeForceAutoUpdateListener = onStateChange;
-  forceAutoUpdateLastLoggedProgressBucket = null;
-  logger.info(`[force-update] 自动升级开始 reason=${reason}`);
-  onStateChange({ kind: "checking" });
-
-  if (!canUseAutoUpdaterInCurrentRuntime()) {
-    const message = "not packaged";
-    logger.info(`[force-update] 自动升级跳过：${message}`);
-    onStateChange({ kind: "dev-skipped", message });
-    return dispose;
-  }
-
-  if (autoUpdateUnavailableOnDarwinRelease) {
-    // CE 当前不接线远端强更门（index.ts 显式跳过 /api/v1/client/configs 检查），此分支纯防御：
-    // 若将来启用社区版自己的强更策略，darwin 正式包不能走 checkForUpdates（必 404），
-    // 复用 dev-skipped 通道把原因带给强更弹窗（弹窗手动升级 / 退出按钮仍可用）。
-    const message =
-      menuLocale === "zh-CN"
-        ? "macOS 正式包暂不支持自动更新，请使用手动升级"
-        : "Auto update is not available in macOS release builds; use manual update instead";
-    logger.info(`[force-update] 自动升级跳过：${message}`);
-    onStateChange({ kind: "dev-skipped", message });
-    return dispose;
-  }
-
-  if (menuState.kind === "update-downloaded") {
-    onStateChange({ kind: "installing" });
-    void quitAndInstallUpdate();
-    return dispose;
-  }
-
-  if (menuState.kind === "update-available") {
-    downloadAvailableUpdate("force-update");
-    return dispose;
-  }
-
-  if (menuState.kind === "download-progress") {
-    onStateChange({
-      kind: "downloading",
-      ...("version" in menuState && menuState.version ? { version: menuState.version } : {}),
-      progress: menuState.progress,
-    });
-    return dispose;
-  }
-
-  if (checkForUpdatesInFlight) {
-    logger.info(`[force-update] 自动升级复用进行中的更新检查`);
-    return dispose;
-  }
-
-  const checkId = beginAutoUpdateCheck();
-  setAutoUpdaterMenuState({ kind: "checking", enabled: false });
-  autoUpdater
-    .checkForUpdates()
-    .catch((err) => {
-      const message = err instanceof Error ? err.message : String(err);
-      logger.error(`[auto-update] ${reason} check failed:`, err);
-      setAutoUpdaterMenuState(
-        readyUpdateVersion
-          ? buildUpdateDownloadedState(readyUpdateVersion)
-          : { kind: "idle", enabled: true },
-      );
-      onStateChange({ kind: "error", message });
-    })
-    .finally(() => {
-      finishAutoUpdateCheck(reason, checkId);
-    });
-
-  return () => {
-    if (activeForceAutoUpdateListener === onStateChange) {
-      activeForceAutoUpdateListener = null;
-    }
-  };
 }
 
 export function checkForUpdateMenuClick(originWindow?: BrowserWindow | null) {

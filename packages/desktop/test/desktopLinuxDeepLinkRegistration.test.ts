@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ZCODE_PRODUCT_FLAVOR } from "@zcode/shared";
 import { resolveLinuxDesktopFileNameForFlavor } from "../scripts/desktop-product-identity.mjs";
 import { registerLinuxDeepLinkProtocol } from "../src/main/desktopLinuxDeepLinkRegistration.js";
+import { stubApp } from "./support/electronStub.mjs";
 
 /**
  * Linux zcode:// deep link 注册的身份对齐契约。
@@ -63,17 +73,27 @@ function createHarness(prefix: string): Harness {
 
 function runRegistration(
   harness: Harness,
-  options: { desktopFileName?: string; xdgStatus?: number } = {},
+  options: {
+    desktopFileName?: string;
+    productName?: string;
+    appImage?: string;
+    iconSourcePath?: string;
+    xdgStatus?: number;
+  } = {},
 ): void {
   registerLinuxDeepLinkProtocol({
     executablePath: "/opt/ZCode-CE/zcode-ce",
     homeDir: harness.homeDir,
-    productName: "ZCode-CE",
-    env: { XDG_DATA_HOME: harness.dataHome },
+    productName: options.productName ?? "ZCode-CE",
+    env: { XDG_DATA_HOME: harness.dataHome, APPIMAGE: options.appImage },
+    iconSourcePath: options.iconSourcePath,
     argv: ["/opt/ZCode-CE/zcode-ce"],
     logger: {
       info: (...args: unknown[]) => harness.logs.push("INFO " + args.map(String).join(" ")),
       warn: (...args: unknown[]) => harness.logs.push("WARN " + args.map(String).join(" ")),
+    },
+    registerElectronProtocolClient: () => {
+      harness.commands.push(["electron"]);
     },
     runCommand: (command, args) => {
       harness.commands.push([command, ...args]);
@@ -178,10 +198,161 @@ test("用户手写的同名条目（无归属标记）保留不清理", () => {
 
     assert.equal(existsSync(handWritten), true, "无归属标记的条目是用户自定义，不许删");
     assert.match(readFileSync(handWritten, "utf8"), /My Custom/);
+    assert.deepEqual(harness.commands, [], "用户项遮蔽系统项，不能把它注册为默认处理器");
+    assert.ok(!harness.logs.some((line) => line.includes("已指向系统级")));
   } finally {
     harness.dispose();
   }
 });
+
+test("没有系统级条目时也保留其他身份的同名用户条目，不请求默认关联", (t) => {
+  const harness = createHarness("ce-deeplink-other-owner-");
+  t.after(harness.dispose);
+  const ownPath = userDesktopPath(harness, "zcode-ce.desktop");
+  const otherEntry = "[Desktop Entry]\nComment=ZCode-CE Preview Desktop App\nExec=custom %U\n";
+  mkdirSync(join(harness.dataHome, "applications"), { recursive: true });
+  writeFileSync(ownPath, otherEntry);
+
+  runRegistration(harness, { desktopFileName: "zcode-ce.desktop" });
+
+  assert.equal(readFileSync(ownPath, "utf8"), otherEntry);
+  assert.deepEqual(harness.commands, []);
+  assert.ok(harness.logs.some((line) => line.startsWith("WARN")));
+});
+
+test(
+  "用户级条目是符号链接时，即使目标含归属标记也不改写或注册",
+  {
+    skip: process.platform === "win32",
+  },
+  (t) => {
+    const harness = createHarness("ce-deeplink-symlink-");
+    t.after(harness.dispose);
+    const target = userDesktopPath(harness, "custom.desktop");
+    const original = "[Desktop Entry]\nComment=ZCode-CE Desktop App\nExec=custom %U\n";
+    mkdirSync(join(harness.dataHome, "applications"), { recursive: true });
+    writeFileSync(target, original);
+    symlinkSync(target, userDesktopPath(harness, "zcode-ce.desktop"));
+
+    runRegistration(harness, { desktopFileName: "zcode-ce.desktop" });
+
+    assert.equal(readFileSync(target, "utf8"), original);
+    assert.deepEqual(harness.commands, []);
+  },
+);
+
+test(
+  "AppImage 桌面条目的图标按身份安装，不覆盖官方图标或跟随用户链接",
+  {
+    skip: process.platform === "win32",
+  },
+  (t) => {
+    const harness = createHarness("ce-appimage-icons-");
+    t.after(harness.dispose);
+    const icons = join(harness.dataHome, "icons/hicolor/512x512/apps");
+    mkdirSync(icons, { recursive: true });
+    const official = join(icons, "zcode.png");
+    writeFileSync(official, "official");
+    const source = join(harness.root, "icon.png");
+    for (const name of ["zcode-ce", "zcode-ce-preview"]) {
+      writeFileSync(source, name);
+      runRegistration(harness, {
+        appImage: `/opt/${name}.AppImage`,
+        desktopFileName: `${name}.desktop`,
+        iconSourcePath: source,
+      });
+      const entry = readFileSync(userDesktopPath(harness, `${name}.desktop`), "utf8");
+      assert.ok(entry.split("\n").includes(`Icon=${name}`));
+      assert.equal(readFileSync(join(icons, `${name}.png`), "utf8"), name);
+    }
+    assert.equal(readFileSync(join(icons, "zcode-ce.png"), "utf8"), "zcode-ce");
+    const linked = join(icons, "zcode-ce-preview.png");
+    rmSync(linked);
+    symlinkSync(official, linked);
+    runRegistration(harness, {
+      appImage: "/opt/preview.AppImage",
+      desktopFileName: "zcode-ce-preview.desktop",
+      iconSourcePath: source,
+    });
+    assert.equal(readFileSync(official, "utf8"), "official");
+  },
+);
+
+test("Preview 与正式版并存时只更新自身的旧 AppImage 条目，使用同一个 zcode 协议", (t) => {
+  const harness = createHarness("ce-deeplink-preview-");
+  t.after(harness.dispose);
+  const stablePath = join(harness.systemDir, "zcode-ce.desktop");
+  const stableEntry = "[Desktop Entry]\nName=ZCode-CE\nExec=zcode-ce %U\n";
+  writeFileSync(stablePath, stableEntry);
+  const previewPath = userDesktopPath(harness, "zcode-ce-preview.desktop");
+  mkdirSync(join(harness.dataHome, "applications"), { recursive: true });
+  writeFileSync(
+    previewPath,
+    "[Desktop Entry]\r\nComment=ZCode-CE Preview Desktop App\r\nExec=old %U\r\n",
+  );
+
+  runRegistration(harness, {
+    desktopFileName: "zcode-ce-preview.desktop",
+    productName: "ZCode-CE Preview",
+    appImage: "/opt/ZCode-CE Preview.AppImage",
+  });
+
+  assert.equal(readFileSync(stablePath, "utf8"), stableEntry);
+  const entry = readFileSync(previewPath, "utf8");
+  assert.match(entry, /^Exec="\/opt\/ZCode-CE Preview\.AppImage" %U$/m);
+  assert.match(entry, /^Comment=ZCode-CE Preview Desktop App$/m);
+  assert.deepEqual(harness.commands, [
+    ["electron"],
+    ["update-desktop-database", join(harness.dataHome, "applications")],
+    ["xdg-mime", "default", "zcode-ce-preview.desktop", "x-scheme-handler/zcode"],
+  ]);
+});
+
+test(
+  "Linux 打包入口遇到同名用户项时，不能在归属检查前让 Electron 更改关联",
+  {
+    skip: process.platform !== "linux",
+  },
+  async (t) => {
+    // 静态导入主进程入口会先加载真实 Electron；必须在注册测试解析器后再加载。
+    register(new URL("./support/stubResolver.mjs", import.meta.url));
+    const { registerDeepLinkProtocol } = await import("../src/main/desktopOAuthDeepLink.js");
+    const harness = createHarness("ce-deeplink-packaged-");
+    t.after(harness.dispose);
+    const desktopFileName = resolveLinuxDesktopFileNameForFlavor(ZCODE_PRODUCT_FLAVOR);
+    const customPath = userDesktopPath(harness, desktopFileName);
+    const customEntry = "[Desktop Entry]\nName=Custom\nExec=custom %U\n";
+    mkdirSync(join(harness.dataHome, "applications"), { recursive: true });
+    writeFileSync(customPath, customEntry);
+
+    const previousEnv = process.env;
+    const previousPackaged = stubApp.isPackaged;
+    t.after(() => {
+      process.env = previousEnv;
+      stubApp.isPackaged = previousPackaged;
+      Reflect.deleteProperty(stubApp, "name");
+      stubApp.resetProtocolClientCalls();
+    });
+    // 即使归属检查回归，测试进程也找不到系统的 xdg 命令，更不会写入真实用户目录。
+    process.env = {
+      PATH: harness.root,
+      XDG_DATA_HOME: harness.dataHome,
+      XDG_DATA_DIRS: harness.systemDir,
+    };
+    Object.assign(stubApp, {
+      isPackaged: true,
+      name: ZCODE_PRODUCT_FLAVOR === "preview" ? "ZCode-CE Preview" : "ZCode-CE",
+    });
+    registerDeepLinkProtocol({
+      info: (message) => harness.logs.push(String(message)),
+      warn: (message) => harness.logs.push(String(message)),
+    });
+
+    assert.deepEqual(stubApp.protocolClientCalls, []);
+    assert.equal(readFileSync(customPath, "utf8"), customEntry);
+    assert.ok(harness.logs.some((line) => line.includes("跳过协议注册")));
+  },
+);
 
 test("日志如实说明 handler 由谁提供，不把没写文件说成注册成功", () => {
   const harness = createHarness("ce-deeplink-log-");

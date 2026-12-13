@@ -5,6 +5,8 @@ import type { ZCodeArchivedTaskDeletionResult } from "@zcode/services";
 import {
   CONTROLLER_TASKS_INDEX_TOPIC,
   CONTROLLER_WORKSPACES_TOPIC,
+  resolveSessionTaskStatus,
+  type SessionSummary,
   type ControllerSubscribeResult,
   type WindowHostControllerTaskDelta,
   type WindowHostControllerTaskFrame,
@@ -41,12 +43,13 @@ interface WindowHostControllerTaskMembership {
 
 export interface WindowHostControllerSessionOverlay {
   taskId: string;
-  liveStatus: WindowHostControllerTaskRow["liveStatus"];
+  waiting: boolean;
+  lastOutcome?: SessionSummary["lastOutcome"];
   title?: string;
   titleSource?: "default" | "generated" | "custom";
   updatedAt?: number;
   pendingInteraction?: ZCodeTaskMeta["pendingInteraction"];
-  activity?: NonNullable<WindowHostControllerTaskRow["activity"]>;
+  activity: NonNullable<WindowHostControllerTaskRow["activity"]>;
 }
 
 export type WindowHostControllerMutation =
@@ -86,9 +89,9 @@ interface TopicState {
   seq: number;
 }
 
-function sourceKey(scope: WindowHostControllerSourceScope): string {
+export function sourceKey(scope: WindowHostControllerSourceScope | WindowHostTaskAddress): string {
   const workspaceKey = scope.workspaceIdentity?.trim() || scope.workspacePath;
-  return scope.kind === "remote"
+  return "remoteSessionId" in scope && scope.remoteSessionId != null
     ? `remote\0${scope.remoteSessionId}\0${workspaceKey}`
     : `local\0${workspaceKey}`;
 }
@@ -106,34 +109,11 @@ function taskKey(address: WindowHostTaskAddress): string {
   return `${address.remoteSessionId ?? "local"}\0${address.workspaceIdentity?.trim() || address.workspacePath}\0${address.taskId}`;
 }
 
-function defaultLiveStatus(meta: ZCodeTaskMeta): WindowHostControllerTaskRow["liveStatus"] {
-  // live overlay 缺失表示当前没有可证明的 runtime；SQLite 里的 running/interaction
-  // 可能来自上次进程退出，不能重新解释成当前运行或等待事实。
-  switch (meta.status) {
-    case "completed":
-      return "completed";
-    case "error":
-      return "error";
-    default:
-      return "idle";
-  }
-}
-
-function statusFromActivity(
-  activity: NonNullable<WindowHostControllerSessionOverlay["activity"]>,
-): ZCodeTaskMeta["status"] {
-  switch (activity.phase) {
-    case "prewarming":
-    case "running":
-      return "running";
-    case "completedSuccess":
-    case "completedInterrupted":
-      return "completed";
-    case "error":
-      return "error";
-    case "draft":
-      return undefined;
-  }
+export function persistedLiveStatus(
+  meta: ZCodeTaskMeta,
+): WindowHostControllerTaskRow["liveStatus"] {
+  // 旧进程落盘的 running 不是当前仍在运行的证据。
+  return meta.status === "completed" || meta.status === "error" ? meta.status : "idle";
 }
 
 function buildSourceRows(source: ControllerSource): Map<string, WindowHostControllerTaskRow> {
@@ -149,7 +129,10 @@ function buildSourceRows(source: ControllerSource): Map<string, WindowHostContro
           ...(shouldUseOverlayTitle ? { title: overlay.title } : {}),
           ...(overlay.titleSource === "custom" ? { titleOverridden: true } : {}),
           ...(overlay.updatedAt != null ? { updatedAt: overlay.updatedAt } : {}),
-          ...(overlay.activity ? { status: statusFromActivity(overlay.activity) } : {}),
+          status: resolveSessionTaskStatus(
+            { phase: overlay.activity.phase, lastOutcome: overlay.lastOutcome },
+            membership.meta.status,
+          ),
           pendingInteraction: overlay.pendingInteraction,
         }
       : membership.meta;
@@ -159,8 +142,12 @@ function buildSourceRows(source: ControllerSource): Map<string, WindowHostContro
       meta,
       membership: membership.membership,
       sourceAvailability: source.sourceAvailability,
-      liveStatus: overlay?.liveStatus ?? defaultLiveStatus(meta),
-      ...(overlay?.activity ? { activity: overlay.activity } : {}),
+      liveStatus: overlay?.waiting
+        ? "waiting"
+        : overlay && meta.status === "running"
+          ? "running"
+          : persistedLiveStatus(meta),
+      ...(overlay ? { activity: overlay.activity } : {}),
       ...(membership.searchSnippets ? { searchSnippets: membership.searchSnippets } : {}),
     });
   }
@@ -302,6 +289,17 @@ export function createWindowHostControllerProjection(options: { createId: () => 
         payload: { kind: "deltas", deltas },
       });
     }
+  }
+
+  function sourceForAddress(address: WindowHostTaskAddress): ControllerSource | undefined {
+    const source = sources.get(sourceKey(address));
+    // 索引键按 identity 归一，操作仍须与原始地址完全匹配，不能认领换代前的路径。
+    if (
+      source?.scope.workspacePath !== address.workspacePath ||
+      source.scope.workspaceIdentity !== address.workspaceIdentity
+    )
+      return undefined;
+    return source;
   }
 
   function requireSource(scope: WindowHostControllerSourceScope): ControllerSource {
@@ -469,6 +467,9 @@ export function createWindowHostControllerProjection(options: { createId: () => 
     },
 
     getTasks: allRows,
+    getTask(address: WindowHostTaskAddress) {
+      return sourceForAddress(address)?.rows.get(taskKey(address));
+    },
     getGroupedTaskFacts(): WindowHostControllerTaskRow[] {
       return allRows().filter((task) => !task.address.remoteSessionId);
     },
@@ -477,18 +478,7 @@ export function createWindowHostControllerProjection(options: { createId: () => 
       address: WindowHostTaskAddress,
       mutation: WindowHostControllerMutation,
     ): Promise<WindowHostControllerMutationResult> {
-      const source = Array.from(sources.values()).find((candidate) => {
-        if (candidate.scope.workspacePath !== address.workspacePath) {
-          return false;
-        }
-        if (candidate.scope.workspaceIdentity !== address.workspaceIdentity) {
-          return false;
-        }
-        if (candidate.scope.kind === "remote") {
-          return candidate.scope.remoteSessionId === address.remoteSessionId;
-        }
-        return address.remoteSessionId == null;
-      });
+      const source = sourceForAddress(address);
       if (
         !source ||
         (mutation.kind !== "delete-archived" &&

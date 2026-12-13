@@ -322,11 +322,19 @@ export function createModelId(modelId: string): ModelId {
 
 export type ModelMessageRole = "system" | "user" | "assistant" | "tool";
 
+/** 模型服务端的终态，属于同一个 assistant，不产生本地 tool 回复。 */
+export interface ModelProviderToolResult {
+  output: unknown;
+  isError?: boolean;
+  blockIndex?: number;
+}
+
 export interface ModelToolCall {
   id: string;
   name: string;
   input: unknown;
   providerExecuted?: boolean;
+  providerResult?: ModelProviderToolResult;
   /** 本次模型响应内的块到达序号，与 text / reasoning 块共用序号空间；旧数据可缺失。 */
   blockIndex?: number;
 }
@@ -730,11 +738,10 @@ export interface ModelSource {
   providerMetadata?: Record<string, unknown>;
 }
 
-export interface ModelToolResult {
+export interface ModelToolResult extends ModelProviderToolResult {
   id: string;
   name: string;
   input: unknown;
-  output: unknown;
   providerExecuted?: boolean;
   providerMetadata?: Record<string, unknown>;
 }
@@ -836,6 +843,10 @@ export type ModelStreamEvent =
   | {
       type: "tool_call";
       toolCall: ModelToolCall;
+    }
+  | {
+      type: "tool_result";
+      toolResult: ModelToolResult;
     }
   | {
       type: "finish";

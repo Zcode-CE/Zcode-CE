@@ -6,6 +6,7 @@ import type {
   RemoteControlRevokeResult,
   RemoteControlRotateTokenResult,
 } from "@zcode/shared";
+import { buildWebServiceUrl } from "./probe.js";
 import type { WebServiceStatus } from "./service.js";
 import { readWebServiceToken } from "./token.js";
 
@@ -139,9 +140,7 @@ export function createWebServiceConnectionPlane(
     if (status.state !== "running" || !status.host || !status.port) return null;
     const token = await readWebServiceToken(deps.tokenPath);
     if (!token) return null;
-    const host =
-      status.host.includes(":") && !status.host.startsWith("[") ? `[${status.host}]` : status.host;
-    return { base: `http://${host}:${String(status.port)}`, token };
+    return { base: buildWebServiceUrl(status.host, status.port), token };
   };
 
   /**
@@ -162,6 +161,7 @@ export function createWebServiceConnectionPlane(
     try {
       const response = await fetchImpl(url, {
         method: init.method,
+        redirect: "error",
         ...(init.body === undefined
           ? {}
           : { headers: { "content-type": "application/json" }, body: JSON.stringify(init.body) }),

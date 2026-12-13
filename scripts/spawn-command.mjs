@@ -49,21 +49,5 @@ export function runCommand(command, args, options = {}) {
 }
 
 export function runCommandAndReadStdout(command, args, options = {}) {
-  const runtimeOptions = resolveSpawnRuntimeOptions(command);
-  const spawnArgs = runtimeOptions.shell ? quoteArgsForWindowsShell(args) : args;
-  const result = spawnSync(command, spawnArgs, {
-    encoding: "utf8",
-    ...options,
-    ...runtimeOptions,
-  });
-
-  if (result.error) {
-    throw result.error;
-  }
-
-  if (typeof result.status === "number" && result.status !== 0) {
-    throw new Error(`${command} ${args.join(" ")} failed with code ${result.status}`);
-  }
-
-  return result.stdout;
+  return runCommand(command, args, { stdio: "pipe", encoding: "utf8", ...options }).stdout;
 }

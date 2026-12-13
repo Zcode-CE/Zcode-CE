@@ -81,9 +81,18 @@ export function createNavigationSlice(set: SetFn, get: GetFn) {
       return result.entry;
     },
 
-    removeTaskFromNavHistory: (taskId: string) => {
+    removeTaskFromNavHistory: (
+      workspacePath: string,
+      taskId: string,
+      workspaceIdentity?: string,
+    ) => {
       set((state) => ({
-        taskNavHistory: removeTaskFromHistory(state.taskNavHistory, taskId),
+        taskNavHistory: removeTaskFromHistory(
+          state.taskNavHistory,
+          workspacePath,
+          taskId,
+          workspaceIdentity,
+        ),
       }));
     },
   };

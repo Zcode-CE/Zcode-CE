@@ -366,8 +366,8 @@ const WEBVIEW_READY_TIMEOUT_MS = 30_000;
  *
  * ## 时序约束（issue #3 的直接成因，2026-10 修复）
  *
- * Electron 守卫（docs/api/webview-tag.md「The webview element must be loaded before
- * using the methods」；spec/webview-spec.ts 的「throws a custom error when an API method
+ * Electron 守卫（Electron webview 文档「The webview element must be loaded before
+ * using the methods」；Electron 的 webview-spec.ts 的「throws a custom error when an API method
  * is called before the event is emitted」）：在 attach 与首次 dom-ready 之前调用
  * `executeJavaScript` / `loadURL` 等 webview 方法会同步抛
  * "The WebView must be attached to the DOM and the dom-ready event emitted

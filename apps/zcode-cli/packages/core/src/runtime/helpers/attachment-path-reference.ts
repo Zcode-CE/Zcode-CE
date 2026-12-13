@@ -77,7 +77,8 @@ export function isDataOrArtifactUrl(content: string): boolean {
 }
 
 export function isTextLikePath(path: string): boolean {
-  return /\.(cjs|conf|cpp|cs|css|csv|go|h|hpp|html|ini|java|js|json|jsx|log|md|mjs|py|rs|sh|sql|toml|ts|tsx|txt|xml|yaml|yml)$/iu.test(
+  // 桌面和远端暂存按路径读取；遗漏 .mts/.cts 会让同一份源码在 Web 可读、路径提交却只剩二进制引用。
+  return /\.(cjs|conf|cpp|cs|css|csv|go|h|hpp|html|ini|java|js|json|jsx|log|md|mjs|py|rs|sh|sql|toml|[cm]?ts|tsx|txt|xml|yaml|yml)$/iu.test(
     path,
   );
 }

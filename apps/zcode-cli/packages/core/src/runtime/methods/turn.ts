@@ -64,6 +64,7 @@ import { appendBrowserTurnScreenshot } from "./browser-turn-screenshot.js";
 import { clearBrowserTurnState } from "../../repl/browser-turn-state.js";
 import { applySubmissionExecutionState, createTurnModel } from "./turn-model.js";
 import { rebuildContextPrefix } from "./context-refresh.js";
+import { querySourceForTask } from "./turn-model-step-usage.js";
 
 const TARGET_RUN_HEARTBEAT_MS = 15_000;
 
@@ -214,6 +215,17 @@ export async function executeTurnCommand(
       }
       let phaseStartedAt = startTurnPhase("context_initialization");
       if (this.contextInitialized) {
+        // 初始发现不能代表整个会话。只在主会话普通输入边界采纳一次新目录，
+        // 不在工具续跑、流式片段或模型重试时反复扫盘，也不改写已提交的对话。
+        if (
+          this.skillPort &&
+          querySourceForTask(this.config.taskType) === "main_turn" &&
+          compactInstructions === null &&
+          rewindCommand === null &&
+          options?.inputVisibility !== "model-only"
+        ) {
+          this.skillLoadOutcome = await this.discoverSkillsForContext(turnTraceContext);
+        }
         // 每个后续 model step 都按该步骤实际持有的 Model 重新投影 Context；
         // Session Selection 只决定未来创建哪个 Model，不能充当执行事实。
         rebuildContextPrefix(this, { model: admittedModel });

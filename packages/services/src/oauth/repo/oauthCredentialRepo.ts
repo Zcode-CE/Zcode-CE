@@ -1,5 +1,4 @@
-/* eslint-disable max-lines -- OAuth 凭据仓储集中维护 ZAI/BigModel 登录镜像 key 边界，拆分会让鉴权事实源更难追踪。 */
-import { Buffer } from "node:buffer";
+import { zaiUserProfile } from "../oauthProfileSchema.js";
 import type {
   OAuthLoginAttribution,
   OAuthProviderId,
@@ -7,14 +6,12 @@ import type {
   OAuthUserProfile,
 } from "@zcode/shared";
 import { BIGMODEL_PROVIDER_ID, isCredentialDecryptError, ZAI_PROVIDER_ID } from "@zcode/shared";
+import type { UnreadableCredential } from "@zcode/shared/credential-security";
 import {
   OAUTH_SESSION_REVISION_KEY,
   type OAuthSessionCredentialService,
 } from "../../credential/credential.js";
-import {
-  commitCredentialSessionChange,
-  type CommitCredentialSessionChangeOptions,
-} from "../../credential/credentialSessionRevision.js";
+import { commitCredentialSessionChange } from "../../credential/credentialSessionRevision.js";
 import { createServiceLogger } from "../../logger/serviceLogger.js";
 
 const ACTIVE_PROVIDER_KEY = "oauth:active_provider";
@@ -25,12 +22,24 @@ const log = createServiceLogger("oauthCredentialRepo");
 
 interface OAuthCredentialRepoOptions {
   providerIds?: readonly OAuthProviderId[];
-  onCorruptOAuthSessionCleared?: (providerIds: readonly OAuthProviderId[]) => Promise<void>;
 }
 
-/** OAuth 会话快照：会话键的明文集合（含版本键）。提交时整组比较，任何键被并发改过就丢弃本次结果。 */
+/** 不可读键只参与锁内比较，不能与「不存在」混用。 */
 export interface OAuthCredentialSnapshot {
   readonly values: Readonly<Record<string, string | null>>;
+  readonly unreadable: ReadonlyMap<string, UnreadableCredential>;
+}
+
+function unreadableSessionError(failure: UnreadableCredential): Error {
+  const error = failure.toError();
+  error.message +=
+    "。请重新登录；如需退出全部账号，可在使用同一数据目录的 CLI 中执行 zcode logout。";
+  return error;
+}
+
+function assertReadable(snapshot: OAuthCredentialSnapshot, key: string): void {
+  const failure = snapshot.unreadable.get(key);
+  if (failure) throw unreadableSessionError(failure);
 }
 
 /**
@@ -138,95 +147,6 @@ function providerChanges(change: OAuthProviderSessionChange): Record<string, str
   return changes;
 }
 
-function inferBase64ImageMimeType(decoded: Buffer): string {
-  if (
-    decoded.length >= 8 &&
-    decoded[0] === 0x89 &&
-    decoded[1] === 0x50 &&
-    decoded[2] === 0x4e &&
-    decoded[3] === 0x47
-  ) {
-    return "image/png";
-  }
-
-  if (decoded.length >= 3 && decoded[0] === 0xff && decoded[1] === 0xd8 && decoded[2] === 0xff) {
-    return "image/jpeg";
-  }
-
-  if (decoded.length >= 6 && decoded.toString("ascii", 0, 3) === "GIF") {
-    return "image/gif";
-  }
-
-  if (
-    decoded.length >= 12 &&
-    decoded.toString("ascii", 0, 4) === "RIFF" &&
-    decoded.toString("ascii", 8, 12) === "WEBP"
-  ) {
-    return "image/webp";
-  }
-
-  return "image/png";
-}
-
-function toBase64ImageDataUrl(raw: string): string | null {
-  const normalized = raw.replace(/\s/g, "");
-  if (normalized.length < 16 || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
-    return null;
-  }
-
-  const decoded = Buffer.from(normalized, "base64");
-  if (decoded.length === 0) {
-    return null;
-  }
-
-  const encoded = decoded.toString("base64").replace(/=+$/, "");
-  if (encoded !== normalized.replace(/=+$/, "")) {
-    return null;
-  }
-
-  return `data:${inferBase64ImageMimeType(decoded)};base64,${normalized}`;
-}
-
-function normalizeStoredZaiAvatarUrl(avatar: string | undefined): string | undefined {
-  const trimmed = avatar?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  if (/^data:image\/[^;]+;base64,/i.test(trimmed) || /^https?:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-
-  const dataUrl = toBase64ImageDataUrl(trimmed);
-  if (dataUrl) {
-    return dataUrl;
-  }
-
-  return trimmed;
-}
-
-function toOAuthUserProfileFromRawZaiUser(raw: Record<string, unknown>): OAuthUserProfile | null {
-  const id = typeof raw.user_id === "string" ? raw.user_id : "unknown";
-  const name = typeof raw.name === "string" ? raw.name.trim() : "";
-  const email = typeof raw.email === "string" ? raw.email : "";
-  const username = name || email || id;
-  const avatarUrl = normalizeStoredZaiAvatarUrl(
-    typeof raw.avatar === "string" ? raw.avatar : undefined,
-  );
-
-  if (!name && !email && id === "unknown") {
-    return null;
-  }
-
-  return {
-    id,
-    username,
-    displayName: username,
-    ...(avatarUrl ? { avatarUrl } : {}),
-    rawProfile: raw,
-  };
-}
-
 /** 解析已落盘的 user_info 明文；解析失败按「没有可信 profile」处理，不抛错。 */
 function parseStoredUserProfile(
   raw: string | null | undefined,
@@ -258,12 +178,15 @@ function parseStoredUserProfile(
     }
 
     if (provider === ZAI_PROVIDER_ID && typeof parsed === "object" && parsed !== null) {
-      // ZAI user_info 现在按后端 data.user 原样持久化，
-      // 启动恢复时需要从 user_id/name/avatar 重新映射展示字段。
-      const zaiProfile = toOAuthUserProfileFromRawZaiUser(parsed as Record<string, unknown>);
-      if (zaiProfile) {
-        return zaiProfile;
-      }
+      // 持久化的后端原始资料至少要能识别账号或显示名称，仅有头像不能用来恢复身份。
+      const user = parsed as Record<string, unknown>;
+      if (
+        !(typeof user.user_id === "string" && user.user_id !== "unknown") &&
+        !(typeof user.name === "string" && user.name.trim()) &&
+        !(typeof user.email === "string" && user.email)
+      )
+        return null;
+      return zaiUserProfile(user);
     }
   } catch {
     // ignore parse error and fallback to null
@@ -272,14 +195,7 @@ function parseStoredUserProfile(
   return null;
 }
 
-/**
- * OAuth 凭据仓储：统一 provider 命名空间。
- *
- * 写入全部走 SPEC §7 的批量契约：先从会话快照读明文，再在字段级合并，最后以整组 CAS +
- * 版本轮换提交。不这样做的代价很具体 —— 登录要写 token、user_info、active provider 三组键，
- * 逐键写入时另一个进程的登录能插进中间，落盘出「A 的 token + B 的 profile」；
- * 读-改-写还要求「读到的值」就是「比较的值」，所以快照与提交必须由同一份明文驱动。
- */
+/** 登录、刷新和退出按同一快照做整组 CAS，避免不同会话的 token 和身份交叉写入。 */
 export class OAuthCredentialRepo {
   private readonly knownProviderIds: OAuthProviderId[];
 
@@ -288,33 +204,40 @@ export class OAuthCredentialRepo {
     options: OAuthCredentialRepoOptions = {},
   ) {
     this.knownProviderIds = collectKnownOAuthProviderIds(options.providerIds);
-    this.onCorruptOAuthSessionCleared = options.onCorruptOAuthSessionCleared;
   }
-
-  private readonly onCorruptOAuthSessionCleared?: (
-    providerIds: readonly OAuthProviderId[],
-  ) => Promise<void>;
 
   async getActiveProvider(): Promise<OAuthProviderId | null> {
     return await this.loadActiveProvider();
   }
 
   async loadActiveProvider(): Promise<OAuthProviderId | null> {
-    const values = await this.loadValues([ACTIVE_PROVIDER_KEY]);
+    const values = await this.credentialService.loadMany([ACTIVE_PROVIDER_KEY]);
     return asOAuthProviderId(values[ACTIVE_PROVIDER_KEY]);
   }
 
   async loadActiveUserProfile(): Promise<OAuthUserProfile | null> {
-    const provider = await this.getActiveProvider();
-    return provider ? await this.loadUserProfile(provider) : null;
+    const snapshot = await this.captureSessionSnapshot();
+    const provider = this.readActiveProvider(snapshot);
+    return provider ? this.readUserProfile(snapshot, provider) : null;
+  }
+
+  /** 个人套餐只用业务 access。BigModel 旧记录可能是 JWT 镜像，不能把它送到业务域。 */
+  async loadAccessToken(provider: OAuthProviderId): Promise<string | null> {
+    const key = accessTokenKey(provider);
+    const values = await this.credentialService.loadMany(
+      provider === BIGMODEL_PROVIDER_ID ? [key, ZCODE_JWT_TOKEN_KEY] : [key],
+    );
+    const access = values[key]?.trim();
+    if (!access || access === values[ZCODE_JWT_TOKEN_KEY]?.trim()) return null;
+    return access;
   }
 
   async loadTokenSet(provider: OAuthProviderId): Promise<OAuthTokenSet | null> {
-    return tokenSetFromValues(await this.loadValues(tokenKeys(provider)), provider);
+    return this.readTokenSet(await this.loadSnapshot(tokenKeys(provider)), provider);
   }
 
   async loadUserProfile(provider: OAuthProviderId): Promise<OAuthUserProfile | null> {
-    const values = await this.loadValues([userInfoKey(provider)]);
+    const values = await this.credentialService.loadMany([userInfoKey(provider)]);
     return parseStoredUserProfile(values[userInfoKey(provider)], provider);
   }
 
@@ -389,14 +312,30 @@ export class OAuthCredentialRepo {
   async captureSessionSnapshot(
     providers: readonly OAuthProviderId[] = [],
   ): Promise<OAuthCredentialSnapshot> {
-    return { values: await this.loadValues(this.sessionKeys(providers)) };
+    return this.loadSnapshot(this.sessionKeys(providers));
+  }
+
+  private async loadSnapshot(keys: readonly string[]): Promise<OAuthCredentialSnapshot> {
+    // 整组解密失败不能触发强制登出：坏值可能只属于非当前账号，或在读取后刚被另一进程修好。
+    const unreadable = new Map<string, UnreadableCredential>();
+    const values = await this.credentialService.loadMany(keys, unreadable);
+    return { values, unreadable };
   }
 
   readActiveProvider(snapshot: OAuthCredentialSnapshot): OAuthProviderId | null {
+    assertReadable(snapshot, ACTIVE_PROVIDER_KEY);
     return asOAuthProviderId(snapshot.values[ACTIVE_PROVIDER_KEY]);
   }
 
-  readTokenSet(snapshot: OAuthCredentialSnapshot, provider: OAuthProviderId): OAuthTokenSet | null {
+  readTokenSet(
+    snapshot: OAuthCredentialSnapshot,
+    provider: OAuthProviderId,
+    forRefresh = false,
+  ): OAuthTokenSet | null {
+    assertReadable(snapshot, accessTokenKey(provider));
+    if (usesZcodeJwt(provider)) assertReadable(snapshot, ZCODE_JWT_TOKEN_KEY);
+    // 请求鉴权不需要 refresh；真正发起刷新时仍须区分损坏与未下发。
+    if (forRefresh) assertReadable(snapshot, refreshTokenKey(provider));
     return tokenSetFromValues(snapshot.values, provider);
   }
 
@@ -404,10 +343,17 @@ export class OAuthCredentialRepo {
     snapshot: OAuthCredentialSnapshot,
     provider: OAuthProviderId,
   ): OAuthUserProfile | null {
+    assertReadable(snapshot, userInfoKey(provider));
     return parseStoredUserProfile(snapshot.values[userInfoKey(provider)], provider);
   }
 
+  /** 主动退出可以清掉已确认的损坏会话，但不能猜测其账号去清理派生密钥。 */
+  readLogoutIdentity(snapshot: OAuthCredentialSnapshot, provider: OAuthProviderId): string | null {
+    return parseStoredUserProfile(snapshot.values[userInfoKey(provider)], provider)?.id ?? null;
+  }
+
   readZcodeJwtToken(snapshot: OAuthCredentialSnapshot): string | null {
+    assertReadable(snapshot, ZCODE_JWT_TOKEN_KEY);
     return snapshot.values[ZCODE_JWT_TOKEN_KEY] ?? null;
   }
 
@@ -415,12 +361,12 @@ export class OAuthCredentialRepo {
    * 整组提交一次会话变更（SPEC §7.3）：字段级合并 + 整组 CAS + 版本轮换。
    *
    * 返回 false = 快照已被别的会话改写，本次一个键都没写（不是故障，调用方按当前存储重读）；
-   * snapshot 为 null 表示强制提交（登出、损坏恢复）：不比较期望值，只轮换版本让在途事务失效。
+   * 只有授权完成或用户主动退出才能覆盖快照里已确认的坏键，后台刷新和自动失效没有该权限。
    */
   async commitSessionChange(
-    snapshot: OAuthCredentialSnapshot | null,
+    snapshot: OAuthCredentialSnapshot,
     change: OAuthSessionChange,
-    options: CommitCredentialSessionChangeOptions = {},
+    options: { assertCurrent?: () => void; replaceUnreadable?: boolean } = {},
   ): Promise<boolean> {
     const changes: Record<string, string | null> = {};
     if (change.activeProvider !== undefined) {
@@ -434,11 +380,17 @@ export class OAuthCredentialRepo {
       return true;
     }
 
+    if (!options.replaceUnreadable) {
+      for (const [key, failure] of snapshot.unreadable) {
+        if (key === OAUTH_SESSION_REVISION_KEY || Object.hasOwn(changes, key))
+          throw unreadableSessionError(failure);
+      }
+    }
     const committed = await commitCredentialSessionChange(
       this.credentialService,
-      snapshot?.values ?? {},
+      snapshot.values,
       changes,
-      options,
+      { assertCurrent: options.assertCurrent, expectedUnreadable: snapshot.unreadable },
     );
     if (!committed) {
       log.info(undefined, "OAuth session commit discarded: stored snapshot changed");
@@ -446,54 +398,36 @@ export class OAuthCredentialRepo {
     return committed;
   }
 
-  /**
-   * 清理当前会话（登出、过期 JWT 失效）。
-   *
-   * 传快照时只有快照仍成立才提交 —— 期间另一进程写入了新登录就放弃清理、由调用方重读；
-   * 不传快照表示强制清理（用户主动登出、损坏恢复），不能被并发写挡住。
-   */
-  async clearActiveSession(snapshot?: OAuthCredentialSnapshot): Promise<boolean> {
-    const base = snapshot ?? (await this.captureSessionSnapshot());
-    const activeProvider = this.readActiveProvider(base);
-    return await this.commitSessionChange(snapshot ?? null, {
-      activeProvider: null,
-      providers: activeProvider
-        ? [{ provider: activeProvider, tokenSet: null, profile: null }]
-        : [],
-    });
+  /** 即使主动退出也只能清理开始时确认的那份会话，不能清掉期间完成的新登录。 */
+  async clearActiveSession(
+    snapshot: OAuthCredentialSnapshot,
+    userInitiated = false,
+  ): Promise<boolean> {
+    const activeProvider = this.readActiveProvider(snapshot);
+    return this.commitSessionChange(
+      snapshot,
+      {
+        activeProvider: null,
+        providers: activeProvider
+          ? [{ provider: activeProvider, tokenSet: null, profile: null }]
+          : [],
+      },
+      { replaceUnreadable: userInitiated },
+    );
   }
 
-  /** 清空全部 provider 与 active provider（登出全部、损坏恢复）。强制提交，但轮换版本键。 */
-  async clearAll(providers: readonly OAuthProviderId[]): Promise<void> {
-    await this.commitSessionChange(null, {
-      activeProvider: null,
-      providers: providers.map((provider) => ({ provider, tokenSet: null, profile: null })),
-    });
-  }
-
-  /** 只清 active provider 键（provider 已不可用时启动恢复的收口动作）。 */
-  async clearActiveProvider(): Promise<void> {
-    await this.commitSessionChange(null, { activeProvider: null });
-  }
-
-  /**
-   * 批量明文读（SPEC §7.1 loadMany）：单键读取也走它，损坏处理只有一处。
-   *
-   * 解密失败按既有语义等价于强制登出：OAuth 命名空间已不可信，清掉后本次会话视为空；
-   * 密钥来源不可用等其他错误照常上抛，不能被当成「没登录」。
-   */
-  private async loadValues(keys: readonly string[]): Promise<Record<string, string | null>> {
-    try {
-      return await this.credentialService.loadMany(keys);
-    } catch (error) {
-      if (!isCredentialDecryptError(error)) {
-        throw error;
-      }
-      await this.clearCorruptOAuthSession();
-      // 清完重新读：清理本身会轮换版本键，返回「全 null」的快照会与磁盘不符，
-      // 后续以自己的快照提交的登录就会永远 CAS 失败（用户表现为「修好了却登不进去」）。
-      return await this.credentialService.loadMany(keys);
-    }
+  async clearAll(
+    snapshot: OAuthCredentialSnapshot,
+    providers: readonly OAuthProviderId[],
+  ): Promise<boolean> {
+    return this.commitSessionChange(
+      snapshot,
+      {
+        activeProvider: null,
+        providers: providers.map((provider) => ({ provider, tokenSet: null, profile: null })),
+      },
+      { replaceUnreadable: true },
+    );
   }
 
   /** 会话键：批量提交的比较集合。归因键不在这里（旁路事实，见 saveLoginAttribution）。 */
@@ -509,19 +443,5 @@ export class OAuthCredentialRepo {
         userInfoKey(provider),
       ]),
     ];
-  }
-
-  private async clearCorruptOAuthSession(): Promise<void> {
-    // AES-GCM 解密失败说明当前运行时已经无法信任本地 OAuth 登录态。
-    // 等价于强制登出已注册 OAuth provider：清 provider 命名空间与共享 zcode JWT，并轮换版本键，
-    // 让在途登录/刷新事务的期望值全部失效；SSH、插件、bot 等其他独立凭据不受影响，也不误删。
-    await this.clearAll(this.knownProviderIds);
-    try {
-      await this.onCorruptOAuthSessionCleared?.(this.knownProviderIds);
-    } catch (error) {
-      // 派生模型 provider 清理失败不能阻断 OAuth 损坏态恢复。
-      // 主 OAuth 凭据已经删除，用户必须能回到可重新登录的未登录态。
-      log.warn(undefined, "clear derived provider keys after corrupt OAuth session failed", error);
-    }
   }
 }

@@ -28,8 +28,7 @@
     "typecheck": "turbo run typecheck"
   },
   "dependencies": {
-    "dotenv": "^17.4.2",
-    "proxy-agent": "^8.0.1"
+    "dotenv": "^17.4.2"
   },
   "devDependencies": {
     "@withfig/autocomplete": "2.692.3",

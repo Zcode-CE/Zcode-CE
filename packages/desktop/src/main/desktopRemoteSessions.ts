@@ -1,3 +1,4 @@
+// Modified by ZCode: 按 CE 窗口路由与连接请求的存活期校验回执，拒绝迟到的端口和重复的连接结果。
 /* eslint-disable max-lines -- Main 的完整薄转发契约集中维护请求与端口关联。 */
 import { randomUUID } from "node:crypto";
 import { BrowserWindow, MessageChannelMain } from "electron";
@@ -24,14 +25,19 @@ interface RemoteWorkspaceSessionContext {
 
 interface PendingConnect {
   requestId: string;
+  hostRequestId: string;
   webContentsId: number;
   win: BrowserWindow;
+  child: ElectronUtilityProcess;
+  route?: RemoteAttachmentRoute;
   resolve: (sessionId: string) => void;
   reject: (error: Error) => void;
 }
 
 interface RemoteAttachmentRoute {
   webContentsId: number;
+  child: ElectronUtilityProcess;
+  requestKey: string;
   // Main 只保留端口转发所需的 request/session 关联和脱敏 descriptor；连接/任务事实归 Host。
   descriptor: WindowHostRemoteWorkspaceDescriptor;
   rendererAttachmentId?: string;
@@ -84,6 +90,7 @@ export function createRemoteWorkspaceSessionManager(options: {
   monotonicNowMs?: () => number;
   providerProvisioningCoordinator?: ProviderProvisioningEnvironmentCoordinator;
 }) {
+  // Renderer 可用相同的 requestId 重试；每次提交使用独立的 Host 请求号，避免旧 completion 认领新请求。
   const pendingByRequestKey = new Map<string, PendingConnect>();
   const routesBySessionId = new Map<string, RemoteAttachmentRoute>();
   const listenedHosts = new WeakSet<ElectronUtilityProcess>();
@@ -169,8 +176,17 @@ export function createRemoteWorkspaceSessionManager(options: {
     if (win.isDestroyed() || win.webContents.isDestroyed()) {
       throw new Error("窗口已关闭，无法 attachment 远程 workspace");
     }
-    const child = getWindowHost(win);
     const descriptor = route.descriptor;
+    // 首次同步跨 await；关闭后迟到的成功和重连请求都不能给已失效的 scope 再开端口。
+    if (
+      routesBySessionId.get(descriptor.remoteSessionId) !== route ||
+      route.attachmentState !== "attachable" ||
+      win.webContents.id !== route.webContentsId ||
+      options.windowHostProcessMap.get(route.webContentsId) !== route.child
+    ) {
+      throw new Error("远程 workspace 已失效，无法重新挂接端口");
+    }
+    const child = route.child;
     if (!descriptor.workspacePath || !descriptor.workspaceIdentity) {
       throw new Error(
         `远程 descriptor 缺少 workspace scope，sessionId=${descriptor.remoteSessionId}`,
@@ -274,7 +290,7 @@ export function createRemoteWorkspaceSessionManager(options: {
     clearTimeout(pending.timeout);
     route.pendingRendererAttachment = undefined;
     const child = options.windowHostProcessMap.get(route.webContentsId);
-    if (!child || child.pid == null) {
+    if (!child || child !== route.child || child.pid == null) {
       pending.reject(new Error(`窗口 Local Host 已退出，sessionId=${payload.sessionId}`));
       return;
     }
@@ -300,7 +316,15 @@ export function createRemoteWorkspaceSessionManager(options: {
   ): void {
     const key = requestKey(webContentsId, requestId);
     const pending = pendingByRequestKey.get(key);
-    if (!pending) {
+    // 已经发布的 connected 被重放时，不得把当前仍有 owner 的会话当成迟到结果释放。
+    if (routesBySessionId.has(descriptor.remoteSessionId)) {
+      if (pending && !pending.route) {
+        pendingByRequestKey.delete(key);
+        pending.reject(new Error("远程 workspace session 已属于其它请求"));
+      }
+      return;
+    }
+    if (!pending || pending.child !== child || pending.route) {
       child.postMessage({
         type: HostMessageTypes.DisposeRemoteWorkspaceSession,
         requestId: randomUUID(),
@@ -308,12 +332,15 @@ export function createRemoteWorkspaceSessionManager(options: {
       });
       return;
     }
-    pendingByRequestKey.delete(key);
     const route: RemoteAttachmentRoute = {
       webContentsId,
+      child,
+      requestKey: key,
       descriptor,
       attachmentState: "attachable",
     };
+    // 直到 renderer 确认才算连接成功，首次同步和候选端口等待期间用户仍然可以取消。
+    pending.route = route;
     routesBySessionId.set(descriptor.remoteSessionId, route);
     const environmentKey = buildRemoteEnvironmentKey(descriptor.target);
     const registration = providerProvisioningCoordinator.register(
@@ -326,8 +353,16 @@ export function createRemoteWorkspaceSessionManager(options: {
     void registration.initialSync
       .then(() => attachRendererPort(pending.win, route, "connect"))
       .then(() => {
+        if (pendingByRequestKey.get(key) !== pending) return;
+        if (
+          routesBySessionId.get(descriptor.remoteSessionId) !== route ||
+          route.attachmentState !== "attachable"
+        ) {
+          throw new Error("远程 workspace 已失效");
+        }
+        pendingByRequestKey.delete(key);
         emitConnectionLog(pending.win, {
-          requestId,
+          requestId: pending.requestId,
           sessionId: descriptor.remoteSessionId,
           level: "info",
           message: `远程 ${descriptor.target.kind} workspace 已连接`,
@@ -335,13 +370,11 @@ export function createRemoteWorkspaceSessionManager(options: {
         pending.resolve(descriptor.remoteSessionId);
       })
       .catch((error: unknown) => {
-        route.providerProvisioningDispose?.();
-        routesBySessionId.delete(descriptor.remoteSessionId);
-        child.postMessage({
-          type: HostMessageTypes.DisposeRemoteWorkspaceSession,
-          requestId: randomUUID(),
-          remoteSessionId: descriptor.remoteSessionId,
-        });
+        if (pendingByRequestKey.get(key) !== pending) return;
+        pendingByRequestKey.delete(key);
+        if (routesBySessionId.get(descriptor.remoteSessionId) === route) {
+          disposeRemoteWorkspaceSession(descriptor.remoteSessionId);
+        }
         pending.reject(error instanceof Error ? error : new Error(String(error)));
       });
   }
@@ -381,16 +414,21 @@ export function createRemoteWorkspaceSessionManager(options: {
     reason: string,
     error: Error,
   ): void {
-    const child = options.windowHostProcessMap.get(route.webContentsId);
+    const child = route.child;
+    const connecting = pendingByRequestKey.get(route.requestKey);
+    if (connecting) {
+      pendingByRequestKey.delete(route.requestKey);
+      connecting.reject(error);
+    }
     if (route.pendingRendererAttachment) {
       const pending = route.pendingRendererAttachment;
       clearTimeout(pending.timeout);
       route.pendingRendererAttachment = undefined;
-      if (child) detachServicePort(child, pending.attachmentId, reason);
+      detachServicePort(child, pending.attachmentId, reason);
       pending.reject(error);
     }
     if (route.rendererAttachmentId) {
-      if (child) detachServicePort(child, route.rendererAttachmentId, reason);
+      detachServicePort(child, route.rendererAttachmentId, reason);
       route.rendererAttachmentId = undefined;
     }
   }
@@ -449,6 +487,7 @@ export function createRemoteWorkspaceSessionManager(options: {
     if (listenedHosts.has(child)) return;
     listenedHosts.add(child);
     child.on("message", (message: unknown) => {
+      if (options.windowHostProcessMap.get(webContentsId) !== child) return;
       const parsed = hostResponseMessageSchema.safeParse(message);
       if (!parsed.success) return;
       if (parsed.data.type === HostResponseTypes.RemoteWorkspaceConnectionLog) {
@@ -457,7 +496,7 @@ export function createRemoteWorkspaceSessionManager(options: {
         // 多个远程连接共享 window Host，不能再从进程 label/stdout 猜日志归属；
         // Host 已带上连接 requestId，Main 只向对应发起窗口做薄转发。
         emitConnectionLog(pending.win, {
-          requestId: parsed.data.requestId,
+          requestId: pending.requestId,
           level: parsed.data.level,
           message: parsed.data.message,
         });
@@ -484,7 +523,13 @@ export function createRemoteWorkspaceSessionManager(options: {
             // Host 已退出：无需回执，Host 侧会按超时处理。
           }
         };
-        if (!route || !win || win.isDestroyed() || win.webContents.isDestroyed()) {
+        if (
+          !route ||
+          route.child !== child ||
+          !win ||
+          win.isDestroyed() ||
+          win.webContents.isDestroyed()
+        ) {
           reply(false, "remote session route unavailable");
           return;
         }
@@ -540,10 +585,10 @@ export function createRemoteWorkspaceSessionManager(options: {
       if (parsed.data.type === HostResponseTypes.RemoteWorkspaceConnectFailed) {
         const key = requestKey(webContentsId, parsed.data.requestId);
         const pending = pendingByRequestKey.get(key);
-        if (!pending) return;
+        if (!pending || pending.child !== child || pending.route) return;
         pendingByRequestKey.delete(key);
         emitConnectionLog(pending.win, {
-          requestId: parsed.data.requestId,
+          requestId: pending.requestId,
           level: "error",
           message: parsed.data.error,
         });
@@ -562,13 +607,13 @@ export function createRemoteWorkspaceSessionManager(options: {
         pendingExecution.reject(error);
       }
       for (const [key, pending] of Array.from(pendingByRequestKey)) {
-        if (pending.webContentsId === webContentsId) {
+        if (pending.child === child) {
           pendingByRequestKey.delete(key);
           pending.reject(error);
         }
       }
       for (const [sessionId, route] of Array.from(routesBySessionId)) {
-        if (route.webContentsId !== webContentsId) continue;
+        if (route.child !== child) continue;
         route.providerProvisioningDispose?.();
         routesBySessionId.delete(sessionId);
         if (route.pendingRendererAttachment) {
@@ -589,45 +634,65 @@ export function createRemoteWorkspaceSessionManager(options: {
       throw new Error("应用正在退出，无法创建远程工作区连接");
     }
     const child = getWindowHost(win);
-    const resolvedTarget =
-      target.kind === "wsl" && options.resolveWslTarget
-        ? await options.resolveWslTarget(target)
-        : target;
-    if (appShutdownStarted) {
-      // WSL identity 解析跨 await，期间退出屏障可能已清空 Main 请求关联并开始回收 Host。
-      // 恢复后必须重新验证生命周期，禁止在 shutdown barrier 之后注册迟到请求。
-      throw new Error("应用正在退出，无法创建远程工作区连接");
-    }
-    if (win.isDestroyed() || win.webContents.isDestroyed()) {
-      throw new Error("窗口已关闭，无法创建远程工作区连接");
-    }
     const resolvedRequestId = requestId ?? randomUUID();
-    const key = requestKey(win.webContents.id, resolvedRequestId);
-    if (pendingByRequestKey.has(key)) {
-      throw new Error(`远程连接 requestId 重复，requestId=${resolvedRequestId}`);
+    for (const pending of pendingByRequestKey.values()) {
+      if (pending.webContentsId === win.webContents.id && pending.requestId === resolvedRequestId) {
+        throw new Error(`远程连接 requestId 重复，requestId=${resolvedRequestId}`);
+      }
     }
-    emitConnectionLog(win, {
+    const hostRequestId = randomUUID();
+    const key = requestKey(win.webContents.id, hostRequestId);
+    // WSL 身份解析期间也必须能取消；不能等到解析完才把请求放进窗口的待处理表。
+    const { promise, resolve, reject } = Promise.withResolvers<string>();
+    const pending: PendingConnect = {
       requestId: resolvedRequestId,
-      level: "info",
-      message: `正在通过窗口 Host 连接 ${resolvedTarget.kind} workspace`,
-    });
-    return new Promise<string>((resolve, reject) => {
-      pendingByRequestKey.set(key, {
+      hostRequestId,
+      webContentsId: win.webContents.id,
+      win,
+      child,
+      resolve,
+      reject,
+    };
+    pendingByRequestKey.set(key, pending);
+    const send = (resolvedTarget: RemoteTarget) => {
+      if (pendingByRequestKey.get(key) !== pending) return;
+      if (
+        appShutdownStarted ||
+        win.isDestroyed() ||
+        win.webContents.isDestroyed() ||
+        options.windowHostProcessMap.get(pending.webContentsId) !== child
+      ) {
+        throw new Error("窗口或 Host 已关闭，远程连接已取消");
+      }
+      emitConnectionLog(win, {
         requestId: resolvedRequestId,
-        webContentsId: win.webContents.id,
-        win,
-        resolve,
-        reject,
+        level: "info",
+        message: `正在通过窗口 Host 连接 ${resolvedTarget.kind} workspace`,
       });
       child.postMessage({
         type: HostMessageTypes.ConnectRemoteWorkspace,
-        requestId: resolvedRequestId,
+        requestId: hostRequestId,
         target: resolvedTarget,
         remoteAssets: options.resolveRemoteAssetDirs(),
         ...(context?.workspacePath ? { workspacePath: context.workspacePath } : {}),
         ...(context?.workspaceIdentity ? { workspaceIdentity: context.workspaceIdentity } : {}),
       });
-    });
+    };
+    const fail = (error: unknown) => {
+      if (pendingByRequestKey.get(key) !== pending) return;
+      pendingByRequestKey.delete(key);
+      reject(error);
+    };
+    try {
+      if (target.kind === "wsl" && options.resolveWslTarget) {
+        void options.resolveWslTarget(target).then(send).catch(fail);
+      } else {
+        send(target);
+      }
+    } catch (error) {
+      fail(error);
+    }
+    return promise;
   }
 
   async function bindRemoteWorkspaceSessionContext(
@@ -652,7 +717,7 @@ export function createRemoteWorkspaceSessionManager(options: {
     const win = BrowserWindow.getAllWindows().find(
       (candidate) => candidate.webContents.id === route.webContentsId,
     );
-    if (!child || !win) {
+    if (!child || child !== route.child || !win || route.attachmentState !== "attachable") {
       throw new Error(`未找到远程 workspace 所属窗口 Host，sessionId=${sessionId}`);
     }
     child.postMessage({
@@ -691,22 +756,13 @@ export function createRemoteWorkspaceSessionManager(options: {
     if (!route) return;
     routesBySessionId.delete(sessionId);
     route.providerProvisioningDispose?.();
-    const child = options.windowHostProcessMap.get(route.webContentsId);
-    if (route.pendingRendererAttachment) {
-      const pending = route.pendingRendererAttachment;
-      clearTimeout(pending.timeout);
-      route.pendingRendererAttachment = undefined;
-      if (child) detachServicePort(child, pending.attachmentId, "session-disposed");
-      pending.reject(new Error(`远程 workspace session 已释放，sessionId=${sessionId}`));
-    }
-    if (!child) return;
-    if (route.rendererAttachmentId) {
-      child.postMessage({
-        type: HostMessageTypes.DetachServicePort,
-        attachmentId: route.rendererAttachmentId,
-      });
-    }
-    child.postMessage({
+    detachRouteAttachments(
+      route,
+      "session-disposed",
+      new Error(`远程 workspace session 已释放，sessionId=${sessionId}`),
+    );
+    if (options.windowHostProcessMap.get(route.webContentsId) !== route.child) return;
+    route.child.postMessage({
       type: HostMessageTypes.DisposeRemoteWorkspaceSession,
       requestId: randomUUID(),
       remoteSessionId: sessionId,
@@ -735,16 +791,21 @@ export function createRemoteWorkspaceSessionManager(options: {
     _reason: string,
     requestId?: string,
   ): void {
-    const child = options.windowHostProcessMap.get(webContentsId);
-    if (!child) return;
-    for (const pending of pendingByRequestKey.values()) {
+    for (const [key, pending] of pendingByRequestKey) {
       if (
-        pending.webContentsId === webContentsId &&
-        (!requestId || pending.requestId === requestId)
+        pending.webContentsId !== webContentsId ||
+        (requestId && pending.requestId !== requestId)
       ) {
-        child.postMessage({
+        continue;
+      }
+      pendingByRequestKey.delete(key);
+      pending.reject(new Error("远程连接已取消"));
+      if (pending.route) {
+        disposeRemoteWorkspaceSession(pending.route.descriptor.remoteSessionId);
+      } else if (options.windowHostProcessMap.get(webContentsId) === pending.child) {
+        pending.child.postMessage({
           type: HostMessageTypes.CancelRemoteWorkspaceConnect,
-          requestId: pending.requestId,
+          requestId: pending.hostRequestId,
         });
       }
     }
@@ -793,6 +854,11 @@ export function createRemoteWorkspaceSessionManager(options: {
       });
     }
     const process = getWindowHost(win);
+    if (process !== route.child) {
+      throw Object.assign(new Error("远程 workspace source 当前离线"), {
+        code: "REMOTE_SESSION_OFFLINE" as const,
+      });
+    }
     const { port1, port2 } = createMessageChannel();
     process.postMessage(
       {

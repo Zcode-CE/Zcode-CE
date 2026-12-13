@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import yauzl from "yauzl";
 
-import { exportLogs } from "../src/main/exportLogs.js";
+import { createFeedbackLogArchiveFromExportLogs, exportLogs } from "../src/main/exportLogs.js";
 
 /**
  * 日志导出脱敏：导出 zip 前必须按结构处理敏感内容，且脱敏对二次导出幂等。
@@ -133,6 +133,29 @@ async function writeSampleLogs(harness: ExportHarness): Promise<void> {
     join(logsDir, "crash-dump.bin"),
     Buffer.from([0x00, 0x01, 0x02, 0x00, 0x42, 0x49, 0x4e, 0x00]),
   );
+  await writeFile(
+    join(logsDir, "private-fixture-name.log"),
+    Buffer.concat([Buffer.from("private-fixture-text"), Buffer.from([0xff, 0xfe, 0xff])]),
+  );
+  // 超过整份 JSON 的读取上限，确保流式解码遇到尾部坏字节时不会留下前半份文件。
+  await writeFile(
+    join(logsDir, "broken-tail.log"),
+    Buffer.concat([
+      Buffer.from("private-fixture-prefix\n"),
+      Buffer.alloc(4 * 1024 * 1024, 10),
+      Buffer.from([0xe2]),
+    ]),
+  );
+  await writeFile(
+    join(logsDir, "identity.log"),
+    [
+      '2026-11-25 [main] failed {"username":"fixture-name","device_mid":"fixture-mid","status":403}',
+      String.raw`[info] {"path":"C:\\Users\\Fixture Person\\workspace\\source","code":"EACCES"}`,
+      "[info] provider=glm userId=fixture-id password=fixture-secret status=401",
+      "contact fixture-mail@example.invalid /home/fixture-linux/private",
+      "https://docs.example.invalid/home/guide",
+    ].join("\n"),
+  );
   await writeFile(join(harness.sourceDir, "config.json"), CONFIG_JSON, "utf8");
 }
 
@@ -180,11 +203,22 @@ function entryText(archive: ExportedArchive, archivePath: string): string {
   return entryBuffer(archive, archivePath).toString("utf8");
 }
 
-async function runExport(harness: ExportHarness): Promise<ExportedArchive> {
-  const previousHome = process.env.HOME;
-  // 收集阶段会读 ~/.zcode/cli 下的日志，隔离 HOME 才能保证测试只看样本目录。
-  process.env.HOME = harness.homeDir;
+async function withSampleHome<T>(homeDir: string, run: () => Promise<T>): Promise<T> {
+  // Desktop 同时扫描 CLI 与 CUA 的用户目录。Windows 的 homedir() 优先读 USERPROFILE。
+  const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = process.env.USERPROFILE = homeDir;
   try {
+    return await run();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+async function runExport(harness: ExportHarness): Promise<ExportedArchive> {
+  return withSampleHome(harness.homeDir, async () => {
     const result = await exportLogs({
       getZCodeDataDir: () => harness.sourceDir,
       getExportLogDir: () => harness.outputRootDir,
@@ -194,13 +228,7 @@ async function runExport(harness: ExportHarness): Promise<ExportedArchive> {
     assert.equal(result.success, true, result.error ?? "日志导出失败");
     assert.ok(result.path, "导出未返回归档路径");
     return { archivePath: result.path, entries: await readZipEntries(result.path) };
-  } finally {
-    if (previousHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = previousHome;
-    }
-  }
+  });
 }
 
 let cachedExport: Promise<{ harness: ExportHarness; archive: ExportedArchive }> | null = null;
@@ -311,11 +339,83 @@ test("格式化配置 JSON 与私钥块按结构脱敏，块外内容保留", as
   assert.ok(!smallKeyLog.includes("-----END"), "私钥块结束行未脱敏");
 });
 
-test("导出清单说明脱敏范围与未覆盖形态", async () => {
+test("桌面日志和清单隐藏身份信息，保留错误、普通网址和状态", async () => {
   const { archive } = await firstExport();
-  const aboutContent = entryText(archive, "about.txt");
-  assert.ok(aboutContent.includes(REDACTION_NOTICE_HEADING), "导出清单缺少脱敏说明");
-  assert.ok(aboutContent.includes("二进制"), "导出清单未声明二进制文件不脱敏");
+  const about = entryText(archive, "about.txt");
+  assert.match(about, /^Hostname: \*\*\*REDACTED\*\*\*$/m);
+  const text = entryText(archive, "logs/identity.log");
+  assert.doesNotMatch(text, /fixture|Person|workspace/i);
+  assert.match(text, /"status":403/);
+  assert.match(text, /"code":"EACCES"/);
+  assert.match(text, /provider=glm.*status=401/);
+  assert.ok(text.includes("https://docs.example.invalid/home/guide"));
+});
+
+test("二进制、编码不明与流末解码失败整份跳过，清单只披露原因和数量", async () => {
+  const { harness, archive } = await firstExport();
+  const about = entryText(archive, "about.txt");
+  assert.ok(about.includes(REDACTION_NOTICE_HEADING));
+  assert.match(about, /二进制或无法解码[^。\n]*3 个/);
+  assert.ok(!about.includes(harness.rootDir));
+  assert.doesNotMatch(
+    [...archive.entries.keys(), about].join("\n"),
+    /fixture|crash-dump|broken-tail/,
+  );
+});
+
+test("桌面完整工单包只收集当天的诊断来源，跳过不可解码文件时不列出文件名", async () => {
+  const harness = await createHarness();
+  try {
+    const cliDir = join(harness.homeDir, ".zcode", "cli", "log");
+    const runDir = join(harness.homeDir, ".zcode", "computer-use", "run");
+    await mkdir(cliDir, { recursive: true });
+    await mkdir(runDir, { recursive: true });
+    await writeFile(join(cliDir, "agent.jsonl"), '{"username":"fixture-name","status":503}');
+    await writeFile(join(runDir, "helper.exit.log"), "WARN /Users/fixture-id/work");
+    await writeFile(join(runDir, "broker.tokens"), "fixture-content");
+    await writeFile(join(runDir, "fixture-broken.exit.log"), Buffer.from([0xff]));
+    await writeFile(join(harness.sourceDir, "config.json"), '{"key":"fixture-config"}');
+    const archive = await withSampleHome(harness.homeDir, () =>
+      createFeedbackLogArchiveFromExportLogs(harness.sourceDir, {
+        outputRootDir: harness.outputRootDir,
+      }),
+    );
+    const entries = await readZipEntries(archive.path);
+    assert.deepEqual([...entries.keys()].sort(), [
+      ".zcode/cli/log/agent.jsonl",
+      ".zcode/computer-use/run/helper.exit.log",
+      "about.txt",
+    ]);
+    const result = [...entries.values()].join("\n");
+    assert.doesNotMatch(result, /fixture/);
+    assert.match(result, /"status":503/);
+    assert.match(result, /WARN/);
+    assert.match(result, /二进制或无法解码[^。\n]*1 个/);
+  } finally {
+    await rm(harness.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("采样末尾截断 UTF-8 字符不应误报，带无 BOM UTF-16 字节序信号的凭据仍会脱敏", async () => {
+  const harness = await createHarness();
+  try {
+    const logs = join(harness.sourceDir, "logs");
+    await mkdir(logs);
+    await writeFile(join(logs, "utf8.log"), `${"\n".repeat(65535)}诊断 username=fixture-name\n`);
+    await writeFile(join(logs, "wide.log"), "诊断 username=fixture-name\n", "utf16le");
+    const archive = await runExport(harness);
+    for (const [file, encoding] of [
+      ["utf8.log", "utf8"],
+      ["wide.log", "utf16le"],
+    ] as const) {
+      const text = entryBuffer(archive, `logs/${file}`).toString(encoding);
+      assert.match(text, /诊断/);
+      assert.doesNotMatch(text, /fixture-name/);
+    }
+    assert.match(entryText(archive, "about.txt"), /没有跳过/);
+  } finally {
+    await rm(harness.rootDir, { recursive: true, force: true });
+  }
 });
 
 test("脱敏是幂等的", async () => {

@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import {
   BIGMODEL_PROVIDER_ID,
   type OAuthProviderId,
@@ -5,6 +6,48 @@ import {
   type OAuthUserProfile,
 } from "@zcode/shared";
 import type { OAuthProviderAdapter } from "./providers/index.js";
+
+function avatarMimeType(bytes: Buffer): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 6 && bytes.toString("ascii", 0, 3) === "GIF") return "image/gif";
+  if (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP") {
+    return "image/webp";
+  }
+  return "image/png";
+}
+
+function normalizeZaiAvatar(avatar: unknown): string | undefined {
+  const value = typeof avatar === "string" ? avatar.trim() : "";
+  if (!value) return undefined;
+  if (/^(?:data:image\/[^;]+;base64,|https?:\/\/)/i.test(value)) return value;
+
+  // 后端还允许裸 base64。仅转换可无损往返的值，其余保留原地址，不拼接域名。
+  const compact = value.replace(/\s/g, "");
+  if (compact.length < 16 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return value;
+  const decoded = Buffer.from(compact, "base64");
+  if (decoded.toString("base64").replace(/=+$/, "") !== compact.replace(/=+$/, "")) return value;
+  return `data:${avatarMimeType(decoded)};base64,${compact}`;
+}
+
+/** 登录和从磁盘恢复都从 data.user 映射展示字段，保留原始资料用于身份核对。 */
+export function zaiUserProfile(user: {
+  user_id?: unknown;
+  name?: unknown;
+  email?: unknown;
+  avatar?: unknown;
+}): OAuthUserProfile {
+  const id = typeof user.user_id === "string" ? user.user_id : "unknown";
+  const name = typeof user.name === "string" ? user.name.trim() : "";
+  const username = name || (typeof user.email === "string" && user.email) || id;
+  const avatarUrl = normalizeZaiAvatar(user.avatar);
+  return {
+    id,
+    username,
+    displayName: username,
+    ...(avatarUrl ? { avatarUrl } : {}),
+    rawProfile: user,
+  };
+}
 
 const BIGMODEL_PROFILE_SCHEMA_VERSION = 2;
 const BIGMODEL_PROFILE_MIGRATION_RETRY_DELAY_MS = 60 * 60 * 1000;

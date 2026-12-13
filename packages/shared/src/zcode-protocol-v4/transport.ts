@@ -1,4 +1,4 @@
-// Modified by ZCode: 搬自上游 zai-org/ZCode aac47556 (Apache-2.0)；按本仓 docs/development/copy-and-format.md §3 去掉注释里的 markdown 强调，其余与上游一致。
+// Modified by ZCode: 规范注释，并显式校验上传文件名中的 NUL、CR、LF。
 import { localTtftFactsSchema } from "../localTtft.js";
 /* eslint-disable max-lines -- 三个 topic 的 logical/physical/candidate schema 必须共享同一通用传输声明，避免跨文件分叉。 */
 // 传输外壳：连接握手 / 订阅 / 帧信封。
@@ -857,7 +857,7 @@ export const v4AttachmentBeginParamsSchema = z
       .string()
       .min(1)
       .max(255)
-      .regex(/^[^\0\r\n]+$/),
+      .refine((value) => !value.includes("\0") && !/[\r\n]/u.test(value)),
     mime: z
       .string()
       .min(3)

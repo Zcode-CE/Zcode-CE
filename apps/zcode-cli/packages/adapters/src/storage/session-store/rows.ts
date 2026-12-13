@@ -1,7 +1,9 @@
+// Modified by ZCode: 读取 82a618d4 的 0023 终态列；SQLite 的 text 在解码时校验。
 export interface SessionRow {
   id: string;
   project_id: string;
   workspace_id: string | null;
+  owner_project_path: string | null;
   parent_id: string | null;
   trace_id: string | null;
   task_type: string;
@@ -24,6 +26,7 @@ export interface SessionRow {
   time_title_updated: number | null;
   time_compacting: number | null;
   time_archived: number | null;
+  last_outcome: string | null;
 }
 
 export interface MessageRow {

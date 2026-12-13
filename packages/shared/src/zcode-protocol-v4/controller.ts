@@ -121,6 +121,27 @@ export type WindowHostControllerTaskRow = z.infer<typeof windowHostControllerTas
 
 export type TaskListMembershipKind = "pinned" | "archived" | "timeline" | "active";
 
+type TaskOrderRow = Pick<
+  WindowHostControllerTaskRow["meta"],
+  "taskId" | "workspacePath" | "workspaceIdentity" | "createdAt" | "updatedAt"
+>;
+
+/** 跨端点截页前与任务索引采用同一顺序，避免同时间、同 ID 的任务随端点顺序换页。 */
+export function compareIndexedTasks(
+  left: TaskOrderRow,
+  right: TaskOrderRow,
+  sortBy: "created" | "updated",
+) {
+  const created = right.createdAt - left.createdAt;
+  const updated = right.updatedAt - left.updatedAt;
+  const byTime = sortBy === "created" ? created || updated : updated || created;
+  if (byTime) return byTime;
+  if (left.taskId !== right.taskId) return left.taskId < right.taskId ? 1 : -1;
+  const a = left.workspaceIdentity?.trim() || left.workspacePath;
+  const b = right.workspaceIdentity?.trim() || right.workspacePath;
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
 /** Host 查询和各 Renderer 投影共用的 task list membership 判定。 */
 export function matchesTaskListMembershipKind(
   membership: Pick<WindowHostControllerTaskRow["membership"], "pinned" | "archived">,

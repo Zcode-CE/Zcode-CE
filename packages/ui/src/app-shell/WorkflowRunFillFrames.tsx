@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import {
   useEffect,
   useLayoutEffect,
@@ -21,7 +22,7 @@ import {
 } from "@/components/workflow-timeline/WorkflowTimelineFills.js";
 
 /**
- * 侧板上补全的框（docs/dynamic-workflow/presentation.md「The pane」）：与卡上同一个框竖着画——同墨、同圆角、
+ * 侧板上补全的框：与卡上同一个框竖着画——同墨、同圆角、
  * 同一笔。卡上的框按列几何算得出；这里节的高随展开 / 折叠、名单开合而变，所以纵向位置从 DOM 量：
  * 标题行（`data-fill-heading`）的顶与补全最后一节（`data-phase-id`）的底，相对列表内容（算上滚动）。
  * 每次提交后量一遍，列表尺寸变了由 ResizeObserver 补量；量到的与上次相同就不动 state。

@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   InMemoryJournalStore,
   WorkflowEngine,
-  inputHash,
   refToString,
   type ActorRef,
   type ActorSessionSeed,
@@ -19,18 +18,7 @@ import {
   type WorkflowDriver,
 } from "../src/index.js";
 
-/**
- * resume / amend-resume 的缓存复用与在飞 ask 重派（回归测试；workflow-hang-fix 判别实验转正）。
- *
- * 这四个场景源自「所有智能体都完成了工作，但 run 永远停在 running」的根因排查：
- * 它们在引擎层全部通过（证伪「resume/amend-resume 路径悬空 ask」这一假设，
- * 真正的断点见 journalWriteFailureSettlement.test.ts）。保留为回归测试，
- * 防止以后重复猜疑同一条路径：崩溃于在飞 ask 的 resume、amend-resume 的导入缓存
- * 消费与在飞 ask 重跑、修订 run 崩溃后以重建缓存 resume。
- * 判定依据是 engine.settled 能否兑现与缓存命中形态，而不是机制推理。
- *
- * 运行：cd apps/zcode-cli/packages/dynamic-workflow && node --import tsx --test test/resumeAndAmendCacheReuse.test.ts
- */
+// resume 从当前日志恢复；amend 只导入前驱已完成的前缀，在飞 ask 必须重新派发。
 
 const RUN_ID = "probe-run";
 const CAPS: Caps = { maxConcurrency: 2 };
@@ -174,9 +162,7 @@ test("S2 崩溃于在飞 ask 后 resume：已完成的 ask 走缓存、在飞的
 // S3 amend-resume：前驱在飞 ask 被修订打断，导入缓存只含已完成前缀
 // ————————————————————————————————————————————————————————————————
 
-async function predecessorWithInFlightAsk(): Promise<{
-  journal: InMemoryJournalStore;
-}> {
+async function predecessorCache(): Promise<ImportedRunCache> {
   const journal = new InMemoryJournalStore();
   const driver1 = makeEngine(journal);
   const actor1 = driver1.engine.createActor(ACTOR_SITE, "alice");
@@ -185,22 +171,22 @@ async function predecessorWithInFlightAsk(): Promise<{
   void ask2Promise.catch(() => undefined);
   await tick();
   driver1.settle(instanceOf(driver1, 1), "a1");
-  void ask1Promise;
-  const nodeRow = journal.getNode(RUN_ID, ASK_SITE, 1);
-  assert.ok(nodeRow !== undefined);
-  journal.putNode({ ...nodeRow!, messageBoundary: 7 });
+  assert.equal(await ask1Promise, "a1");
+  const row = journal.getNode(RUN_ID, ASK_SITE, 1);
+  assert.ok(row);
+  journal.putNode({ ...row, messageBoundary: 7 });
   driver1.engine.stop("superseded", undefined, "probe-run-amended");
-  return { journal };
-}
-
-function aliceCache(): ImportedRunCache {
+  const prefix = journal.getNode(RUN_ID, ASK_SITE, 1);
+  assert.ok(prefix?.messageBoundary !== undefined);
+  assert.equal(prefix.status, "completed");
+  const { inputHash, result, messageBoundary } = prefix;
   return {
     actors: new Map([
       [
         "alice",
         {
           persona: { name: "alice" },
-          entries: [{ inputHash: inputHash("q1"), result: "a1", messageBoundary: 7 }],
+          entries: [{ inputHash, result, messageBoundary }],
           transcriptSourceSessionId: "session-alice-src",
         },
       ],
@@ -210,11 +196,9 @@ function aliceCache(): ImportedRunCache {
 }
 
 test("S3 amend-resume：前驱的在飞 ask 被 supersede 打断，新 run 消费导入前缀并把在飞 ask live 重跑", async () => {
-  const { journal } = await predecessorWithInFlightAsk();
-
-  // 新 run（amend 的第二世，新 journal）。
+  const cache = await predecessorCache();
   const journal2 = new InMemoryJournalStore();
-  const driverN = makeEngine(journal2, aliceCache());
+  const driverN = makeEngine(journal2, cache);
   const actorN = driverN.engine.createActor(ACTOR_SITE, "alice");
   const r1 = driverN.engine.ask(ASK_SITE, actorN, "q1");
   const r2 = driverN.engine.ask(ASK_SITE, actorN, "q2");
@@ -241,8 +225,7 @@ test("S3 amend-resume：前驱的在飞 ask 被 supersede 打断，新 run 消�
 // ————————————————————————————————————————————————————————————————
 
 test("S4 修订 run 崩溃后 resume：导入命中已落真行、在飞 ask 重新 live 派发并完成", async () => {
-  const { journal } = await predecessorWithInFlightAsk();
-  const cache = aliceCache();
+  const cache = await predecessorCache();
 
   // 修订 run 的第一世：消费 ask1（导入命中 → 真行 completed），ask2 live 派发后崩溃。
   const journal2 = new InMemoryJournalStore();

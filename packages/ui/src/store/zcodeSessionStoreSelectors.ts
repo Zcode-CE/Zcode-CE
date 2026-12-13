@@ -105,7 +105,6 @@ function createIdentityWorkspaceStateSeed(
             migratedTaskIds,
           ),
           taskUiByTaskId: copyTaskRecordEntries(baseState.taskUiByTaskId, migratedTaskIds),
-          taskUnreadByTaskId: copyTaskRecordEntries(baseState.taskUnreadByTaskId, migratedTaskIds),
         }
       : {}),
   };
@@ -247,27 +246,6 @@ export function getVisibleTaskMetas(
   }
 
   return Array.from(taskById.values());
-}
-
-export function getTaskUnreadIndicator(
-  workspaceState:
-    | WorkspaceZCodeUIState
-    | Partial<
-        Pick<
-          WorkspaceZCodeUIState,
-          "optimisticTaskListByTaskId" | "taskListCache" | "taskUnreadByTaskId"
-        >
-      >,
-  taskId: string,
-  fallbackTask?: Pick<ZCodeTaskMeta, "unreadAt">,
-): boolean {
-  const storedTask = getTaskMeta(workspaceState, taskId);
-  // IDE 升级或重启后，任务列表会先从 query cache 恢复，而 session store 尚未水合；
-  // 此时持久化 unreadAt 只存在于列表 task。仅在 store 缺少该 task 时回退，避免旧列表覆盖 optimistic 已读状态。
-  return (
-    Boolean((storedTask ?? fallbackTask)?.unreadAt) ||
-    workspaceState.taskUnreadByTaskId?.[taskId] === true
-  );
 }
 
 // ────────────────────────────────────────────

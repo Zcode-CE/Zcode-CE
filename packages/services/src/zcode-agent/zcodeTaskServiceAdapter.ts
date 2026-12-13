@@ -8,68 +8,43 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Emitter, Event } from "@zcode/rpc";
+import { Emitter, type Event } from "@zcode/rpc";
 import {
-  coalesceConsecutiveZCodeAssistants,
   createSessionTraceId,
-  decodeCustomModelValue,
-  deriveZCodeTaskStatusFromSessionSnapshot,
   extractPlanStepsFromToolInput,
   extractPlanStepsFromToolOutput,
   generateTraceId,
-  getZCodeGoalActiveIterationCount,
-  getZCodeGoalIterationByAssistantMessageId,
-  getZCodeUserVisibleMessages,
   isMainAgentToolProjectionSource,
-  normalizeZCodeApiRetryStatus,
   attachZCodeBackgroundTaskNotificationToRaw,
-  collectZCodeBackgroundTaskNotificationsByToolUseId,
   mergeZCodeBackgroundTaskControlItems,
   parseZCodeBackgroundTaskControlItems,
   parseZCodeBackgroundTaskNotificationText,
-  parseModelPickerValue as parseSharedModelSelection,
   resolveWorkspaceAdditionalDirectories,
   resolveWorkspaceKey,
-  resolveZCodeVisibleSessionTitle,
   textFromZCodeMessageParts,
   ZCODE_AGENT_PROVIDER,
   zcodeBackgroundTaskNotificationToolUpdateStatus,
   appendZCodeStreamingToolInputDelta,
   buildZCodeStreamingToolInputPreview,
-  createZCodeToolProjectionMemory,
   finalizeZCodeToolProjectionInput,
   forgetZCodeToolProjectionMetadata,
-  isZCodeModelRetryRecoveryProgressPayload,
   markZCodeStreamingToolInputPreviewMaterialized,
   resolveZCodeToolProjectionMetadata,
-  zcodeApiRetryFromModelNetworkStatusPayload,
-  zcodeApiRetryFromStreamRecoveryPayload,
-  zcodeTaskNetworkDebugStatusFromPayload,
   shouldMaterializeZCodeStreamingToolInputPreview,
   type ZCodeApiRetryStatus,
   type ZCodeAssistantMessageFeedback,
-  type ZCodeBackgroundTaskNotificationInfo,
   type ZCodeBackgroundTaskControlItem,
   type ZCodeBackgroundTurnAttribution,
-  type ZCodeAutomationBotDeliveryTarget,
   type ZCodeCancelTaskCommandResult,
   type ZCodeConfigOption,
   type ZCodeEnqueueTaskCommandResult,
   type ZCodeError,
-  type ZCodeGoalVerificationTimelineMeta,
   type ZCodeImportSessionsResult,
   type ZCodeImportableSessionCandidate,
-  type ZCodeUsage,
-  type ZCodePersistedMessage,
-  type ZCodePersistedMessagePart,
-  type ZCodePersistedToolCall,
   type ZCodePromptAttachment,
   type ZCodeProvider,
   type ZCodeSessionFile,
-  type ZCodeTaskGoal,
-  type ZCodeTaskGoalStats,
   type ZCodeTaskMode,
-  type ZCodePlanStep,
   type ZCodeSlashCommand,
   type ZCodeStreamEvent,
   type ZCodeTaskCreateResult,
@@ -81,40 +56,23 @@ import {
   type ZCodeTaskSnapshotRefContent,
   type ZCodeTaskSnapshotToolCallsSlice,
   type ZCodeTaskTokenUsageResult,
-  type ZCodeTodoGroup,
   type ZCodeTurnSteerCommandKind,
   type ZCodeTurnSteerSource,
   type ZCodeWorkspaceEvent,
   type ZCodeWorkspaceTaskListChanged,
   type InputId,
   type TraceId,
-  zcodeContextUsageBreakdownSchema,
   zcodeSessionSettingsStateSchema,
-  type ZCodeDeliveryKind,
-  type ZCodeMessagePart,
-  type ZCodeMessageWithParts,
   type ModelSelection,
-  type ZCodePermissionOption,
-  type ZCodePermissionRequestParams,
-  type ZCodePermissionRequest,
   type ZCodeSessionEvent,
   type ZCodeSessionMode,
   type ZCodeSessionSettingsState,
   type ZCodeSessionStateSnapshot,
-  type ZCodeStateUpdatedNotification,
-  type ZCodeContextCompactionTimelineMeta,
-  type ZCodeTimelineMeta,
-  type ZCodeTimelineStatus,
-  type ZCodeTimelineTrigger,
   type ZCodeToolProjectionMemory,
-  type ZCodeUserInputRequestParams,
-  type ZCodeUserInputResponse,
-  type ZCodeAgentMcpServer,
 } from "@zcode/shared";
 import type {
   ZCodeTaskListQuery,
   ZCodeTaskListResult,
-  ZCodeWorkspaceEventSubscriptionParams,
   IZCodeTaskService,
   ZCodeArchivedTaskDeletionResult,
   ZCodeTaskReadyOutcome,
@@ -142,7 +100,11 @@ import type {
   ZCodeTaskIndexTerminalEvent,
 } from "./zcodeTaskIndexSyncer.js";
 import { readModelTrajectory } from "./modelTrajectory.js";
-import { errorAttributionSchema, type CommandPayloadMap } from "@zcode/shared/zcode-protocol-v4";
+import {
+  errorAttributionSchema,
+  SESSIONS_INDEX_RECONCILE_LIMIT,
+  type CommandPayloadMap,
+} from "@zcode/shared/zcode-protocol-v4";
 import {
   assertV4CommandAckOk,
   createHostCommandEnvelope,
@@ -152,35 +114,52 @@ import { claudeNativeSessionImportRepo } from "#src/session/claude-native/claude
 import { importClaudeNativeSessions } from "#src/session/claude-native/claudeNativeSessionImportService.js";
 import { buildImportedClaudeTaskId } from "#src/session/claude-native/buildImportedClaudeTaskFile.js";
 import {
-  readLegacyImportedClaudeHistory,
-  repairImportedClaudeSessionSnapshot,
-} from "#src/session/claude-native/importedClaudeHistoryRepair.js";
-import {
   MODEL_CONFIG_ID,
   MODE_CONFIG_ID,
   THOUGHT_LEVEL_CONFIG_ID,
-  formatTaskMetaModelSelectionFromSnapshot,
-  formatModelPickerValue,
-  getZCodeAgentAvailableModes,
-  normalizeAvailableZCodeMode,
   settingsToConfigOptions,
 } from "./zcodeConfigOptions.js";
+import { projectTaskMessages } from "./zcodeTaskMessageProjection.js";
+import {
+  asRecord,
+  nonNegativeIntegerValue,
+  parentToolUseIdFromToolPayload,
+  stringValue,
+  taskKey,
+  type TaskTarget,
+} from "./zcodeTaskProjectionValues.js";
+import { createTaskReplay, type TaskReplayTurns } from "./zcodeTaskReplay.js";
+import {
+  permissionRequestToStreamEvent,
+  projectPendingInteractions,
+  projectPermissionEvent,
+  userInputRequestToElicitationStreamEvent,
+  userInputResponseToElicitationStreamEvent,
+} from "./zcodeTaskReplayInteractions.js";
+import {
+  createTaskReplaySnapshots,
+  isSessionMissingError,
+  parseModelPickerValue,
+} from "./zcodeTaskReplaySnapshot.js";
+import {
+  maybeBuildApiRetryClearOnModelProgress,
+  projectTaskSessionInfo,
+  projectTaskSettings,
+  sessionTodoGroupsToRuntime,
+  sessionTodosToPlanSteps,
+} from "./zcodeTaskStateProjection.js";
+import {
+  compactFailureToTimelineEvent,
+  projectTaskTimelineEvent,
+} from "./zcodeTaskTimelineProjection.js";
+import { contextUsageFromSnapshot, usageFromPayload } from "./zcodeTaskUsageProjection.js";
 import type { CuaProductMcpServerResolver } from "#src/cua-permission-broker/index.js";
 import { registerMemoryDiagnosticsProvider } from "#src/memoryDiagnostics.js";
-
-interface TaskOverlay {
-  archived?: boolean;
-  deleted?: boolean;
-  pinned?: boolean;
-  title?: string;
-  unreadAt?: number;
-}
 
 interface CreateZCodeTaskServiceAdapterOptions {
   zcodeAgentService: IZCodeAgentService;
   taskIndexRepo?: TaskIndexRepo;
-  // syncer 现在持有 workspace emitter 和 broadcast 入口，adapter 必须共用同一实例，
-  // 否则 desktop-continuous 路径和 task adapter 路径的事件订阅会分裂成两份，UI 收不全。
+  // 连续流与任务元数据变更共用工作区广播。
   taskIndexSyncer: ZCodeTaskIndexSyncer;
   settingService?: Pick<ISettingService, "get">;
   cuaProductMcpServerResolver?: CuaProductMcpServerResolver;
@@ -204,22 +183,6 @@ export async function resolveTaskAdditionalDirectories(
   return directories.length > 0 ? directories : undefined;
 }
 
-interface TaskTarget {
-  taskId: string;
-  workspacePath: string;
-  workspaceIdentity?: string;
-  cronAutomationId?: string;
-  remoteSessionId?: string;
-}
-
-interface TaskTargetWithMcpServers extends TaskTarget {
-  model?: string;
-  thoughtLevel?: string;
-  mcpServers?: ZCodeAgentMcpServer[];
-  toolDenylist?: string[];
-}
-
-type WorkspaceEventInput = string | ZCodeWorkspaceEventSubscriptionParams;
 type ZCodeSendPromptRuntimeCommand = Extract<ZCodeTaskRuntimeCommand, { type: "send_prompt" }>;
 type ZCodeTerminalStreamEvent =
   | Extract<ZCodeStreamEvent, { type: "task_complete" }>
@@ -228,10 +191,6 @@ type ZCodeTerminalStreamEvent =
 const GLM_PROVIDER: ZCodeProvider = ZCODE_AGENT_PROVIDER;
 const EMPTY_SLASH_COMMANDS: ZCodeSlashCommand[] = [];
 const logger = createServiceLogger("zcode-task-service");
-const ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
-const EXIT_PLAN_MODE_TOOL_NAME = "ExitPlanMode";
-const EXIT_PLAN_MODE_APPROVAL_QUESTION = "Review this implementation plan.";
-const EXIT_PLAN_MODE_APPROVAL_APPROVE = "approve";
 
 function sameModelSelection(
   left: ModelSelection | undefined,
@@ -242,15 +201,6 @@ function sameModelSelection(
     left?.modelId === right?.modelId &&
     left?.options?.reasoningLevel === right?.options?.reasoningLevel
   );
-}
-const MAX_LIVE_TOOL_PROJECTION_TASKS = 128;
-const MAX_LIVE_TOOL_PROJECTION_TOOLS_PER_TASK = 2000;
-
-interface LiveToolProjection {
-  order: number;
-  parentToolUseId: string | null;
-  tool: ZCodePersistedToolCall;
-  toolId: string;
 }
 
 function padDatePart(value: number): string {
@@ -287,38 +237,41 @@ export function createZCodeTaskServiceAdapter(
     return scope.service;
   }
   const errorEmitter = new Emitter<ZCodeError>();
-  const taskEmitters = new Map<string, Emitter<ZCodeStreamEvent>>();
-  const globalTaskEmitters = new Map<string, Emitter<ZCodeStreamEvent>>();
-  const overlays = new Map<string, TaskOverlay>();
-  const taskTargets = new Map<string, TaskTarget>();
+  const taskIndexRepo = options.taskIndexRepo ?? new TaskIndexRepo();
+  const taskIndexSyncer = options.taskIndexSyncer;
+  let disposed = false;
+  const replay = createTaskReplay(options.zcodeAgentService, mapServiceEvent, () => disposed);
+  const { emit: emitTaskEvent } = replay;
+  const snapshots = createTaskReplaySnapshots(
+    options.zcodeAgentService,
+    taskIndexRepo,
+    options.cuaProductMcpServerResolver,
+  );
+  const {
+    getTaskTarget,
+    rememberIndexedTaskMeta,
+    setOverlay,
+    resolveProductMcpServers,
+    resumeSnapshot,
+    syncTaskIndexMeta,
+    syncTaskIndexSnapshot,
+  } = snapshots;
   const topicAdmission = createBotTopicAdmission();
   const runtimeCommands = new Map<string, ZCodeTaskRuntimeCommand[]>();
   const runtimeCommandDrains = new Map<string, Promise<void>>();
-  const apiRetryByTaskKey = new Map<string, ZCodeApiRetryStatus | null>();
+  const apiRetryByTaskKey = new Map<string, ZCodeApiRetryStatus>();
   const backgroundTaskControlsByTaskKey = new Map<string, ZCodeBackgroundTaskControlItem[]>();
   const streamedTurnKeys = new Set<string>();
   const activePromptInputIds = new Map<string, InputId>();
-  const toolProjectionMemoryByTaskKey = new Map<string, ZCodeToolProjectionMemory>();
-  const liveToolProjectionsByTaskKey = new Map<string, Map<string, LiveToolProjection>>();
-  let liveToolProjectionOrder = 0;
-  // 内存诊断计数器：只读各 per-task 表的 size。
   const memoryDiagnostics = registerMemoryDiagnosticsProvider("task", () => ({
     runtimeCommands: runtimeCommands.size,
-    toolMemoryTasks: toolProjectionMemoryByTaskKey.size,
-    taskEmitters: taskEmitters.size,
-    overlays: overlays.size,
+    toolMemoryTasks: replay.toolMemoryTasks,
+    taskEmitters: replay.taskEmitters,
+    overlays: snapshots.overlayCount,
   }));
-  const taskIndexRepo = options.taskIndexRepo ?? new TaskIndexRepo();
-  const taskIndexSyncer = options.taskIndexSyncer;
 
-  // 之前 adapter 自带 notifySyncerSession 时把 syncer 视为可选；现在 syncer 是构造必填项，
-  // 简化为直接调用，避免每个 callsite 都做空判断。
   function notifySyncerSession(target: TaskTarget): void {
-    taskIndexSyncer.ensureSessionSubscription({
-      workspacePath: target.workspacePath,
-      workspaceIdentity: target.workspaceIdentity,
-      sessionId: target.taskId,
-    });
+    if (target.taskId) taskIndexSyncer.ensureWorkspaceSubscription(target);
   }
 
   function unsupported(name: string): never {
@@ -366,24 +319,6 @@ export function createZCodeTaskServiceAdapter(
     return {};
   }
 
-  async function resolveProductMcpServers(
-    servers: ZCodeAgentMcpServer[] | undefined,
-  ): Promise<ZCodeAgentMcpServer[] | undefined> {
-    const configuredServers = (servers?.length ?? 0) > 0 ? servers : undefined;
-    if (!configuredServers || !options.cuaProductMcpServerResolver) {
-      return configuredServers;
-    }
-    return options.cuaProductMcpServerResolver.resolveMcpServers(configuredServers);
-  }
-
-  function workspaceKey(params: { workspacePath: string; workspaceIdentity?: string }): string {
-    return resolveWorkspaceKey(params);
-  }
-
-  function taskKey(params: { workspacePath: string; workspaceIdentity?: string; taskId: string }) {
-    return `${workspaceKey(params)}\u0000${params.taskId}`;
-  }
-
   function createTaskOwnerCommandError(
     message: string,
     code: "NO_ACTIVE_TASK_OWNER" | "STALE_TASK_OWNER_COMMAND",
@@ -418,8 +353,6 @@ export function createZCodeTaskServiceAdapter(
       content: string;
       attachments?: ZCodePromptAttachment[];
       toolDenylist?: string[];
-      /** Bot 来源 turn 的稳定回推地址；经本函数原样转发，供本轮 CronCreate 读取。 */
-      botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
       clientId?: string;
       clientMode?: ZCodeTaskClientMode;
       logReason?: string;
@@ -429,13 +362,14 @@ export function createZCodeTaskServiceAdapter(
   ): Promise<void> {
     const startedAt = Date.now();
     notifySyncerSession(target);
-    // live tool projection 只用于当前运行的终态收口。
-    // 新输入开始时必须清掉上一轮 live-only 子工具，避免后续 snapshot 把旧工具补到新回复尾部。
-    clearLiveToolProjection(target);
-    clearStreamingToolInputCache(target);
-    // ZCode task wrapper 的字段仍叫 traceId，但这里语义已经是单次输入 inputId。
-    // 先记录 inputId，后续 ZCode session 事件回投 ZCode Agent 时才能让 UI 终态按输入轮次收口。
-    activePromptInputIds.set(taskKey(target), params.traceId);
+    // 派发不等于开始，繁忙时新输入仍可能排队，不能抢走当前轮的 owner 或清掉工具参数。
+    const key = taskKey(target);
+    const turns = replay.turnsFor(key);
+    if (!activePromptInputIds.has(key)) {
+      if (!turns) replay.resetTurn(key);
+      activePromptInputIds.set(key, params.traceId);
+    }
+    if (params.automationId) turns?.dispatch(params.traceId, params.automationId);
     logger.info(params.traceId, "ZCode task facade sendPrompt 开始", {
       attachmentCount: params.attachments?.length ?? 0,
       queryId: params.queryId ?? null,
@@ -470,8 +404,6 @@ export function createZCodeTaskServiceAdapter(
           modelExecution: params.modelExecution,
           ...turnAttributionOf(params),
           toolDenylist: promptToolDenylist,
-          // Bot 回推地址必须与 toolDenylist 同一出口转发：丢掉它会让本轮定时任务无法回推（静默降级）。
-          botDeliveryTarget: params.botDeliveryTarget,
           ...(params.clientMode ? { clientMode: params.clientMode } : {}),
         });
       } else {
@@ -494,8 +426,6 @@ export function createZCodeTaskServiceAdapter(
               ...(params.modelExecution ? { modelExecution: params.modelExecution } : {}),
               ...turnAttributionOf(params),
               ...(promptToolDenylist ? { toolDisallowlist: promptToolDenylist } : {}),
-              // botDeliveryTarget 未声明时 v4 schema 会剥离；声明后必须在 payload 里真正带上。
-              ...(params.botDeliveryTarget ? { botDeliveryTarget: params.botDeliveryTarget } : {}),
             },
             sessionId: target.taskId,
             commandId: params.traceId,
@@ -514,7 +444,8 @@ export function createZCodeTaskServiceAdapter(
         workspacePath: target.workspacePath,
       });
     } catch (error) {
-      activePromptInputIds.delete(taskKey(target));
+      turns?.forgetDispatch(params.traceId);
+      if (activePromptInputIds.get(key) === params.traceId) activePromptInputIds.delete(key);
       logger.warn(params.traceId, "ZCode task facade sendPrompt 失败", {
         durationMs: Date.now() - startedAt,
         error: error instanceof Error ? error.message : String(error),
@@ -591,7 +522,7 @@ export function createZCodeTaskServiceAdapter(
       type: "task_snapshot_updated",
       workspacePath: params.workspacePath,
       workspaceIdentity: params.workspaceIdentity,
-      workspaceKey: workspaceKey(params),
+      workspaceKey: resolveWorkspaceKey(params),
       taskId: params.taskId,
       traceId: traceId ?? generateTraceId(params.taskId),
       reason: "task_status_changed",
@@ -729,372 +660,12 @@ export function createZCodeTaskServiceAdapter(
     runtimeCommandDrains.set(key, drainPromise);
   }
 
-  function getLiveToolProjectionMap(params: TaskTarget): Map<string, LiveToolProjection> {
-    const key = taskKey(params);
-    let projection = liveToolProjectionsByTaskKey.get(key);
-    if (!projection) {
-      projection = new Map<string, LiveToolProjection>();
-      liveToolProjectionsByTaskKey.set(key, projection);
-      while (liveToolProjectionsByTaskKey.size > MAX_LIVE_TOOL_PROJECTION_TASKS) {
-        const oldestKey = liveToolProjectionsByTaskKey.keys().next().value;
-        if (typeof oldestKey !== "string") break;
-        liveToolProjectionsByTaskKey.delete(oldestKey);
-      }
-    }
-    return projection;
+  function retireTaskProjection(target: TaskTarget): void {
+    const key = taskKey(target);
+    snapshots.clearOverlay(key);
+    replay.retire(key);
   }
 
-  function trimLiveToolProjectionMap(projection: Map<string, LiveToolProjection>): void {
-    while (projection.size > MAX_LIVE_TOOL_PROJECTION_TOOLS_PER_TASK) {
-      let oldestKey: string | undefined;
-      let oldestOrder = Number.POSITIVE_INFINITY;
-      for (const [toolId, item] of projection) {
-        if (item.order < oldestOrder) {
-          oldestOrder = item.order;
-          oldestKey = toolId;
-        }
-      }
-      if (!oldestKey) return;
-      projection.delete(oldestKey);
-    }
-  }
-
-  function clearLiveToolProjection(params: {
-    workspacePath: string;
-    workspaceIdentity?: string;
-    taskId: string;
-  }): void {
-    liveToolProjectionsByTaskKey.delete(taskKey(params));
-  }
-
-  function normalizeLiveToolRaw(
-    raw: unknown,
-    toolId: string,
-    parentToolUseId: string | null | undefined,
-  ): unknown {
-    const rawRecord = asRecord(raw);
-    const rawBase =
-      Object.keys(rawRecord).length > 0 ? rawRecord : raw === undefined ? {} : { raw };
-    const parentFromRaw =
-      stringValue(rawRecord.parentToolUseId) ??
-      stringValue(rawRecord.parentToolCallId) ??
-      parentToolUseId ??
-      null;
-    return {
-      ...rawBase,
-      toolCallId: stringValue(rawRecord.toolCallId) ?? toolId,
-      ...(parentFromRaw
-        ? {
-            parentToolCallId: stringValue(rawRecord.parentToolCallId) ?? parentFromRaw,
-          }
-        : {}),
-    };
-  }
-
-  function persistedStatusFromToolUpdate(
-    status: Extract<ZCodeStreamEvent, { type: "tool_call_update" }>["status"],
-  ): ZCodePersistedToolCall["status"] | undefined {
-    return status === "completed" ||
-      status === "failed" ||
-      status === "denied" ||
-      status === "stopped"
-      ? status
-      : undefined;
-  }
-
-  function rememberLiveToolProjection(params: TaskTarget, event: ZCodeStreamEvent): void {
-    if (event.type !== "tool_call" && event.type !== "tool_call_update") {
-      return;
-    }
-
-    const projection = getLiveToolProjectionMap(params);
-    const existing = projection.get(event.toolId);
-    const parentToolUseId = event.parentToolUseId ?? existing?.parentToolUseId ?? null;
-    const raw = normalizeLiveToolRaw(event.raw, event.toolId, parentToolUseId);
-    const nextTool: ZCodePersistedToolCall =
-      event.type === "tool_call"
-        ? {
-            ...existing?.tool,
-            toolName: event.toolName ?? existing?.tool.toolName,
-            title: event.title ?? existing?.tool.title ?? event.toolName,
-            kind: event.kind ?? existing?.tool.kind ?? event.toolName,
-            input: event.input,
-            raw,
-          }
-        : {
-            ...existing?.tool,
-            toolName: event.toolName ?? existing?.tool.toolName,
-            title: event.title ?? existing?.tool.title ?? event.toolName ?? event.kind,
-            kind: event.kind ?? existing?.tool.kind ?? event.toolName ?? existing?.tool.toolName,
-            input: event.input !== undefined ? event.input : existing?.tool.input,
-            output: event.content !== undefined ? event.content : existing?.tool.output,
-            error: event.error ?? existing?.tool.error,
-            raw,
-            status: persistedStatusFromToolUpdate(event.status) ?? existing?.tool.status,
-          };
-    projection.set(event.toolId, {
-      order: existing?.order ?? ++liveToolProjectionOrder,
-      parentToolUseId,
-      tool: nextTool,
-      toolId: event.toolId,
-    });
-    trimLiveToolProjectionMap(projection);
-  }
-
-  function persistedToolId(tool: ZCodePersistedToolCall): string | undefined {
-    return stringValue(asRecord(tool.raw).toolCallId);
-  }
-
-  function mergeToolRaw(snapshotRaw: unknown, liveRaw: unknown): unknown {
-    const snapshotRecord = asRecord(snapshotRaw);
-    const liveRecord = asRecord(liveRaw);
-    if (Object.keys(snapshotRecord).length === 0) {
-      return liveRaw;
-    }
-    if (Object.keys(liveRecord).length === 0) {
-      return snapshotRaw;
-    }
-    return {
-      ...liveRecord,
-      ...snapshotRecord,
-      parentToolCallId:
-        stringValue(snapshotRecord.parentToolCallId) ?? stringValue(liveRecord.parentToolCallId),
-      toolCallId: stringValue(snapshotRecord.toolCallId) ?? stringValue(liveRecord.toolCallId),
-    };
-  }
-
-  function mergePersistedToolCall(
-    snapshotTool: ZCodePersistedToolCall | undefined,
-    liveTool: ZCodePersistedToolCall,
-  ): ZCodePersistedToolCall {
-    if (!snapshotTool) {
-      return liveTool;
-    }
-    return {
-      ...liveTool,
-      ...snapshotTool,
-      // 终态 snapshot 来自父 session message parts，可能没有 live mirror 的
-      // subagent parentToolCallId/raw/output。这里把 snapshot 作为终态事实源，同时保留
-      // live 协议事件已经提供的父子归属和大字段，避免 task_complete 后工具树被覆盖丢失。
-      input: snapshotTool.input ?? liveTool.input,
-      output: snapshotTool.output ?? liveTool.output,
-      raw: mergeToolRaw(snapshotTool.raw, liveTool.raw),
-      error: snapshotTool.error ?? liveTool.error,
-      status: snapshotTool.status ?? liveTool.status,
-      snapshotRefs: snapshotTool.snapshotRefs ?? liveTool.snapshotRefs,
-    };
-  }
-
-  function findToolLocation(
-    messages: readonly ZCodePersistedMessage[],
-    toolId: string,
-  ): { messageIndex: number; toolIndex: number } | null {
-    for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
-      const message = messages[messageIndex];
-      if (!message?.tools) continue;
-      const toolIndex = message.tools.findIndex((tool) => persistedToolId(tool) === toolId);
-      if (toolIndex >= 0) {
-        return { messageIndex, toolIndex };
-      }
-    }
-    return null;
-  }
-
-  function latestAssistantMessageIndex(messages: readonly ZCodePersistedMessage[]): number {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      if (messages[index]?.role === "assistant") {
-        return index;
-      }
-    }
-    return -1;
-  }
-
-  function upsertPersistedToolPart(
-    parts: readonly ZCodePersistedMessagePart[] | undefined,
-    toolIndex: number,
-  ): ZCodePersistedMessagePart[] {
-    if (parts?.some((part) => part.type === "tool-call" && part.toolIndex === toolIndex)) {
-      return [...parts];
-    }
-    return [...(parts ?? []), { type: "tool-call", toolIndex }];
-  }
-
-  function updateSnapshotMessageTool(
-    message: ZCodePersistedMessage,
-    toolIndex: number,
-    tool: ZCodePersistedToolCall,
-  ): ZCodePersistedMessage {
-    const tools = [...(message.tools ?? [])];
-    tools[toolIndex] = mergePersistedToolCall(tools[toolIndex], tool);
-    return {
-      ...message,
-      tools,
-      parts:
-        message.role === "assistant"
-          ? upsertPersistedToolPart(message.parts, toolIndex)
-          : message.parts,
-    };
-  }
-
-  function appendSnapshotMessageTool(
-    message: ZCodePersistedMessage,
-    tool: ZCodePersistedToolCall,
-  ): ZCodePersistedMessage {
-    const tools = [...(message.tools ?? []), tool];
-    const toolIndex = tools.length - 1;
-    return {
-      ...message,
-      tools,
-      parts:
-        message.role === "assistant"
-          ? upsertPersistedToolPart(message.parts, toolIndex)
-          : message.parts,
-    };
-  }
-
-  function mergeLiveToolProjectionIntoSnapshotMessages(
-    meta: ZCodeTaskMeta,
-    messages: ZCodePersistedMessage[],
-  ): ZCodePersistedMessage[] {
-    const projection = liveToolProjectionsByTaskKey.get(taskKey(meta));
-    if (!projection || projection.size === 0 || messages.length === 0) {
-      return messages;
-    }
-
-    let nextMessages = messages;
-    let changed = false;
-    let mergedToolCount = 0;
-    const liveTools = [...projection.values()].sort((a, b) => a.order - b.order);
-    for (const liveTool of liveTools) {
-      const existingLocation = findToolLocation(nextMessages, liveTool.toolId);
-      if (existingLocation) {
-        nextMessages = nextMessages.map((message, index) =>
-          index === existingLocation.messageIndex
-            ? updateSnapshotMessageTool(message, existingLocation.toolIndex, liveTool.tool)
-            : message,
-        );
-        changed = true;
-        mergedToolCount += 1;
-        continue;
-      }
-
-      const parentLocation = liveTool.parentToolUseId
-        ? findToolLocation(nextMessages, liveTool.parentToolUseId)
-        : null;
-      const targetMessageIndex =
-        parentLocation?.messageIndex ?? latestAssistantMessageIndex(nextMessages);
-      if (targetMessageIndex < 0) {
-        continue;
-      }
-
-      nextMessages = nextMessages.map((message, index) =>
-        index === targetMessageIndex ? appendSnapshotMessageTool(message, liveTool.tool) : message,
-      );
-      changed = true;
-      mergedToolCount += 1;
-    }
-
-    if (changed) {
-      logger.debug(undefined, "ZCode snapshot 合并 live tool projection", {
-        event: "zcode_task.snapshot.live_tool_projection.merged",
-        liveToolCount: liveTools.length,
-        mergedToolCount,
-        taskId: meta.taskId,
-        workspaceIdentity: meta.workspaceIdentity,
-        workspacePath: meta.workspacePath,
-      });
-    }
-    return changed ? nextMessages : messages;
-  }
-
-  function rememberTaskTarget(params: TaskTarget): void {
-    const existing = taskTargets.get(params.taskId);
-    taskTargets.set(params.taskId, {
-      ...params,
-      // cronAutomationId 是会话的 sticky 归属标记，供 UI 展示和任务关联使用，不参与当前
-      // turn 的工具权限。resume/onDynamicTaskEvent 等入口不带值时仍需保留权威归属；明确设置
-      // 或清除只能走 rememberIndexedTaskMeta。
-      cronAutomationId: params.cronAutomationId ?? existing?.cronAutomationId,
-    });
-  }
-
-  function getTaskTarget(taskId: string): TaskTarget {
-    const target = taskTargets.get(taskId);
-    if (!target) {
-      throw Object.assign(new Error(`ZCode session target is not loaded: ${taskId}`), {
-        code: "ZCODE_SESSION_TARGET_NOT_FOUND",
-      });
-    }
-    return target;
-  }
-
-  function getOverlay(params: {
-    workspacePath: string;
-    workspaceIdentity?: string;
-    taskId: string;
-  }) {
-    return overlays.get(taskKey(params)) ?? {};
-  }
-
-  function getToolProjectionMemory(params: TaskTarget): ZCodeToolProjectionMemory {
-    const key = taskKey(params);
-    let memory = toolProjectionMemoryByTaskKey.get(key);
-    if (!memory) {
-      memory = createZCodeToolProjectionMemory();
-      toolProjectionMemoryByTaskKey.set(key, memory);
-    }
-    return memory;
-  }
-
-  function clearStreamingToolInputCache(params: TaskTarget): void {
-    toolProjectionMemoryByTaskKey.get(taskKey(params))?.streamingToolInputById?.clear();
-  }
-
-  function setOverlay(
-    params: {
-      workspacePath: string;
-      workspaceIdentity?: string;
-      taskId: string;
-    },
-    patch: Partial<TaskOverlay>,
-  ) {
-    const key = taskKey(params);
-    overlays.set(key, { ...overlays.get(key), ...patch });
-  }
-
-  // workspace emitter 已上提到 syncer，adapter 通过 syncer 获取共享 emitter，
-  // 保证 task adapter 路径和 desktop-continuous 路径走同一份订阅，UI 不会漏事件。
-  function getWorkspaceEmitter(workspace: WorkspaceEventInput): Emitter<ZCodeWorkspaceEvent> {
-    return taskIndexSyncer.getWorkspaceEmitter(workspace);
-  }
-
-  function getTaskEmitter(params: TaskTarget): Emitter<ZCodeStreamEvent> {
-    const key = taskKey(params);
-    let emitter = taskEmitters.get(key);
-    if (!emitter) {
-      emitter = new Emitter<ZCodeStreamEvent>();
-      taskEmitters.set(key, emitter);
-    }
-    return emitter;
-  }
-
-  function getGlobalTaskEmitter(taskId: string): Emitter<ZCodeStreamEvent> {
-    let emitter = globalTaskEmitters.get(taskId);
-    if (!emitter) {
-      emitter = new Emitter<ZCodeStreamEvent>();
-      globalTaskEmitters.set(taskId, emitter);
-    }
-    return emitter;
-  }
-
-  function emitTaskEvent(params: TaskTarget, event: ZCodeStreamEvent): void {
-    getTaskEmitter(params).fire(event);
-    getGlobalTaskEmitter(params.taskId).fire(event);
-  }
-
-  // 委托到 syncer，让 archive/rename/pin/delete 等 task 元数据变更和
-  // desktop-continuous 路径（turn.completed 等）走同一条广播通道。
-  // 设计修正：reason 必填，发射点必须声明变更类别。
   function emitWorkspaceTaskListChanged(
     params: {
       workspacePath: string;
@@ -1111,7 +682,7 @@ export function createZCodeTaskServiceAdapter(
     params: ZCodeAgentWorkspaceTarget,
     settings: ZCodeSessionSettingsState,
   ) {
-    getWorkspaceEmitter(params).fire({
+    taskIndexSyncer.getWorkspaceEmitter(params).fire({
       type: "workspace_config_options_update",
       workspacePath: params.workspacePath,
       workspaceIdentity: params.workspaceIdentity,
@@ -1165,7 +736,6 @@ export function createZCodeTaskServiceAdapter(
       });
       archivedCount += archivedTasks.length;
       for (const task of archivedTasks) {
-        setOverlay(task, { archived: true });
         rememberIndexedTaskMeta(task);
         // 归属变更（自动归档）：沿用 task_meta_changed 走 membership 重拉收敛；
         // 先保持现状行为。
@@ -1178,25 +748,6 @@ export function createZCodeTaskServiceAdapter(
         `按设置自动归档旧 task 数量=${archivedCount} olderThanDays=${config.olderThanDays}`,
       );
     }
-  }
-
-  async function resumeSnapshot(
-    params: TaskTargetWithMcpServers,
-  ): Promise<ZCodeSessionStateSnapshot> {
-    rememberTaskTarget(params);
-    const thoughtLevel = params.thoughtLevel?.trim();
-    const mcpServers = await resolveProductMcpServers(params.mcpServers);
-    return options.zcodeAgentService.resumeSession({
-      workspacePath: params.workspacePath,
-      workspaceIdentity: params.workspaceIdentity,
-      sessionId: params.taskId,
-      // replayable 手机端恢复仍经 task adapter，但 stale model guard 在
-      // session resume 内执行；这里带上当前 UI 模型，避免只保护 desktop continuous 主链路。
-      model: params.model ? parseModelPickerValue(params.model) : undefined,
-      ...(thoughtLevel ? { thoughtLevel } : {}),
-      ...(mcpServers ? { mcpServers } : {}),
-      ...(params.toolDenylist ? { toolDenylist: params.toolDenylist } : {}),
-    });
   }
 
   /**
@@ -1252,208 +803,79 @@ export function createZCodeTaskServiceAdapter(
     );
   }
 
-  async function repairEmptyImportedClaudeSnapshot(
-    params: TaskTargetWithMcpServers,
-    snapshot: ZCodeSessionStateSnapshot,
-  ): Promise<ZCodeSessionStateSnapshot> {
-    const repaired = await repairImportedClaudeSessionSnapshot({
-      snapshot,
-      target: params,
-      createSession: (input) => options.zcodeAgentService.createSession(input),
-      onRepair: (history) => {
-        logger.warn(
-          undefined,
-          `Claude 导入 protocol session 历史异常，按 ${history.source} 回填 taskId=${params.taskId}`,
-        );
-      },
-    });
-    if (!repaired) {
-      return snapshot;
-    }
-    const meta = await syncTaskIndexSnapshot(repaired);
-    await syncTaskIndexMeta({ ...meta, migrationSource: "claudeCode" });
-    return repaired;
-  }
-
-  function isSessionMissingError(error: unknown): boolean {
-    const message = error instanceof Error ? error.message : String(error ?? "");
-    return /\bSession (not found|is not active):/i.test(message);
-  }
-
-  async function resumeTaskSnapshot(
-    params: TaskTargetWithMcpServers,
-  ): Promise<ZCodeSessionStateSnapshot> {
-    let snapshot: ZCodeSessionStateSnapshot;
-    try {
-      snapshot = await resumeSnapshot(params);
-    } catch (error) {
-      if (!isSessionMissingError(error)) throw error;
-      // 早期原生历史导入只保存了带 migrationSource 的快照，仍需升级成真实 ZCode session。
-      // 复用导入模块的严格来源校验，避免清理 ACP 时误删这条独立的数据迁移路径。
-      const history = await readLegacyImportedClaudeHistory(params);
-      if (!history) throw error;
-      const mcpServers = await resolveProductMcpServers(params.mcpServers);
-      const restored = await options.zcodeAgentService.createSession({
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        sessionId: params.taskId,
-        sessionTraceId: history.traceId ?? createSessionTraceId(),
-        persistence: "immediate",
-        model: params.model ? parseModelPickerValue(params.model) : undefined,
-        ...(mcpServers ? { mcpServers } : {}),
-        ...(params.toolDenylist ? { toolDenylist: params.toolDenylist } : {}),
-        importedHistory: {
-          source: "claudeCode",
-          title: history.title,
-          createdAt: history.createdAt,
-          updatedAt: history.updatedAt,
-          messages: history.messages,
-        },
-      });
-      const meta = await syncTaskIndexSnapshot(restored);
-      await syncTaskIndexMeta({ ...meta, migrationSource: "claudeCode" });
-      return restored;
-    }
-    return repairEmptyImportedClaudeSnapshot(params, snapshot);
-  }
-
-  function snapshotToMeta(snapshot: ZCodeSessionStateSnapshot): ZCodeTaskMeta {
-    const target = {
-      taskId: snapshot.session.sessionId,
-      workspacePath: snapshot.session.workspace.workspacePath,
-      workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
-    };
-    rememberTaskTarget(target);
-    return applyOverlayToMeta(
-      {
-        taskId: snapshot.session.sessionId,
-        traceId: snapshot.session.traceId ?? generateTraceId(snapshot.session.sessionId),
-        title: deriveTitleFromSnapshot(snapshot),
-        workspacePath: snapshot.session.workspace.workspacePath,
-        workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
-        createdAt: snapshot.session.createdAt,
-        updatedAt: snapshot.session.updatedAt,
-        mode: fromZCodeMode(snapshot.session.mode),
-        model: formatTaskMetaModelSelectionFromSnapshot(snapshot),
-        thoughtLevel: snapshot.settings.thoughtLevel.current,
-        provider: GLM_PROVIDER,
-        status: deriveZCodeTaskStatusFromSessionSnapshot(snapshot),
-        lastError: snapshot.projection.lastError
-          ? {
-              code: snapshot.projection.lastError.code ?? snapshot.projection.lastError.type,
-              ...(snapshot.projection.lastError.detail
-                ? { detail: snapshot.projection.lastError.detail }
-                : {}),
-              // service snapshot 是 mobile replayable/cold task meta 的来源，不能
-              // 让它与 UI 直接投影的 lastError 产生归因漂移。
-              ...(snapshot.projection.lastError.attribution
-                ? { attribution: snapshot.projection.lastError.attribution }
-                : {}),
-              message: snapshot.projection.lastError.message,
-            }
-          : undefined,
-        target: snapshot.projection.target
-          ? fromZCodeGoal(snapshot.projection.target)
-          : snapshot.projection.target,
-      },
-      getOverlay(target),
-    );
-  }
-
-  function rememberIndexedTaskMeta(meta: ZCodeTaskMeta): ZCodeTaskMeta {
-    const existing = taskTargets.get(meta.taskId);
-    // 权威归属刷新：index meta 是唯一可以设置/清除 cronAutomationId 的来源，直接以 meta 为准
-    // 写入（绕过 rememberTaskTarget 的 merge-preserve），以便解绑/删除 automation 后能真正清空。
-    taskTargets.set(meta.taskId, {
-      ...existing,
-      taskId: meta.taskId,
-      workspacePath: meta.workspacePath,
-      workspaceIdentity: meta.workspaceIdentity,
-      cronAutomationId: meta.cronAutomationId,
-    });
-    return meta;
-  }
-
-  async function resolveTaskIndexResumeHints(
-    params: TaskTarget,
-    reason: "replayable_snapshot" | "resume_task",
-  ): Promise<{ model?: string; thoughtLevel?: string }> {
-    const meta = await taskIndexRepo.getTaskMeta(params).catch((error) => {
-      logger.warn(undefined, "读取 task index resume hint 失败，继续不带历史配置恢复", {
-        error: error instanceof Error ? error.message : String(error),
-        reason,
-        taskId: params.taskId,
-        workspaceIdentity: params.workspaceIdentity ?? null,
-        workspacePath: params.workspacePath,
-      });
-      return null;
-    });
-    const model = meta?.model?.trim();
-    const thoughtLevel = meta?.thoughtLevel?.trim();
-    if (model || thoughtLevel) {
-      // task-local thoughtLevel 和 model 一样属于历史 session 恢复 hint。
-      // 不回填 thoughtLevel 时，同 workspace 的 draft 默认值会在 session/resume 后覆盖 active task。
-      logger.info(undefined, "从 task index 回填 ZCode session resume 配置", {
-        model: model || null,
-        thoughtLevel: thoughtLevel || null,
-        reason,
-        taskId: params.taskId,
-        workspaceIdentity: params.workspaceIdentity ?? null,
-        workspacePath: params.workspacePath,
-      });
-    }
-    return {
-      ...(model ? { model } : {}),
-      ...(thoughtLevel ? { thoughtLevel } : {}),
-    };
-  }
-
-  async function syncTaskIndexMeta(meta: ZCodeTaskMeta): Promise<ZCodeTaskMeta> {
-    const indexedMeta = await taskIndexRepo.syncTaskMeta({ meta });
-    return rememberIndexedTaskMeta(indexedMeta);
-  }
-
-  async function syncTaskIndexSnapshot(
-    snapshot: ZCodeSessionStateSnapshot,
-  ): Promise<ZCodeTaskMeta> {
-    const meta = snapshotToMeta(snapshot);
-    // 旧污染标签页的显式恢复不能把只读 child 再次写进主任务索引。
-    if (snapshot.session.sessionKind === "subagent_child") return meta;
-    return syncTaskIndexMeta(meta);
-  }
-
   async function updateIndexedTaskState(
     params: TaskTarget,
     patch: {
       pinned?: boolean;
       archived?: boolean;
-      deleted?: boolean;
       title?: string;
       titleOverridden?: boolean;
       updatedAt?: number;
       unreadAt?: number;
     },
   ): Promise<ZCodeTaskMeta> {
+    const { workspacePath, workspaceIdentity, taskId } = params;
+    const change = { workspacePath, workspaceIdentity, taskId, patch };
     try {
-      return await taskIndexRepo.updateTaskState({
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        taskId: params.taskId,
-        patch,
-      });
+      return await taskIndexRepo.updateTaskState(change);
     } catch (error) {
-      // 旧 ZCode session 可能还没有轻量 task index 行。
-      // 状态动作只在点开具体 task 后发生，此处允许按需读取当前 task seed index，
-      // 但侧边栏全量列表查询仍只读 sqlite，不会启动所有 workspace agent。
+      // 只为显式操作的会话补建缺失索引；列表查询不启动 Agent。
       logger.warn(undefined, "task index 缺失，按需从 agent seed 当前 task", error);
       await syncTaskIndexSnapshot(await resumeSnapshot(params));
-      return taskIndexRepo.updateTaskState({
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        taskId: params.taskId,
-        patch,
-      });
+      return taskIndexRepo.updateTaskState(change);
     }
+  }
+
+  function canRetireTask(target: TaskTarget, generation: number | undefined): boolean {
+    const key = taskKey(target);
+    return (
+      !disposed &&
+      replay.generation(resolveWorkspaceKey(target)) === generation &&
+      !activePromptInputIds.has(key) &&
+      !runtimeCommands.get(key)?.some((command) => command.status !== "failed")
+    );
+  }
+
+  // 旧索引可能误指同路径的另一主机。缺少明确的归属和空闲证明时不写墓碑，
+  // 也不走普通状态更新的 resume/seed 路径，否则删除反而会激活错误的会话。
+  async function prepareIndexDeletion(
+    workspace: ZCodeAgentWorkspaceTarget,
+    taskIds: string[],
+    requireArchived: boolean,
+  ) {
+    const baselines = await taskIndexRepo.readDeletionBaselines(
+      workspace,
+      taskIds,
+      requireArchived,
+    );
+    const key = resolveWorkspaceKey(workspace);
+    const before = replay.generation(key);
+    const allowed = new Set<string>();
+    if (baselines.size && !disposed) {
+      const checked = await options.zcodeAgentService.reconcileSessionsIndexV4?.({
+        workspacePath: workspace.workspacePath,
+        workspaceIdentity: workspace.workspaceIdentity,
+        remoteSessionId: workspace.remoteSessionId,
+        sessionIds: [...baselines.keys()],
+        checkDeletion: true,
+      });
+      if (!checked) throw new Error("Session deletion preflight unavailable");
+      for (const fact of checked.sessions) {
+        if (fact.exists && !fact.deleted && fact.canDelete === true) allowed.add(fact.sessionId);
+      }
+    }
+    // 用户主动删除可以首次启动 CLI；已有实例退出或重连则原预检作废。
+    const generation = before ?? replay.generation(key);
+    return async (target: TaskTarget) => {
+      const baseline = baselines.get(target.taskId);
+      if (!baseline || !allowed.has(target.taskId)) return null;
+      const meta = await taskIndexRepo.updateTaskState(
+        { ...target, patch: { deleted: true } },
+        { baseline, requireArchived, isCurrent: () => canRetireTask(target, generation) },
+      );
+      if (meta) retireTaskProjection(target);
+      return meta;
+    };
   }
 
   function updateTaskIndexFromStreamEvent(params: TaskTarget, event: ZCodeStreamEvent): void {
@@ -1523,84 +945,51 @@ export function createZCodeTaskServiceAdapter(
     }
   }
 
-  function updateTaskApiRetryFromStreamEvent(params: TaskTarget, event: ZCodeStreamEvent): void {
-    const key = taskKey(params);
+  function updateTaskApiRetryFromStreamEvent(key: string, event: ZCodeStreamEvent): void {
     if (event.type === "session_info_update" && event.apiRetry !== undefined) {
-      apiRetryByTaskKey.set(key, event.apiRetry ?? null);
-      return;
+      if (event.apiRetry) apiRetryByTaskKey.set(key, event.apiRetry);
+      else apiRetryByTaskKey.delete(key);
+    } else if (event.type === "task_complete" || event.type === "task_error") {
+      apiRetryByTaskKey.delete(key);
     }
-    if (event.type === "task_complete" || event.type === "task_error") {
-      apiRetryByTaskKey.set(key, null);
-    }
-  }
-
-  function hasActiveTaskApiRetry(params: TaskTarget): boolean {
-    return apiRetryByTaskKey.get(taskKey(params)) != null;
   }
 
   function snapshotToZCode(
     snapshot: ZCodeSessionStateSnapshot,
-    options?: { includeEmptyPendingElicitations?: boolean },
+    meta: ZCodeTaskMeta,
+    replayable: boolean,
+    messageLimit?: number,
   ): ZCodeTaskSnapshot {
-    const meta = snapshotToMeta(snapshot);
-    const activeGoalIterationCount = getSnapshotGoalActiveIterationCount(snapshot);
-    const goalIterationByAssistantMessageId = getZCodeGoalIterationByAssistantMessageId(
-      snapshot.messages,
-      {
-        ...(activeGoalIterationCount > 0 ? { maxGoalIteration: activeGoalIterationCount } : {}),
-        target: snapshot.projection.target,
-      },
+    const key = taskKey(meta);
+    const liveTools = replay.toolsFor(key);
+    const { messages, mergedToolCount } = projectTaskMessages(snapshot, liveTools);
+    if (liveTools && mergedToolCount > 0) {
+      logger.debug(undefined, "ZCode snapshot 合并 live tool projection", {
+        event: "zcode_task.snapshot.live_tool_projection.merged",
+        liveToolCount: liveTools.size,
+        mergedToolCount,
+        taskId: meta.taskId,
+        workspaceIdentity: meta.workspaceIdentity,
+        workspacePath: meta.workspacePath,
+      });
+    }
+    const { pendingPermissions, pendingElicitations } = projectPendingInteractions(
+      snapshot.session.sessionId,
+      snapshot.projection.pendingPermissions,
     );
-    const backgroundTaskNotifications = collectZCodeBackgroundTaskNotificationsByToolUseId(
-      snapshot.messages,
-    );
-    const messages = mergeLiveToolProjectionIntoSnapshotMessages(
-      meta,
-      normalizeGoalVerificationTimelineMessageOrder(
-        addGoalVerificationTimelineSnapshotFallback(
-          addSessionForkSnapshotFallback(
-            coalesceConsecutiveZCodeAssistants(
-              getZCodeUserVisibleMessages(snapshot.messages, {
-                target: snapshot.projection.target,
-              }).map((message) =>
-                mapMessage(
-                  message,
-                  message.info.role === "assistant"
-                    ? goalIterationByAssistantMessageId.get(message.info.messageId)
-                    : undefined,
-                  backgroundTaskNotifications,
-                ),
-              ),
-            ),
-            snapshot,
-          ),
-          snapshot,
-        ),
-      ),
-    );
-    const pendingPermissions: ZCodePermissionRequest[] = snapshot.projection.pendingPermissions
-      .filter((permission) => !isUserInputBackedPermissionToolName(permission.toolName))
-      .map((permission) => pendingPermissionToStreamEvent(snapshot.session.sessionId, permission));
-    const pendingElicitations = snapshot.projection.pendingPermissions
-      .filter((permission) => isUserInputBackedPermissionToolName(permission.toolName))
-      .map((permission) =>
-        pendingUserInputBackedPermissionToElicitationEvent(snapshot.session.sessionId, permission),
-      )
-      .filter(
-        (event): event is Extract<ZCodeStreamEvent, { type: "elicitation_request" }> =>
-          event !== null,
-      );
     const backgroundTaskControls = parseZCodeBackgroundTaskControlItems(
       snapshot.projection.backgroundJobs,
     );
-    setTaskBackgroundTaskControlCache(
-      backgroundTaskControlsByTaskKey,
-      taskKey(meta),
-      backgroundTaskControls,
-    );
+    backgroundTaskControlsByTaskKey.set(key, backgroundTaskControls);
+    const limit =
+      messageLimit && Number.isFinite(messageLimit) && messageLimit > 0
+        ? Math.floor(messageLimit)
+        : 0;
+    const totalMessages = messages.length;
+    const truncatedBefore = limit > 0 && totalMessages > limit;
     return {
       meta,
-      messages,
+      messages: truncatedBefore ? messages.slice(-limit) : messages,
       fileChanges: [],
       configOptions: settingsToConfigOptions(snapshot.settings),
       // agent 协议 snapshot 含有 `/compact` 等命令；task facade 投影时必须保留，
@@ -1608,31 +997,33 @@ export function createZCodeTaskServiceAdapter(
       slashCommands: snapshot.slashCommands ?? EMPTY_SLASH_COMMANDS,
       runtime: {
         activeTurnKind: snapshot.runtime.activeTurnKind,
-        apiRetry: apiRetryByTaskKey.get(taskKey(meta)) ?? null,
-        contextUsage:
-          contextUsageFromRuntime(snapshot.runtime.contextUsage) ??
-          contextUsageFromProjection(snapshot.projection) ??
-          undefined,
+        apiRetry: apiRetryByTaskKey.get(key) ?? null,
+        contextUsage: contextUsageFromSnapshot(snapshot),
         pendingPermissions,
         backgroundBashJobs: backgroundTaskControls,
-        // 手机 replayable 快照需要用空数组表达“用户输入队列已清空”。
-        // desktop-continuous 主链路仍保持原投影形态，避免把 replayable 的集合恢复语义扩散过去。
-        ...(pendingElicitations.length > 0 || options?.includeEmptyPendingElicitations
-          ? { pendingElicitations }
-          : {}),
-        pendingCommands: runtimeCommands.get(taskKey(meta)) ?? [],
+        // 仅手机恢复需要用空数组表达“用户输入队列已清空”。
+        ...(pendingElicitations.length > 0 || replayable ? { pendingElicitations } : {}),
+        pendingCommands: runtimeCommands.get(key) ?? [],
         // todo 的权威数据在 agent DB；历史恢复时必须随 snapshot 映射给 UI，
         // 不能只依赖 renderer 运行期收到过的 plan stream event。
         plan: sessionTodosToPlanSteps(snapshot.todos),
-        goalStats: sessionGoalStatsToRuntime(snapshot.goalStats),
+        goalStats: snapshot.goalStats ? { ...snapshot.goalStats } : null,
         goalVerifications: snapshot.runtime.goalVerifications ?? null,
         goalVerificationTimeline: snapshot.runtime.goalVerificationTimeline ?? null,
         todoGroups: sessionTodoGroupsToRuntime(snapshot.todoGroups),
       },
+      // 即使未裁剪也显式给出总数，避免首屏用返回条数推断是否还有历史。
+      ...(limit ? { history: { truncatedBefore, totalMessages } } : {}),
     };
   }
 
-  function mapServiceEvent(params: TaskTarget, event: ZCodeAgentServiceEvent): void {
+  function mapServiceEvent(
+    params: TaskTarget,
+    key: string,
+    event: ZCodeAgentServiceEvent,
+    turns: TaskReplayTurns,
+  ): void {
+    if (disposed) return;
     if (event.type === "snapshot") {
       void syncTaskIndexSnapshot(event.snapshot).catch((error) => {
         logger.warn(undefined, "同步 ZCode snapshot 到 task index 失败", error);
@@ -1641,7 +1032,7 @@ export function createZCodeTaskServiceAdapter(
         type: "task_snapshot_updated",
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity,
-        workspaceKey: workspaceKey(params),
+        workspaceKey: resolveWorkspaceKey(params),
         taskId: params.taskId,
         traceId: generateTraceId(params.taskId),
       };
@@ -1651,19 +1042,29 @@ export function createZCodeTaskServiceAdapter(
     }
 
     if (event.type === "state.updated") {
-      for (const streamEvent of mapStateUpdated(params, event.notification)) {
+      const { patch, reason } = event.notification;
+      const settings = zcodeSessionSettingsStateSchema.safeParse(patch);
+      if (!settings.success) return;
+      const traceId = generateTraceId(params.taskId);
+      for (const streamEvent of projectTaskSettings(
+        params.taskId,
+        traceId,
+        settings.data,
+        reason,
+      )) {
         emitTaskEvent(params, streamEvent);
       }
       return;
     }
 
-    if (event.type === "permission.request") {
-      emitTaskEvent(params, permissionRequestToStreamEvent(params.taskId, event.request));
-      return;
-    }
-
-    if (event.type === "userInput.request") {
-      emitTaskEvent(params, userInputRequestToElicitationStreamEvent(params.taskId, event.request));
+    if (event.type === "permission.request" || event.type === "userInput.request") {
+      // 反向 RPC 的 trace 原本是临时生成的，必须用请求携带的 turnId 对回原始命令。
+      const inputId = turns.inputFor(event.request.turnId);
+      const request =
+        event.type === "permission.request"
+          ? permissionRequestToStreamEvent(params.taskId, event.request, { inputId })
+          : userInputRequestToElicitationStreamEvent(params.taskId, event.request, inputId);
+      emitTaskEvent(params, request, key);
       return;
     }
 
@@ -1675,126 +1076,93 @@ export function createZCodeTaskServiceAdapter(
       return;
     }
 
-    // start-plan 验证码挑战的运行时请求头请求（spec §4.2/§4.3）。
-    //
-    // 必须在这里显式 early-return：本函数是 catch-all，末尾会无条件执行
-    // `mapSessionEvent(params, event.event, ...)`；本事件没有 `.event` 字段，
-    // 落到末尾会以 undefined 解引用抛错（新分支被兜底吃掉，与 126 报告里
-    // host 守卫写反属同一类「兜底/简化吞掉分支」的教训）。
-    //
-    // 语义上也刻意不投影：渲染层由 agentService 的
-    // `providerRuntimeHeaders.request` 事件驱动（见 zcodeAgent.ts 的
-    // ZCodeAgentServiceEvent），task-index/stream 这条 replayable 读路径不承载
-    // 一次性验证码凭据（spec §3：凭据不落盘、不入 store、不进日志）。
-    if (event.type === "providerRuntimeHeaders.request") {
+    // 验证码请求由渲染层直接应答，一次性凭据不进入 task 回放、索引或日志。
+    if (event.type === "providerRuntimeHeaders.request") return;
+
+    const { type, turnId } = event.event;
+    const payload = asRecord(event.event.payload);
+    // 控制操作只用开始、结束标明时间线边界，不是一次回答或后台执行终态。
+    if (
+      (type === "turn.started" || type === "turn.completed") &&
+      payload.executionKind === "controlOnly"
+    )
       return;
+    // CLI traceId 可以横跨整个会话。迟到包只能借用所属轮次的输入身份。
+    const inputId =
+      stringValue(payload.inputId) ??
+      (type === "turn.started"
+        ? stringValue(asRecord(payload.intent).sourceCommandId)
+        : turns.inputFor(turnId));
+    let dispatchedAutomationId: string | undefined;
+    if (type === "turn.started" && inputId) {
+      if (!turns.active) replay.resetTurn(key);
+      dispatchedAutomationId = turns.start(turnId, inputId);
+      activePromptInputIds.set(key, inputId);
     }
 
-    if (event.type === "session.event") {
-      // 遥测移除（P1）：这里原有 recordAgentModelNetworkTelemetry(event.event)，
-      // 把 model_request_completed / model_request_failed 折算成 NetworkObservation 后
-      // 经 @zcode/rpc 的 emitNetworkTelemetryObservation 上报。该出口已整体删除，
-      // 会话事件投影本身不依赖它。
-      if (event.event.type === "turn.started") {
-        const payload = asRecord(event.event.payload);
-        const inputId = stringValue(payload.inputId);
-        if (inputId) {
-          // remote/replayable/fallback 订阅不一定由 sendPrompt 建立。
-          // turn.started 是后续 model.streaming 事件归属当前输入的协议事实，必须在 services 投影层同步记录。
-          activePromptInputIds.set(taskKey(params), inputId);
-        }
-      }
-    }
-
-    const activePromptInputId = activePromptInputIds.get(taskKey(params));
+    const activePromptInputId = activePromptInputIds.get(key);
+    const memory = replay.toolMemory(key, type, payload);
     const streamEvents = mapSessionEvent(
       params,
+      key,
       event.event,
+      payload,
       streamedTurnKeys,
-      activePromptInputId,
-      getToolProjectionMemory(params),
+      inputId,
+      memory,
       backgroundTaskControlsByTaskKey,
-      hasActiveTaskApiRetry(params),
+      apiRetryByTaskKey.has(key),
+      dispatchedAutomationId,
     );
+    // 在通知监听者前同步收口，避免重入时误删下一轮刚建立的输入。
+    const terminal = type === "turn.completed" || type === "turn.failed";
+    if (terminal) turns.finish(turnId, inputId);
+    const endsCurrentTurn = terminal && (!activePromptInputId || inputId === activePromptInputId);
+    if (endsCurrentTurn && !turns.active) replay.clearStreamingInput(key);
+    else if (memory) replay.releaseEmpty(key, memory);
     for (const streamEvent of streamEvents) {
-      rememberLiveToolProjection(params, streamEvent);
-      updateTaskApiRetryFromStreamEvent(params, streamEvent);
+      replay.rememberTool(key, streamEvent);
+      updateTaskApiRetryFromStreamEvent(key, streamEvent);
       updateTaskIndexFromStreamEvent(params, streamEvent);
-      emitTaskEvent(params, streamEvent);
+      emitTaskEvent(params, streamEvent, key);
       if (streamEvent.type === "task_complete" || streamEvent.type === "task_error") {
         completeRuntimeCommandForTerminalEvent(params, streamEvent);
       }
     }
-    if (event.event.type === "turn.completed" || event.event.type === "turn.failed") {
-      activePromptInputIds.delete(taskKey(params));
+    if (endsCurrentTurn && activePromptInputIds.get(key) === activePromptInputId) {
+      activePromptInputIds.delete(key);
     }
   }
 
-  let disposed = false;
-
-  function handleTaskIndexTerminalEvent(event: ZCodeTaskIndexTerminalEvent): void {
-    const params: TaskTarget = {
-      taskId: event.target.sessionId,
-      workspacePath: event.target.workspacePath,
-      workspaceIdentity: event.target.workspaceIdentity,
-    };
-    const key = taskKey(params);
-    if (!activePromptInputIds.has(key) && !runtimeCommands.has(key)) {
-      return;
-    }
-    // 终态事件源换成 v4 sessions-index 的 phase 迁移，摘要不携带 inputId，
-    // 一律用本地记录的 active input 收口（旧协议 payload.inputId 缺失时的兜底路径，语义不变）。
-    const terminalInputId = activePromptInputIds.get(key);
-    completeRuntimeCommandByInputId(params, terminalInputId, event.kind);
-    // turn 终态只说明 stream 收口已到，不代表 agent server 的 active lock 已释放。
-    // 这里仅收口当前 input；下一条 host command 必须等 ready 事件触发。
-    activePromptInputIds.delete(key);
-  }
-
-  const taskIndexTerminalDisposable = taskIndexSyncer.onSessionTerminalEvent((event) => {
+  function onIndexTurnBoundary(event: ZCodeTaskIndexTerminalEvent | ZCodeTaskIndexReadyEvent) {
     queueMicrotask(() => {
-      if (!disposed) {
-        handleTaskIndexTerminalEvent(event);
-      }
+      if (disposed) return;
+      const { sessionId: taskId, workspacePath, workspaceIdentity } = event.target;
+      const target = { taskId, workspacePath, workspaceIdentity };
+      const key = taskKey(target);
+      if (!activePromptInputIds.has(key) && !runtimeCommands.has(key)) return;
+      // sessions-index 的 phase 不携带 inputId，只能收口当前派发；只有 ready 表示锁已释放。
+      const ready = "reason" in event;
+      completeRuntimeCommandByInputId(
+        target,
+        activePromptInputIds.get(key),
+        ready ? event.reason : event.kind,
+      );
+      activePromptInputIds.delete(key);
+      if (ready) scheduleRuntimeCommandDrain(target, "session-ready");
     });
-  });
-
-  function handleTaskIndexReadyEvent(event: ZCodeTaskIndexReadyEvent): void {
-    const params: TaskTarget = {
-      taskId: event.target.sessionId,
-      workspacePath: event.target.workspacePath,
-      workspaceIdentity: event.target.workspaceIdentity,
-    };
-    const key = taskKey(params);
-    if (!activePromptInputIds.has(key) && !runtimeCommands.has(key)) {
-      return;
-    }
-    const activeInputId = activePromptInputIds.get(key);
-    completeRuntimeCommandByInputId(params, activeInputId, event.reason);
-    // prompt_completed/prompt_failed 由 agent server 在释放 activeAbortController 后发出。
-    // 手机 host command queue 以它作为“下一条可以发送”的 ready 边界，避免 fixed delay 重试，
-    // 也不改变桌面 continuous 的 renderer-local queue。
-    activePromptInputIds.delete(key);
-    scheduleRuntimeCommandDrain(params, "session-ready");
   }
 
-  const taskIndexReadyDisposable = taskIndexSyncer.onSessionReadyEvent((event) => {
-    queueMicrotask(() => {
-      if (!disposed) {
-        handleTaskIndexReadyEvent(event);
-      }
-    });
-  });
+  const taskIndexTerminalDisposable = taskIndexSyncer.onSessionTerminalEvent(onIndexTurnBoundary);
+  const taskIndexReadyDisposable = taskIndexSyncer.onSessionReadyEvent(onIndexTurnBoundary);
 
   function disposeLocalTaskState(): void {
+    memoryDiagnostics.dispose();
+    replay.dispose();
     taskIndexTerminalDisposable.dispose();
     taskIndexReadyDisposable.dispose();
     taskIndexRepo.close();
-    for (const emitter of taskEmitters.values()) emitter.dispose();
-    for (const emitter of globalTaskEmitters.values()) emitter.dispose();
     errorEmitter.dispose();
-    taskEmitters.clear();
-    globalTaskEmitters.clear();
     runtimeCommandDrains.clear();
   }
 
@@ -1917,7 +1285,7 @@ export function createZCodeTaskServiceAdapter(
           mcpServers,
         });
       }
-      const baseMeta = snapshotToMeta(snapshot);
+      const baseMeta = snapshots.snapshotToMeta(snapshot);
       const meta = await syncTaskIndexMeta({
         ...baseMeta,
         ...(params.automationId ? { cronAutomationId: params.automationId } : {}),
@@ -1947,7 +1315,7 @@ export function createZCodeTaskServiceAdapter(
 
     // Modified by ZCode: 增量自上游 aac47556——task service 的 7 个 Bot 群/话题方法。
     async readBotTopicSummaries(params) {
-      const target = taskTargets.get(params.taskId);
+      const target = snapshots.findTaskTarget(params.taskId);
       if (target && taskKey(target) !== taskKey(params))
         throw new Error("Topic task workspace mismatch");
       const messages = await options.zcodeAgentService.readSessionMessages({
@@ -1966,7 +1334,7 @@ export function createZCodeTaskServiceAdapter(
               text:
                 typeof info.metadata?.displayText === "string"
                   ? info.metadata.displayText
-                  : textFromParts(parts),
+                  : textFromZCodeMessageParts(parts),
             },
           ];
         })
@@ -2037,7 +1405,7 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async getBotGroupTaskBlockReason(params) {
-      const target = taskTargets.get(params.taskId);
+      const target = snapshots.findTaskTarget(params.taskId);
       if (target && taskKey(target) !== taskKey({ ...params, taskId: params.taskId }))
         throw new Error("Group task workspace mismatch");
       const snapshot = await readBotGroupRuntimeSnapshot(botAgent(params), {
@@ -2140,15 +1508,6 @@ export function createZCodeTaskServiceAdapter(
           requestedDelivery: params.source.threadId ? "startNow" : "queue",
           botGroupSource: params.source,
           conversationQuotes: params.conversationQuotes,
-          botDeliveryTarget: {
-            provider: params.source.provider,
-            botId: params.source.botId,
-            providerUserId: params.source.chatId,
-            chatType: "group",
-            ...(params.source.threadId
-              ? { threadId: params.source.threadId, rootMessageId: params.source.rootMessageId }
-              : {}),
-          },
         },
       });
       const send = async () => {
@@ -2191,8 +1550,6 @@ export function createZCodeTaskServiceAdapter(
         clientMode: params.clientMode,
         modelSelection: params.modelSelection,
         modelExecution: params.modelExecution,
-        // IZCodeTaskService.sendPrompt 已声明该字段（zcodeTaskService.ts）；此处不转发会在 adapter 断链。
-        botDeliveryTarget: params.botDeliveryTarget,
       });
     },
 
@@ -2208,7 +1565,7 @@ export function createZCodeTaskServiceAdapter(
 
     async enqueueTaskCommand(params): Promise<ZCodeEnqueueTaskCommandResult> {
       assertCurrentOwnerRun(params, params.ownerRunId);
-      const workspaceKeyValue = workspaceKey(params);
+      const workspaceKeyValue = resolveWorkspaceKey(params);
       const command: ZCodeTaskRuntimeCommand = {
         commandId: params.commandId,
         taskId: params.taskId,
@@ -2409,8 +1766,7 @@ export function createZCodeTaskServiceAdapter(
         params.action === "set" || params.action === "replace" || params.action === "resume";
       if (mayStartContinuation) {
         // goal resume 也可能启动新一轮模型输出，不能继承上一轮 live-only 工具。
-        clearLiveToolProjection(target);
-        clearStreamingToolInputCache(target);
+        replay.resetTurn(taskKey(target));
       }
       if (params.inputId && mayStartContinuation) {
         activePromptInputIds.set(taskKey(target), params.inputId);
@@ -2559,43 +1915,39 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async closeTask(params): Promise<void> {
-      // 此兼容入口仍通过 closeSession 关闭会话；尚无只关闭 runtime、保留会话的独立操作。
       const target = getTaskTarget(params.taskId);
-      await options.zcodeAgentService.closeSession({
+      const key = resolveWorkspaceKey(target);
+      const generation = replay.generation(key);
+      const baseline = await taskIndexRepo.getTaskMeta(target);
+      if (!canRetireTask(target, generation)) throw new Error("Stale or busy ZCode session close");
+      const closed = await options.zcodeAgentService.closeSession({
         workspacePath: target.workspacePath,
         workspaceIdentity: target.workspaceIdentity,
         sessionId: params.taskId,
       });
-      setOverlay(target, { deleted: true });
-      await updateIndexedTaskState(target, { deleted: true });
-      clearLiveToolProjection(target);
-      clearStreamingToolInputCache(target);
+      if (!closed) throw new Error(`ZCode session was not closed: ${params.taskId}`);
+      // 关闭请求只对发起时的实例有效，旧进程的回执不能销毁已重连的投影或写入删除标记。
+      const current = replay.generation(key);
+      if (disposed || (generation !== undefined && generation !== current)) {
+        throw new Error(`Stale ZCode session close: ${params.taskId}`);
+      }
+      // session/close 确认时旧实例已销毁；后续索引写入失败也不能复用其工具输入。
+      retireTaskProjection(target);
+      if (baseline) {
+        const deleted = await taskIndexRepo.updateTaskState(
+          { ...target, patch: { deleted: true } },
+          { baseline, isCurrent: () => canRetireTask(target, current) },
+        );
+        if (!deleted) throw new Error("Stale ZCode session close");
+      }
       // 删除的列表内容收敛由 sessions-index session.removed 驱动；此处广播沿用旧语义兜底。
       emitWorkspaceTaskListChanged(target, undefined, "task_meta_changed");
     },
 
     async resumeTask(params): Promise<ZCodeTaskMeta> {
-      // v4 侧 resume 已走 subscribe 冷恢复钩子
-      // （CLI cold-resume），但 replayable resumeTask 还承担 model/thoughtLevel 回填与
-      // snapshot→task index 正文索引回源，旧 resumeSession op 保留到 v4 生命周期收口。
-      const explicitModel = params.model?.trim();
-      const explicitThoughtLevel = params.thoughtLevel?.trim();
-      const indexHints =
-        explicitModel && explicitThoughtLevel
-          ? {}
-          : await resolveTaskIndexResumeHints(params, "resume_task");
-      const model = explicitModel || indexHints.model;
-      const thoughtLevel = explicitThoughtLevel || indexHints.thoughtLevel;
-      const snapshot = await resumeTaskSnapshot({
-        taskId: params.taskId,
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        model,
-        thoughtLevel,
-        mcpServers: params.mcpServers,
-      });
+      const { snapshot, restoredMeta } = await snapshots.resumeTaskSnapshot(params, "resume_task");
       emitWorkspaceConfig(params, snapshot.settings);
-      const snapshotMeta = await syncTaskIndexSnapshot(snapshot);
+      const snapshotMeta = restoredMeta ?? (await syncTaskIndexSnapshot(snapshot));
       const meta =
         params.automationId || params.offPeakTaskId
           ? await syncTaskIndexMeta({
@@ -2605,11 +1957,7 @@ export function createZCodeTaskServiceAdapter(
               ...(params.offPeakTaskId ? { offPeakTaskId: params.offPeakTaskId } : {}),
             })
           : snapshotMeta;
-      notifySyncerSession({
-        taskId: meta.taskId,
-        workspacePath: meta.workspacePath,
-        workspaceIdentity: meta.workspaceIdentity,
-      });
+      notifySyncerSession(meta);
       return meta;
     },
 
@@ -2622,15 +1970,6 @@ export function createZCodeTaskServiceAdapter(
         archived: false,
       });
       return tasks.map(rememberIndexedTaskMeta);
-    },
-
-    async listPinnedTaskIds(): Promise<string[]> {
-      const tasks = await taskIndexRepo.listTaskMetas({
-        provider: GLM_PROVIDER,
-        pinned: true,
-        archived: false,
-      });
-      return tasks.map((task) => task.taskId);
     },
 
     async listPinnedTasks(params): Promise<ZCodeTaskMeta[]> {
@@ -2652,9 +1991,7 @@ export function createZCodeTaskServiceAdapter(
       });
     },
 
-    // listTaskList 的消费面是全文搜索（searchable_text/snippets）与
-    // remoteTimelineTaskStore 补充链路；侧栏 5 视图 + remote shard 的无搜索行集合
-    // 走上方三个分区读取。workspace 行在客户端用各 endpoint 的 task 行 + session detail 构建。
+    // 全文搜索和未读查询均在索引侧筛选，再计算总数与分页。
     async listTaskList(params: ZCodeTaskListQuery): Promise<ZCodeTaskListResult> {
       const result = await taskIndexRepo.queryTaskList({
         ...params,
@@ -2743,7 +2080,6 @@ export function createZCodeTaskServiceAdapter(
         ...params,
       });
       for (const task of archivedTasks) {
-        setOverlay(task, { archived: true });
         rememberIndexedTaskMeta(task);
         // 同 runWorkspaceTaskAutoArchive：沿用 task_meta_changed 走 membership 重拉收敛。
         emitWorkspaceTaskListChanged(task, task, "task_meta_changed");
@@ -2759,7 +2095,6 @@ export function createZCodeTaskServiceAdapter(
         archived: false,
       });
       for (const task of tasks) {
-        setOverlay(task, { archived: true });
         await taskIndexRepo.updateTaskState({
           workspacePath: task.workspacePath,
           workspaceIdentity: task.workspaceIdentity,
@@ -2779,40 +2114,24 @@ export function createZCodeTaskServiceAdapter(
 
     async getTaskSnapshot(params): Promise<ZCodeTaskSnapshot | null> {
       const startedAt = Date.now();
-      const resumeStartedAt = Date.now();
-      const explicitModel = params.model?.trim();
-      const explicitThoughtLevel = params.thoughtLevel?.trim();
-      const shouldBackfillTaskIndexResumeHints =
-        params.clientMode === "web-remote-replayable" &&
-        params.resumeModelPolicy !== "ui-resolved-only" &&
-        (!explicitModel || !explicitThoughtLevel);
-      const indexHints = shouldBackfillTaskIndexResumeHints
-        ? await resolveTaskIndexResumeHints(params, "replayable_snapshot")
-        : {};
-      const model = explicitModel || indexHints.model;
-      const thoughtLevel = explicitThoughtLevel || indexHints.thoughtLevel;
-      const snapshot = await resumeTaskSnapshot({
-        taskId: params.taskId,
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        // 手机 replayable 首屏 snapshot 会先于后续 resumeTask 读取。
-        // 这里必须把 task meta 解析出的历史模型和 thoughtLevel 传进 session/resume，
-        // 避免冷恢复用 workspace/draft 默认配置污染 context window 与思考强度。
-        model,
-        thoughtLevel,
-      });
-      const resumeDurationMs = Date.now() - resumeStartedAt;
+      const replayable = params.clientMode === "web-remote-replayable";
+      const { snapshot, restoredMeta } = await snapshots.resumeTaskSnapshot(
+        params,
+        replayable && params.resumeModelPolicy !== "ui-resolved-only"
+          ? "replayable_snapshot"
+          : undefined,
+      );
+      const resumeDurationMs = Date.now() - startedAt;
       const projectionStartedAt = Date.now();
-      const zcodeSnapshot = limitTaskSnapshotMessages(
-        snapshotToZCode(snapshot, {
-          includeEmptyPendingElicitations: params.clientMode === "web-remote-replayable",
-        }),
+      const zcodeSnapshot = snapshotToZCode(
+        snapshot,
+        restoredMeta ?? snapshots.snapshotToMeta(snapshot),
+        replayable,
         params.messageLimit,
       );
       const projectionDurationMs = Date.now() - projectionStartedAt;
-      // session owner 的快照刷新索引投影；syncTaskMeta 继续保留用户手动标题。
       const indexStartedAt = Date.now();
-      const indexedMeta = await syncTaskIndexMeta(zcodeSnapshot.meta);
+      if (!restoredMeta) zcodeSnapshot.meta = await syncTaskIndexMeta(zcodeSnapshot.meta);
       const indexDurationMs = Date.now() - indexStartedAt;
       logger.info(undefined, "[zcode-task-service] 历史快照读取完成", {
         clientMode: params.clientMode ?? "unknown",
@@ -2827,7 +2146,7 @@ export function createZCodeTaskServiceAdapter(
         workspaceIdentity: params.workspaceIdentity ?? null,
         workspacePath: params.workspacePath,
       });
-      return { ...zcodeSnapshot, meta: indexedMeta };
+      return zcodeSnapshot;
     },
 
     async getTaskSnapshotWithEtag(params) {
@@ -2847,20 +2166,11 @@ export function createZCodeTaskServiceAdapter(
       const etagStartedAt = Date.now();
       const etag = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
       const etagDurationMs = Date.now() - etagStartedAt;
-      if (params.ifNoneMatch && params.ifNoneMatch === etag) {
-        logger.info(undefined, "[zcode-task-service] 历史快照 ETag 命中缓存", {
-          clientMode: params.clientMode ?? "unknown",
-          durationMs: Date.now() - startedAt,
-          etagDurationMs,
-          messageLimit: params.messageLimit ?? null,
-          stats: getTaskSnapshotMessageDiagnostics(snapshot),
-          taskId: params.taskId,
-          workspaceIdentity: params.workspaceIdentity ?? null,
-          workspacePath: params.workspacePath,
-        });
-        return { snapshot: null, etag, notModified: true };
-      }
-      logger.info(undefined, "[zcode-task-service] 历史快照 ETag 生成完成", {
+      const notModified = params.ifNoneMatch === etag;
+      const message = notModified
+        ? "[zcode-task-service] 历史快照 ETag 命中缓存"
+        : "[zcode-task-service] 历史快照 ETag 生成完成";
+      logger.info(undefined, message, {
         clientMode: params.clientMode ?? "unknown",
         durationMs: Date.now() - startedAt,
         etagDurationMs,
@@ -2870,7 +2180,7 @@ export function createZCodeTaskServiceAdapter(
         workspaceIdentity: params.workspaceIdentity ?? null,
         workspacePath: params.workspacePath,
       });
-      return { snapshot, etag };
+      return notModified ? { snapshot: null, etag, notModified } : { snapshot, etag };
     },
 
     async getTaskSnapshotBody(): Promise<ZCodeTaskSnapshotBody | null> {
@@ -2966,10 +2276,7 @@ export function createZCodeTaskServiceAdapter(
               })),
             },
           });
-          const meta = await syncTaskIndexSnapshot(snapshot);
-          // 导入后的任务必须是真实 ZCode session，setModel/sendPrompt 才能继续命中 runtime。
-          // 同时保留 migrationSource，避免任务列表把 Claude Code 迁移历史当成本地新会话。
-          return syncTaskIndexMeta({ ...meta, migrationSource: "claudeCode" });
+          return snapshots.syncImportedSnapshot(snapshot);
         },
         onTaskImported: (meta) => {
           rememberIndexedTaskMeta(meta);
@@ -3136,8 +2443,9 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async deleteTask(params): Promise<void> {
-      setOverlay(params, { deleted: true });
-      const meta = await updateIndexedTaskState(params, { deleted: true });
+      const remove = await prepareIndexDeletion(params, [params.taskId], false);
+      const meta = await remove(params);
+      if (!meta) throw new Error("Session deletion preflight rejected");
       // task_meta_changed 只会重拉普通 membership，不能表达持久删除语义；
       // sessions-index 后续仍会返回 CLI 中保留的 session，必须用 task_deleted 让 UI
       // 立即移除缓存并换代 deleted tombstone join，避免重启或 live upsert 后复活。
@@ -3146,10 +2454,9 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async deleteArchivedTask(params): Promise<boolean> {
-      const meta = await taskIndexRepo.deleteArchivedTask(params);
+      const remove = await prepareIndexDeletion(params, [params.taskId], true);
+      const meta = await remove(params);
       if (!meta) return false;
-      // 先持久化成功再写 overlay；否则失败项会被内存 deleted 标记提前隐藏。
-      setOverlay(params, { deleted: true });
       emitWorkspaceTaskListChanged(params, meta, "task_deleted");
       return true;
     },
@@ -3163,24 +2470,29 @@ export function createZCodeTaskServiceAdapter(
       const taskIds = [...new Set(params.taskIds)];
       if (taskIds.length === 0) return result;
       const startedAt = Date.now();
-      for (const taskId of taskIds) {
-        const target = {
-          workspacePath: params.workspacePath,
-          workspaceIdentity: params.workspaceIdentity,
-          taskId,
-        };
+      for (let offset = 0; offset < taskIds.length; offset += SESSIONS_INDEX_RECONCILE_LIMIT) {
+        const batch = taskIds.slice(offset, offset + SESSIONS_INDEX_RECONCILE_LIMIT);
+        let remove;
         try {
-          // 保留逐项事务与归档 guard：一项失败不能回滚其它成功项，也不能提前隐藏失败项。
-          const meta = await taskIndexRepo.deleteArchivedTask(target);
-          if (!meta) {
-            result.skippedTaskIds.push(taskId);
-            continue;
-          }
-          setOverlay(target, { deleted: true });
-          result.deletedTaskIds.push(taskId);
+          remove = await prepareIndexDeletion(params, batch, true);
         } catch (error) {
-          result.failedTaskIds.push(taskId);
-          logger.warn(undefined, "[ArchivedTaskDeletion] 批次目标删除失败", { ...target, error });
+          result.failedTaskIds.push(...batch);
+          logger.warn(undefined, "[ArchivedTaskDeletion] 批次预检失败", { error });
+          continue;
+        }
+        for (const taskId of batch) {
+          const target = {
+            workspacePath: params.workspacePath,
+            workspaceIdentity: params.workspaceIdentity,
+            taskId,
+          };
+          try {
+            const meta = await remove(target);
+            (meta ? result.deletedTaskIds : result.skippedTaskIds).push(taskId);
+          } catch (error) {
+            result.failedTaskIds.push(taskId);
+            logger.warn(undefined, "[ArchivedTaskDeletion] 批次目标删除失败", { ...target, error });
+          }
         }
       }
       if (result.deletedTaskIds.length > 0) {
@@ -3273,7 +2585,6 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async setTaskPinned(params): Promise<ZCodeTaskMeta> {
-      setOverlay(params, { pinned: params.pinned });
       const meta = await updateIndexedTaskState(params, {
         pinned: params.pinned,
       });
@@ -3310,14 +2621,12 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async archiveTask(params): Promise<ZCodeTaskMeta> {
-      setOverlay(params, { archived: true });
       const meta = await updateIndexedTaskState(params, { archived: true });
       emitWorkspaceTaskListChanged(params, meta, "task_archived");
       return meta;
     },
 
     async unarchiveTask(params): Promise<ZCodeTaskMeta> {
-      setOverlay(params, { archived: false });
       const meta = await updateIndexedTaskState(params, { archived: false });
       emitWorkspaceTaskListChanged(params, meta, "task_unarchived");
       return meta;
@@ -3327,29 +2636,27 @@ export function createZCodeTaskServiceAdapter(
       unsupported("branchTaskFromPrompt");
     },
 
-    onDynamicStreamEvent(taskId: string): Event<ZCodeStreamEvent> {
-      return getGlobalTaskEmitter(taskId).event;
-    },
+    onDynamicStreamEvent: replay.mirror,
 
     onDynamicTaskTerminalOutcome(taskId: string): Event<ZCodeTaskTerminalOutcome> {
-      // 合并迁移：V4 syncer 只暴露归一化后的终态 kind，不再携带旧协议 event payload。
-      // automation 只需要稳定收口运行结果，因此 completed/failed 在此映射为公开 outcome。
+      // sessions-index 的 phase 没有输入身份，还会把取消合并为完成。后台运行必须
+      // 使用实际轮次事件，不能把前一轮的结束误记到已接纳但仍在排队的任务上。
+      const target = getTaskTarget(taskId);
       return (listener) =>
-        taskIndexSyncer.onSessionTerminalEvent((terminal) => {
-          if (terminal.target.sessionId !== taskId) {
-            return;
+        service.onDynamicTaskEvent({ ...target, deliveryKind: "continuous" })((event) => {
+          if (!event.inputId) return;
+          const { inputId } = event;
+          if (event.type === "task_error") {
+            listener({ taskId, inputId, outcome: "failed", error: event.error });
+          } else if (event.type === "task_complete") {
+            const outcome =
+              event.stopReason === "cancelled"
+                ? "stopped"
+                : event.stopReason.startsWith("error_")
+                  ? "failed"
+                  : "succeeded";
+            listener({ taskId, inputId, outcome });
           }
-          const target = {
-            taskId,
-            workspacePath: terminal.target.workspacePath,
-            workspaceIdentity: terminal.target.workspaceIdentity,
-          };
-          const inputId = activePromptInputIds.get(taskKey(target));
-          listener({
-            taskId,
-            ...(inputId ? { inputId } : {}),
-            outcome: terminal.kind === "turn.failed" ? "failed" : "succeeded",
-          });
         });
     },
 
@@ -3369,30 +2676,8 @@ export function createZCodeTaskServiceAdapter(
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity,
       };
-      rememberTaskTarget(target);
-      return (listener) => {
-        const localDisposable = getTaskEmitter(target).event(listener);
-        // 这里仍是 services/ 内旧 session/subscribe 词表的
-        // 最后消费点（replayable 的 stream 投影源）。写路径（send/stop/交互回执）
-        // 已收敛 v4 命令；读路径消费方是
-        // host 镜像 taskRealtimePort（词表同为 ZCodeStreamEvent），镜像换 v4 帧 = relay
-        // 协议与手机 store 整链重做。
-        // 过渡归宿 = replayable 读路径 v4 store，与 host/index.ts 镜像、
-        // mapStateUpdated/mapServiceEvent、agentService.onDynamicSessionEvent 同批摘除。
-        const upstreamDisposable = options.zcodeAgentService.onDynamicSessionEvent({
-          workspacePath: params.workspacePath,
-          workspaceIdentity: params.workspaceIdentity,
-          sessionId: params.taskId,
-          deliveryKind: toZCodeDeliveryKind(params.deliveryKind),
-          includeSnapshot: params.deliveryKind === "replayable",
-        })((event) => mapServiceEvent(target, event));
-        return {
-          dispose() {
-            upstreamDisposable.dispose();
-            localDisposable.dispose();
-          },
-        };
-      };
+      snapshots.rememberTaskTarget(target);
+      return replay.subscribe(target, params.deliveryKind);
     },
 
     onDynamicWorkspaceEvent(workspace): Event<ZCodeWorkspaceEvent> {
@@ -3406,13 +2691,15 @@ export function createZCodeTaskServiceAdapter(
         return;
       }
       disposed = true;
-      memoryDiagnostics.dispose();
       // syncer 持有 agentService 的 v4 帧订阅（sessions-index/workspace-config），
       // 必须在 agentService.disposeAll 前释放，否则 emitter dispose 时仍会回调到已失效的 syncer。
       // workspaceEmitters 已下沉到 syncer，由 syncer.disposeAll 统一回收。
-      taskIndexSyncer.disposeAll();
-      options.zcodeAgentService.disposeAll();
-      disposeLocalTaskState();
+      try {
+        taskIndexSyncer.disposeAll();
+        options.zcodeAgentService.disposeAll();
+      } finally {
+        disposeLocalTaskState();
+      }
     },
 
     async disposeAllAndWait(): Promise<void> {
@@ -3422,9 +2709,12 @@ export function createZCodeTaskServiceAdapter(
       disposed = true;
       // app 退出必须先断开 task index syncer 的订阅，再等待 agent 进程树完成清理；
       // 否则 host 退出时会把 zcode-cli 的 SIGKILL 兜底 timer 一起带走。
-      taskIndexSyncer.disposeAll();
-      await disposeZCodeAgentServiceAndWait();
-      disposeLocalTaskState();
+      try {
+        taskIndexSyncer.disposeAll();
+        await disposeZCodeAgentServiceAndWait();
+      } finally {
+        disposeLocalTaskState();
+      }
     },
   };
 
@@ -3438,39 +2728,6 @@ function normalizeWorkspaceParams(params: {
   return {
     workspacePath: params.workspacePath,
     workspaceIdentity: params.workspaceIdentity,
-  };
-}
-
-function applyOverlayToMeta(meta: ZCodeTaskMeta, overlay: TaskOverlay): ZCodeTaskMeta {
-  return {
-    ...meta,
-    title: overlay.title ?? meta.title,
-    unreadAt: overlay.unreadAt,
-  };
-}
-
-function deriveTitleFromSnapshot(snapshot: ZCodeSessionStateSnapshot): string {
-  return resolveZCodeVisibleSessionTitle({
-    title: snapshot.session.title,
-    messages: snapshot.messages,
-    target: snapshot.projection.target,
-  });
-}
-
-function normalizeSnapshotMessageLimit(messageLimit: number | undefined): number | undefined {
-  if (!messageLimit || !Number.isFinite(messageLimit) || messageLimit <= 0) {
-    return undefined;
-  }
-  return Math.floor(messageLimit);
-}
-
-function buildSnapshotHistory(
-  totalMessages: number,
-  messageLimit: number,
-): NonNullable<ZCodeTaskSnapshot["history"]> {
-  return {
-    truncatedBefore: totalMessages > messageLimit,
-    totalMessages,
   };
 }
 
@@ -3514,38 +2771,6 @@ function getTaskSnapshotMessageDiagnostics(snapshot: ZCodeTaskSnapshot) {
   };
 }
 
-function limitTaskSnapshotMessages(
-  snapshot: ZCodeTaskSnapshot,
-  messageLimit: number | undefined,
-): ZCodeTaskSnapshot {
-  const limit = normalizeSnapshotMessageLimit(messageLimit);
-  if (!limit) {
-    return snapshot;
-  }
-  const history = buildSnapshotHistory(snapshot.messages.length, limit);
-  return {
-    ...snapshot,
-    messages: history.truncatedBefore ? snapshot.messages.slice(-limit) : snapshot.messages,
-    // 手机 replayable 首屏为了性能只拿尾部窗口。
-    // UI 不能再用“返回条数是否等于 limit”猜测是否还有更早历史，因为短尾部终态快照也可能是裁剪窗口。
-    history,
-  };
-}
-
-function parseModelPickerValue(value: string): ModelSelection {
-  const customModel = decodeCustomModelValue(value);
-  if (customModel?.providerId && customModel.modelName) {
-    // UI 下拉的 custom:provider:model 只是展示态，不能原样传给 zcode-cli。
-    // 旧解析会先按冒号截断成 custom，最终下发 glm/custom，触发 Unsupported model。
-    return {
-      providerId: customModel.providerId,
-      modelId: customModel.modelName,
-    };
-  }
-
-  return parseSharedModelSelection(value);
-}
-
 function toZCodeMode(mode: ZCodeTaskMode | undefined): ZCodeSessionMode | undefined {
   switch (mode) {
     case "plan":
@@ -3564,183 +2789,6 @@ function toZCodeMode(mode: ZCodeTaskMode | undefined): ZCodeSessionMode | undefi
     default:
       return undefined;
   }
-}
-
-function fromZCodeMode(mode: ZCodeSessionMode): ZCodeTaskMode {
-  return mode === "build" ? "build" : mode;
-}
-
-function addSessionForkSnapshotFallback(
-  messages: ZCodePersistedMessage[],
-  snapshot: ZCodeSessionStateSnapshot,
-): ZCodePersistedMessage[] {
-  const parentSessionId = snapshot.session.parentSessionId;
-  if (
-    !parentSessionId ||
-    messages.some((message) => message.syntheticTimeline?.type === "session_fork")
-  ) {
-    return messages;
-  }
-
-  return [
-    ...messages,
-    {
-      id: `zcode-timeline-fork-${parentSessionId}-`,
-      role: "user",
-      content: "",
-      timestamp: snapshot.session.createdAt,
-      // 旧的纯对话 fork 没有落库 synthetic notice，只能从 session.parentSessionId
-      // 恢复一个不可跳转的分割线，避免历史 fork 会话完全看不到来源边界。
-      syntheticTimeline: {
-        version: 1,
-        kind: "synthetic",
-        type: "session_fork",
-        display: "separator",
-        parentSessionId,
-        targetMessageId: "",
-      },
-    },
-  ];
-}
-
-function addGoalVerificationTimelineSnapshotFallback(
-  messages: ZCodePersistedMessage[],
-  snapshot: ZCodeSessionStateSnapshot,
-): ZCodePersistedMessage[] {
-  const timeline = snapshot.runtime.goalVerificationTimeline ?? [];
-  if (timeline.length === 0) {
-    return messages;
-  }
-  const existingIds = new Set(
-    messages
-      .map((message) =>
-        message.syntheticTimeline?.type === "goal_verification"
-          ? goalVerificationTimelineIdentityKey(message.syntheticTimeline)
-          : null,
-      )
-      .filter((id): id is string => Boolean(id)),
-  );
-  const timelineMessages = timeline
-    .filter((item) => !existingIds.has(goalVerificationTimelineIdentityKey(item)))
-    .map<ZCodePersistedMessage>((item) => ({
-      id: goalVerificationTimelineMessageId(item),
-      role: "assistant",
-      content: "",
-      timestamp: item.startedAt ?? item.updatedAt,
-      // goal verifier lifecycle 是 agent snapshot 的持久状态，不一定有
-      // 对应 message history；task facade 也要按 target+iteration 和 anchor 补 divider，避免恢复后重复或错位。
-      syntheticTimeline: item,
-    }));
-  if (timelineMessages.length === 0) {
-    return messages;
-  }
-  return insertGoalVerificationTimelineMessages(messages, timelineMessages);
-}
-
-function goalVerificationTimelineIdentityKey(
-  item: Extract<ZCodeGoalVerificationTimelineMeta, { type: "goal_verification" }>,
-): string {
-  if (typeof item.goalIteration === "number") {
-    return `${item.targetId}:${item.goalIteration}`;
-  }
-  return `verification:${item.verificationId}`;
-}
-
-function goalVerificationTimelineMessageId(
-  item: Extract<ZCodeGoalVerificationTimelineMeta, { type: "goal_verification" }>,
-): string {
-  if (typeof item.goalIteration === "number") {
-    return `zcode-goal-verification-${item.targetId}-${item.goalIteration}`;
-  }
-  return `zcode-goal-verification-${item.verificationId}`;
-}
-
-function insertGoalVerificationTimelineMessages(
-  messages: ZCodePersistedMessage[],
-  timelineMessages: ZCodePersistedMessage[],
-): ZCodePersistedMessage[] {
-  const result = [...messages];
-  for (const message of [...timelineMessages].sort(
-    (left, right) => left.timestamp - right.timestamp,
-  )) {
-    const timeline = message.syntheticTimeline;
-    const anchorIndex =
-      timeline?.type === "goal_verification" && timeline.anchorAssistantMessageId
-        ? findPersistedMessageIndexById(result, timeline.anchorAssistantMessageId)
-        : -1;
-    if (anchorIndex >= 0) {
-      result.splice(goalVerificationAnchorInsertIndex(result, anchorIndex), 0, message);
-      continue;
-    }
-    result.splice(timestampInsertIndex(result, message.timestamp), 0, message);
-  }
-  return result;
-}
-
-function normalizeGoalVerificationTimelineMessageOrder(
-  messages: ZCodePersistedMessage[],
-): ZCodePersistedMessage[] {
-  const timelineMessages = messages.filter(
-    (message) => message.syntheticTimeline?.type === "goal_verification",
-  );
-  if (timelineMessages.length === 0) {
-    return messages;
-  }
-  // agent history 已存在的 verifier divider 也可能因为异步到达排到下一条用户输入后面；
-  // task facade snapshot 必须按 anchor 重新投影，而不是只给缺失 divider 做 fallback。
-  return insertGoalVerificationTimelineMessages(
-    messages.filter((message) => message.syntheticTimeline?.type !== "goal_verification"),
-    timelineMessages,
-  );
-}
-
-function goalVerificationAnchorInsertIndex(
-  messages: readonly ZCodePersistedMessage[],
-  anchorIndex: number,
-): number {
-  let index = anchorIndex + 1;
-  while (
-    index < messages.length &&
-    messages[index]?.syntheticTimeline?.type === "goal_verification"
-  ) {
-    index += 1;
-  }
-  return index;
-}
-
-function timestampInsertIndex(
-  messages: readonly ZCodePersistedMessage[],
-  timestamp: number,
-): number {
-  const index = messages.findIndex((message) => message.timestamp > timestamp);
-  return index >= 0 ? index : messages.length;
-}
-
-function findPersistedMessageIndexById(
-  messages: readonly ZCodePersistedMessage[],
-  messageId: string,
-): number {
-  return messages.findIndex(
-    (message) => message.id === messageId || message.mergedMessageIds?.includes(messageId) === true,
-  );
-}
-
-function getSnapshotGoalActiveIterationCount(snapshot: ZCodeSessionStateSnapshot): number {
-  const targetId = snapshot.projection.target?.targetId;
-  const timeline =
-    snapshot.runtime.goalVerificationTimeline?.filter(
-      (item) => !targetId || item.targetId === targetId,
-    ) ?? [];
-  return getZCodeGoalActiveIterationCount({
-    targetStatus: snapshot.projection.target?.status ?? null,
-    timeline,
-  });
-}
-
-function toZCodeDeliveryKind(
-  deliveryKind: "continuous" | "bot-channel-continuous" | "replayable" | "mixed" | undefined,
-): ZCodeDeliveryKind {
-  return deliveryKind === "replayable" ? "web-remote-replayable" : "desktop-continuous";
 }
 
 function backgroundTaskNotificationToolUpdateFromInput(params: {
@@ -3774,463 +2822,39 @@ function backgroundTaskNotificationToolUpdateFromInput(params: {
   };
 }
 
-function mapMessage(
-  message: ZCodeMessageWithParts,
-  goalIteration?: number,
-  backgroundTaskNotifications?: ReadonlyMap<string, ZCodeBackgroundTaskNotificationInfo>,
-): ZCodePersistedMessage {
-  const tools: ZCodePersistedToolCall[] = [];
-  const parts: ZCodePersistedMessagePart[] = [];
-  const attachments =
-    message.info.role === "user" ? mapPromptAttachmentsFromParts(message.parts) : undefined;
-  let syntheticTimeline: ZCodeTimelineMeta | undefined;
-  for (const part of message.parts) {
-    if (part.type === "text") {
-      // fork notice 等结构化 synthetic 消息把 timeline meta 写在 part.metadata 上；
-      // 持久化层不带 metadata 字段，所以提取一份挂到 message 级别供 UI 渲染分隔条。
-      if (!syntheticTimeline) {
-        const fromText = extractSyntheticTimelineFromTextPart(part);
-        if (fromText) {
-          syntheticTimeline = fromText;
-        }
-      }
-    } else if (part.type === "compaction" && !syntheticTimeline) {
-      // compact 的模型 summary/timelineText 属于 agent 内部上下文，不能作为正文透出。
-      // 持久化恢复只从结构化字段合成横线，展示文案由 UI/TUI 本地 i18n 决定。
-      syntheticTimeline = synthesizeCompactionTimeline(part);
-    }
-  }
-  for (const part of message.parts) {
-    if (part.type === "text") {
-      parts.push({ type: "content", content: part.text });
-    } else if (part.type === "reasoning") {
-      parts.push({ type: "thought", content: part.text });
-    } else if (part.type === "tool") {
-      const toolIndex = tools.length;
-      tools.push(mapToolPart(part, backgroundTaskNotifications));
-      parts.push({ type: "tool-call", toolIndex });
-    }
-  }
-  return {
-    id: message.info.messageId,
-    role: message.info.role,
-    content: textFromParts(message.parts),
-    timestamp: message.info.time.created,
-    // 未绑定恢复仍需呈现完整历史，不能为缺失的消息来源补默认模型。
-    model: message.info.model ? formatModelPickerValue(message.info.model) : undefined,
-    ...(syntheticTimeline ? { syntheticTimeline } : {}),
-    ...(attachments ? { attachments } : {}),
-    ...(message.info.role === "assistant"
-      ? {
-          ...(goalIteration ? { goalIteration } : {}),
-          durationMs: message.info.time.completed
-            ? message.info.time.completed - message.info.time.created
-            : undefined,
-          thought: reasoningFromParts(message.parts),
-          tools: tools.length > 0 ? tools : undefined,
-          parts: parts.length > 0 ? parts : undefined,
-        }
-      : {}),
-  };
-}
-
-function mapPromptAttachmentsFromParts(
-  parts: readonly ZCodeMessagePart[],
-): ZCodePromptAttachment[] | undefined {
-  const attachments = parts
-    .filter((part): part is Extract<ZCodeMessagePart, { type: "file" }> => part.type === "file")
-    .map(mapPromptAttachmentFromFilePart)
-    .filter((attachment): attachment is ZCodePromptAttachment => attachment !== undefined);
-  return attachments.length > 0 ? attachments : undefined;
-}
-
-function mapPromptAttachmentFromFilePart(
-  part: Extract<ZCodeMessagePart, { type: "file" }>,
-): ZCodePromptAttachment | undefined {
-  const mimeType = part.mime || "application/octet-stream";
-  const metadata = asRecord(part.metadata);
-  const filename = part.filename?.trim() || filenameFromPathLike(part.url) || "attachment";
-  const sizeBytes = numberValue(metadata.sizeBytes);
-  const dataBase64 = dataBase64FromDataUrl(part.url);
-  const localPath = localPathFromAttachmentPart(part.url, metadata);
-
-  // 历史恢复链路之前只把 file part 当作模型上下文，不回填 UI 的 attachments 字段。
-  // 用户消息恢复后附件 chip 因此消失；这里从 agent 持久化的 file part 反投影回发送时的附件形态。
-  if (mimeType.startsWith("image/")) {
-    return {
-      kind: "image",
-      filename,
-      mimeType,
-      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
-      ...(dataBase64 ? { dataBase64 } : {}),
-      ...(localPath ? { localPath } : {}),
-    };
-  }
-
-  if (mimeType.startsWith("audio/")) {
-    return {
-      kind: "audio",
-      filename,
-      mimeType,
-      ...(dataBase64 ? { dataBase64 } : {}),
-      ...(localPath ? { localPath } : {}),
-    };
-  }
-
-  if (mimeType.startsWith("video/")) {
-    return {
-      kind: "video",
-      filename,
-      mimeType,
-      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
-      ...(dataBase64 ? { dataBase64 } : {}),
-      ...(localPath ? { localPath } : {}),
-    };
-  }
-
-  const preview = asRecord(metadata.preview);
-  const textContent = !localPath ? stringValue(preview.text) : undefined;
-  return {
-    kind: "file",
-    filename,
-    mimeType,
-    sizeBytes: sizeBytes ?? 0,
-    ...(dataBase64 ? { dataBase64 } : {}),
-    ...(textContent !== undefined ? { textContent } : {}),
-    ...(localPath ? { localPath } : {}),
-  };
-}
-
-function dataBase64FromDataUrl(value: string): string | undefined {
-  const match = /^data:[^;,]+;base64,(.*)$/i.exec(value);
-  return match?.[1] || undefined;
-}
-
-function localPathFromAttachmentPart(
-  url: string,
-  metadata: Record<string, unknown>,
-): string | undefined {
-  const originalUrl = stringValue(metadata.originalUrl);
-  if (originalUrl && isAbsolutePathLike(originalUrl)) {
-    return originalUrl;
-  }
-  return isAbsolutePathLike(url) ? url : undefined;
-}
-
-function isAbsolutePathLike(value: string): boolean {
-  return value.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(value) || value.startsWith("\\\\");
-}
-
-function filenameFromPathLike(value: string): string | undefined {
-  if (value.startsWith("data:")) {
-    return undefined;
-  }
-  const pathPart = value.split(/[?#]/u)[0] ?? "";
-  const segments = pathPart.split(/[\\/]/u).filter(Boolean);
-  const filename = segments.at(-1)?.trim();
-  return filename && !filename.includes("://") ? filename : undefined;
-}
-
-function extractSyntheticTimelineFromTextPart(
-  part: Extract<ZCodeMessagePart, { type: "text" }>,
-): ZCodeTimelineMeta | undefined {
-  const metadata = part.metadata;
-  if (!metadata || typeof metadata !== "object") return undefined;
-  const forkContext = (metadata as Record<string, unknown>)["forkContext"];
-  if (!forkContext || typeof forkContext !== "object") return undefined;
-  const ctx = forkContext as Record<string, unknown>;
-  if (ctx["kind"] !== "session_fork") return undefined;
-  const parentSessionId = typeof ctx["parentSessionId"] === "string" ? ctx["parentSessionId"] : "";
-  const targetMessageId = typeof ctx["targetMessageId"] === "string" ? ctx["targetMessageId"] : "";
-  const targetCheckpointId =
-    typeof ctx["targetCheckpointId"] === "string" ? ctx["targetCheckpointId"] : undefined;
-  if (!parentSessionId || !targetMessageId) return undefined;
-  return {
-    version: 1,
-    kind: "synthetic",
-    type: "session_fork",
-    display: "separator",
-    parentSessionId,
-    targetMessageId,
-    ...(targetCheckpointId ? { targetCheckpointId } : {}),
-    ...(typeof ctx["restoredFileCount"] === "number"
-      ? { restoredFileCount: ctx["restoredFileCount"] }
-      : {}),
-  };
-}
-
-function synthesizeCompactionTimeline(
-  part: Extract<ZCodeMessagePart, { type: "compaction" }>,
-): ZCodeTimelineMeta | undefined {
-  const metadata = asRecord(part.metadata);
-  const operationId = stringValue(metadata.operationId) ?? part.partId;
-  const status = timelineStatusValue(metadata.timelineStatus);
-  if (!status && !part.summaryMessageId) {
-    // compact summary user message 也带 compaction metadata，
-    // 但它是模型上下文，不是 UI timeline；否则 snapshot 恢复会多渲染一条横线。
-    return undefined;
-  }
-  const trigger = timelineTriggerValue(metadata.trigger) ?? (part.auto ? "auto" : "manual");
-  const replace = booleanValue(metadata.replace);
-  const reason = part.reason ?? stringValue(metadata.reason);
-  const boundaryId = stringValue(metadata.boundaryId) ?? part.summaryMessageId;
-  const summaryMessageId = part.summaryMessageId ?? stringValue(metadata.summaryMessageId);
-  const preCompactTokenCount = numberValue(metadata.preCompactTokenCount);
-  const postCompactTokenCount = numberValue(metadata.postCompactTokenCount);
-  const truePostCompactTokenCount = numberValue(metadata.truePostCompactTokenCount);
-  const attempt = numberValue(metadata.attempt);
-  const maxAttempts = numberValue(metadata.maxAttempts);
-  const startedAt = numberValue(metadata.startedAt);
-  const endedAt = numberValue(metadata.endedAt);
-  return {
-    version: 1,
-    kind: "synthetic",
-    type: "context_compaction",
-    operationId,
-    status: status ?? "completed",
-    trigger,
-    display: "separator",
-    ...(replace !== undefined ? { replace } : {}),
-    ...(reason ? { reason } : {}),
-    ...(boundaryId ? { boundaryId } : {}),
-    ...(summaryMessageId ? { summaryMessageId } : {}),
-    ...(preCompactTokenCount !== undefined ? { preCompactTokenCount } : {}),
-    ...(postCompactTokenCount !== undefined ? { postCompactTokenCount } : {}),
-    ...(truePostCompactTokenCount !== undefined ? { truePostCompactTokenCount } : {}),
-    ...(attempt !== undefined ? { attempt } : {}),
-    ...(maxAttempts !== undefined ? { maxAttempts } : {}),
-    ...(startedAt !== undefined ? { startedAt } : {}),
-    ...(endedAt !== undefined ? { endedAt } : {}),
-  };
-}
-
-function mapToolPart(
-  part: Extract<ZCodeMessagePart, { type: "tool" }>,
-  backgroundTaskNotifications?: ReadonlyMap<string, ZCodeBackgroundTaskNotificationInfo>,
-): ZCodePersistedToolCall {
-  const state = part.state;
-  const taskNotification = backgroundTaskNotifications?.get(part.callId);
-  // ZCode Protocol 的 part.callId 是实时流和终态 snapshot 共同的工具身份。
-  // 以前只保存 metadata 会丢掉 toolCallId，手机 replayable 里 result-only 临时工具就无法被终态快照覆盖。
-  const raw = attachZCodeBackgroundTaskNotificationToRaw(
-    attachToolCallIdToRaw("metadata" in state ? (state.metadata ?? state) : state, part.callId),
-    taskNotification,
-  );
-  if (state.status === "completed") {
-    // snapshot 里的 completed 是 background Agent launch ACK；failed
-    // notification 必须在 replayable restore 中覆盖它，但不能顺带改变 stopped 等既有语义。
-    const notificationStatus = taskNotification?.status
-      ? zcodeBackgroundTaskNotificationToolUpdateStatus(taskNotification.status)
-      : undefined;
-    const notificationFailed = notificationStatus === "failed";
-    return {
-      toolName: part.tool,
-      title: state.title || part.tool,
-      kind: part.tool,
-      status: notificationFailed ? "failed" : "completed",
-      input: state.input,
-      output: state.output,
-      ...(notificationFailed && taskNotification?.error ? { error: taskNotification.error } : {}),
-      raw,
-    };
-  }
-  if (state.status === "error") {
-    return {
-      toolName: part.tool,
-      title: part.tool,
-      kind: part.tool,
-      status: "failed",
-      input: state.input,
-      error: state.error,
-      raw,
-    };
-  }
-  return {
-    toolName: part.tool,
-    title: "title" in state && state.title ? state.title : part.tool,
-    kind: part.tool,
-    input: state.input,
-    raw,
-  };
-}
-
-function attachToolCallIdToRaw(raw: unknown, toolCallId: string): unknown {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return { toolCallId, raw };
-  }
-  return {
-    ...raw,
-    toolCallId:
-      typeof (raw as Record<string, unknown>).toolCallId === "string"
-        ? (raw as Record<string, unknown>).toolCallId
-        : toolCallId,
-  };
-}
-
-function textFromParts(parts: readonly ZCodeMessagePart[]): string {
-  return textFromZCodeMessageParts(parts);
-}
-
-function reasoningFromParts(parts: readonly ZCodeMessagePart[]): string | undefined {
-  const text = parts
-    .filter(
-      (part): part is Extract<ZCodeMessagePart, { type: "reasoning" }> => part.type === "reasoning",
-    )
-    .map((part) => part.text)
-    .join("");
-  return text || undefined;
-}
-
-function fromZCodeGoal(goal: unknown): ZCodeTaskGoal {
-  const record = asRecord(goal);
-  const time = asRecord(record.time);
-  const status = stringValue(record.status);
-  return {
-    sessionID: stringValue(record.sessionID) ?? stringValue(record.sessionId) ?? "",
-    targetID: stringValue(record.targetID) ?? stringValue(record.targetId) ?? "",
-    objective: stringValue(record.objective) ?? "",
-    summaryTitle: stringValue(record.summaryTitle) ?? null,
-    status: isZCodeTaskGoalStatus(status) ? status : "active",
-    tokenBudget: typeof record.tokenBudget === "number" ? record.tokenBudget : null,
-    tokensUsed: numberValue(record.tokensUsed) ?? 0,
-    timeUsedSeconds: numberValue(record.timeUsedSeconds) ?? 0,
-    time: {
-      created: numberValue(time.created) ?? numberValue(record.createdAt) ?? 0,
-      updated: numberValue(time.updated) ?? numberValue(record.updatedAt) ?? 0,
-    },
-  };
-}
-
-function isZCodeTaskGoalStatus(status: string | undefined): status is ZCodeTaskGoal["status"] {
-  return (
-    status === "active" ||
-    status === "paused" ||
-    status === "budget_limited" ||
-    status === "complete"
-  );
-}
-
-function sessionTodosToPlanSteps(
-  todos: ZCodeSessionStateSnapshot["todos"],
-): ZCodePlanStep[] | null {
-  if (!todos || todos.length === 0) {
-    return null;
-  }
-  return todos.map((todo, index) => ({
-    id: `todo-${index}`,
-    status: todo.status,
-    title: todo.content,
-  }));
-}
-
-function sessionGoalStatsToRuntime(
-  stats: ZCodeSessionStateSnapshot["goalStats"],
-): ZCodeTaskGoalStats | null {
-  return stats ? { ...stats } : null;
-}
-
-function sessionTodoGroupsToRuntime(
-  groups: ZCodeSessionStateSnapshot["todoGroups"],
-): ZCodeTodoGroup[] | null {
-  if (!groups || groups.length === 0) {
-    return null;
-  }
-  return groups.map((group) => ({
-    id: group.id,
-    source: group.source,
-    ...(group.goalIteration ? { goalIteration: group.goalIteration } : {}),
-    ...(group.targetId ? { targetId: group.targetId } : {}),
-    ...(group.startedAt ? { startedAt: group.startedAt } : {}),
-    ...(group.updatedAt ? { updatedAt: group.updatedAt } : {}),
-    todos: group.todos.map((todo, index) => ({
-      id: `${group.id}-todo-${index}`,
-      status: todo.status,
-      title: todo.content,
-    })),
-  }));
-}
-
-function mapStateUpdated(
-  params: TaskTarget,
-  notification: ZCodeStateUpdatedNotification,
-): ZCodeStreamEvent[] {
-  const parsedSettings = zcodeSessionSettingsStateSchema.safeParse(notification.patch);
-  if (!parsedSettings.success) {
-    return [];
-  }
-  const traceId = generateTraceId(params.taskId);
-  return [
-    {
-      type: "mode_update",
-      taskId: params.taskId,
-      traceId,
-      currentModeId: normalizeAvailableZCodeMode(parsedSettings.data.mode.current),
-      availableModes: getZCodeAgentAvailableModes(),
-    },
-    {
-      type: "glm_agent_model_state_update",
-      taskId: params.taskId,
-      traceId,
-      version: 1,
-      sessionId: params.taskId,
-      reason:
-        notification.reason === "thought_level_changed"
-          ? "thought_level_changed"
-          : notification.reason === "model_changed"
-            ? "model_changed"
-            : "session_initialized",
-      model: {
-        currentValue: formatModelPickerValue(parsedSettings.data.model.current),
-      },
-      thoughtLevel: {
-        enabled: parsedSettings.data.thoughtLevel.enabled,
-        currentValue: parsedSettings.data.thoughtLevel.current,
-        options: parsedSettings.data.thoughtLevel.available.map((option) => ({
-          value: option.value,
-          name: option.label,
-        })),
-      },
-      contextWindow: {
-        tokens:
-          parsedSettings.data.model.available.find(
-            (option) =>
-              formatModelPickerValue(option.ref) ===
-              formatModelPickerValue(parsedSettings.data.model.current),
-          )?.contextWindow ?? 0,
-      },
-    },
-  ];
-}
-
 function mapSessionEvent(
   params: TaskTarget,
+  key: string,
   event: ZCodeSessionEvent,
+  payload: Record<string, unknown>,
   streamedTurnKeys: Set<string>,
-  activePromptInputId?: InputId,
-  toolProjectionMemory?: ZCodeToolProjectionMemory,
-  backgroundTaskControlsByTaskKey?: Map<string, ZCodeBackgroundTaskControlItem[]>,
-  hasActiveApiRetry = false,
+  eventInputId: InputId | undefined,
+  toolProjectionMemory: ZCodeToolProjectionMemory | undefined,
+  backgroundTaskControlsByTaskKey: Map<string, ZCodeBackgroundTaskControlItem[]>,
+  hasActiveApiRetry: boolean,
+  dispatchedAutomationId?: string,
 ): ZCodeStreamEvent[] {
   const protocolTraceId = event.traceId ?? generateTraceId(params.taskId);
-  const payload = asRecord(event.payload);
-  const inputId = stringValue(payload.inputId);
-  const queryId = stringValue(payload.queryId);
   // 兼容层对外的 traceId 语义是“一次用户输入到本轮回复结束”的轮次标识。
-  // ZCode Protocol runtime trace 只在事件没有 inputId 时兜底，避免同一轮 chunk/tool/complete 被拆成不同 trace。
-  const eventInputId = inputId ?? activePromptInputId;
-  const traceId = eventInputId ?? protocolTraceId;
+  // Protocol trace 可能是会话级。缺少原始命令时优先按 turn 隔离，不能把迟到包拼到另一轮。
+  const traceId = eventInputId ?? event.turnId ?? protocolTraceId;
   if (eventInputId && eventInputId !== protocolTraceId) {
     logger.debug(
       eventInputId,
       `对齐 ZCode prompt inputId eventType=${event.type} protocolTrace=${protocolTraceId}`,
     );
   }
-  const turnKey = `${event.sessionId}:${event.turnId ?? eventInputId ?? traceId}`;
+  const turnKey = `${key}\u0000${event.turnId ?? eventInputId ?? traceId}`;
 
   if (event.type === "turn.started") {
     streamedTurnKeys.delete(turnKey);
     const runStartedEvent: ZCodeStreamEvent = {
       type: "task_run_started",
+      automationId:
+        stringValue(payload.automationId) ??
+        stringValue(asRecord(payload.intent).automationId) ??
+        dispatchedAutomationId,
+      turnIndex: nonNegativeIntegerValue(payload.turnNumber),
       taskId: params.taskId,
       traceId,
       ...(eventInputId ? { inputId: eventInputId } : {}),
@@ -4250,6 +2874,7 @@ function mapSessionEvent(
       stringValue(payload.inputSource) === "goal-continuation" &&
       stringValue(payload.inputVisibility) === "model-only"
     ) {
+      const targetId = stringValue(payload.targetId);
       return [
         runStartedEvent,
         {
@@ -4257,7 +2882,7 @@ function mapSessionEvent(
           taskId: params.taskId,
           traceId,
           ...(eventInputId ? { inputId: eventInputId } : {}),
-          ...(stringValue(payload.targetId) ? { targetId: stringValue(payload.targetId) } : {}),
+          ...(targetId ? { targetId } : {}),
           startedAt: event.timestamp,
         },
       ];
@@ -4265,21 +2890,10 @@ function mapSessionEvent(
     return [runStartedEvent];
   }
 
-  const compactTimeline = mapCompactTimelinePayload(params.taskId, traceId, eventInputId, payload);
-  if (compactTimeline) {
+  const timeline = projectTaskTimelineEvent(params.taskId, traceId, eventInputId, payload);
+  if (timeline) {
     streamedTurnKeys.add(turnKey);
-    return [compactTimeline];
-  }
-
-  const partTimeline = mapSyntheticTimelinePartPayload(
-    params.taskId,
-    traceId,
-    eventInputId,
-    payload,
-  );
-  if (partTimeline) {
-    streamedTurnKeys.add(turnKey);
-    return [partTimeline];
+    return [timeline];
   }
 
   const modelStreaming = mapModelStreaming(
@@ -4310,23 +2924,9 @@ function mapSessionEvent(
     return mapToolUpdated(params.taskId, traceId, eventInputId, payload, toolProjectionMemory);
   }
 
-  if (event.type === "permission.requested") {
-    const toolCallId = stringValue(payload.toolCallId);
-    const toolName = stringValue(payload.toolName);
-    if (toolCallId && toolName) {
-      toolProjectionMemory?.toolNameById?.set(toolCallId, toolName);
-    }
-    if (isUserInputBackedPermissionToolName(toolName)) {
-      // AskUserQuestion/ExitPlanMode 的 permission.requested 只是 core 的等待态标记；
-      // 真正需要展示的问题会通过 interaction/requestUserInput 到达。继续把它投成普通权限，
-      // UI 会出现 Allow/Deny 弹窗且无法把答案写回工具 input。
-      return [];
-    }
-    return [permissionPayloadToStreamEvent(params.taskId, traceId, eventInputId, payload)];
-  }
-
-  if (event.type === "permission.resolved") {
-    return permissionResolvedPayloadToStreamEvents(
+  if (event.type === "permission.requested" || event.type === "permission.resolved") {
+    return projectPermissionEvent(
+      event.type,
       params.taskId,
       traceId,
       eventInputId,
@@ -4337,6 +2937,8 @@ function mapSessionEvent(
 
   if (event.type === "turn.steerQueued") {
     const source = turnSteerSourceValue(payload.source);
+    const commandKind = turnSteerCommandKindValue(payload.commandKind);
+    const queryId = stringValue(payload.queryId);
     return [
       {
         type: "turn_steer_queued",
@@ -4346,9 +2948,7 @@ function mapSessionEvent(
         ...(queryId ? { queryId } : {}),
         pendingInputId: stringValue(payload.pendingInputId) ?? event.eventId,
         messageId: eventInputId,
-        ...(turnSteerCommandKindValue(payload.commandKind)
-          ? { commandKind: turnSteerCommandKindValue(payload.commandKind) }
-          : {}),
+        ...(commandKind ? { commandKind } : {}),
         ...(source ? { source } : {}),
         targetTurnId: stringValue(payload.targetTurnId),
         content: stringValue(payload.input) ?? "",
@@ -4358,15 +2958,14 @@ function mapSessionEvent(
   }
 
   if (event.type === "turn.steerDrained") {
+    const queryIds = stringArray(payload.queryIds);
     return [
       {
         type: "turn_steer_status",
         taskId: params.taskId,
         traceId,
         ...(eventInputId ? { inputId: eventInputId } : {}),
-        ...(stringArray(payload.queryIds).length > 0
-          ? { queryIds: stringArray(payload.queryIds) }
-          : {}),
+        ...(queryIds.length ? { queryIds } : {}),
         status: "drained",
         pendingInputIds: stringArray(payload.pendingInputIds),
         injectedMessageIds: stringArray(payload.injectedMessageIds),
@@ -4396,13 +2995,11 @@ function mapSessionEvent(
       stopReason: stringValue(payload.resultType) ?? "complete",
       usage: usageFromPayload(payload.usage),
     });
-    toolProjectionMemory?.streamingToolInputById?.clear();
     streamedTurnKeys.delete(turnKey);
     return events;
   }
 
   if (event.type === "turn.failed") {
-    toolProjectionMemory?.streamingToolInputById?.clear();
     streamedTurnKeys.delete(turnKey);
     const errorPayload = asRecord(payload.error);
     if (stringValue(payload.turnPhase) === "compact") {
@@ -4412,6 +3009,7 @@ function mapSessionEvent(
           traceId,
           eventInputId,
           stringValue(errorPayload.message) ?? "ZCode compact failed",
+          Date.now(),
         ),
       ];
     }
@@ -4439,29 +3037,8 @@ function mapSessionEvent(
     event.eventId,
     payload,
     backgroundTaskControlsByTaskKey,
-    `${resolveWorkspaceKey(params)}\u0000${params.taskId}`,
+    key,
   );
-}
-
-function maybeBuildApiRetryClearOnModelProgress(
-  hasActiveApiRetry: boolean,
-  taskId: string,
-  traceId: TraceId,
-  inputId: InputId | undefined,
-  payload: Record<string, unknown>,
-): Extract<ZCodeStreamEvent, { type: "session_info_update" }> | null {
-  if (!hasActiveApiRetry || !isZCodeModelRetryRecoveryProgressPayload(payload)) {
-    return null;
-  }
-  // 重试请求开始不代表恢复成功，立即清会让输入栏闪烁；
-  // 只有 retry attempt 真的产出模型内容，才清掉“重试中”运行态。
-  return {
-    type: "session_info_update",
-    taskId,
-    traceId,
-    ...(inputId ? { inputId } : {}),
-    apiRetry: null,
-  };
 }
 
 function mapModelStreaming(
@@ -4750,131 +3327,6 @@ function readStreamingToolInputStringField(
   return undefined;
 }
 
-function mapCompactTimelinePayload(
-  taskId: string,
-  traceId: TraceId,
-  inputId: InputId | undefined,
-  payload: Record<string, unknown>,
-): Extract<ZCodeStreamEvent, { type: "agent_message_chunk" }> | null {
-  const timeline = compactTimelineMetaFromPayload(payload, inputId);
-  if (!timeline) {
-    return null;
-  }
-  const messageId = stringValue(payload.messageId);
-  return {
-    type: "agent_message_chunk",
-    taskId,
-    traceId,
-    ...(inputId ? { inputId } : {}),
-    ...(messageId ? { messageId } : {}),
-    // compact lifecycle 是结构化状态事件，不是 assistant 正文。
-    // 即使上游误带 text，也不能把内部 summary/prompt 投影到聊天区。
-    content: "",
-    zcodeTimeline: timeline,
-  };
-}
-
-function mapSyntheticTimelinePartPayload(
-  taskId: string,
-  traceId: TraceId,
-  inputId: InputId | undefined,
-  payload: Record<string, unknown>,
-): Extract<ZCodeStreamEvent, { type: "agent_message_chunk" }> | null {
-  const part = asRecord(payload.part);
-  if (part.type !== "text") {
-    return null;
-  }
-  const timeline = extractSyntheticTimelineFromTextPart(
-    part as Extract<ZCodeMessagePart, { type: "text" }>,
-  );
-  if (!timeline) {
-    return null;
-  }
-  const messageId = stringValue(part.messageId) ?? stringValue(payload.messageId);
-  return {
-    type: "agent_message_chunk",
-    taskId,
-    traceId,
-    ...(inputId ? { inputId } : {}),
-    ...(messageId ? { messageId } : {}),
-    content: stringValue(part.text) ?? "",
-    // fork notice 是 part.upserted 里的结构化 synthetic text，不是模型正文 delta。
-    // 这里提前投成 timeline divider，避免 UI 按普通消息渲染后丢掉横线。
-    zcodeTimeline: timeline,
-  };
-}
-
-function compactTimelineMetaFromPayload(
-  payload: Record<string, unknown>,
-  inputId: InputId | undefined,
-): ZCodeContextCompactionTimelineMeta | null {
-  const operationId = stringValue(payload.operationId);
-  const status = timelineStatusValue(payload.status ?? payload.timelineStatus);
-  if (!operationId || !status) {
-    return null;
-  }
-  const trigger = timelineTriggerValue(payload.trigger) ?? "manual";
-  const replace = booleanValue(payload.replace);
-  const reason = stringValue(payload.reason);
-  const boundaryId = stringValue(payload.boundaryId);
-  const summaryMessageId = stringValue(payload.summaryMessageId);
-  const preCompactTokenCount = numberValue(payload.preCompactTokenCount);
-  const postCompactTokenCount = numberValue(payload.postCompactTokenCount);
-  const truePostCompactTokenCount = numberValue(payload.truePostCompactTokenCount);
-  const attempt = numberValue(payload.attempt);
-  const maxAttempts = numberValue(payload.maxAttempts);
-  const startedAt = numberValue(payload.startedAt);
-  const endedAt = numberValue(payload.endedAt);
-  return {
-    version: 1,
-    kind: "synthetic",
-    type: "context_compaction",
-    operationId,
-    status,
-    trigger,
-    display: "separator",
-    ...(inputId ? { inputId } : {}),
-    ...(replace !== undefined ? { replace } : {}),
-    ...(reason ? { reason } : {}),
-    ...(boundaryId ? { boundaryId } : {}),
-    ...(summaryMessageId ? { summaryMessageId } : {}),
-    ...(preCompactTokenCount !== undefined ? { preCompactTokenCount } : {}),
-    ...(postCompactTokenCount !== undefined ? { postCompactTokenCount } : {}),
-    ...(truePostCompactTokenCount !== undefined ? { truePostCompactTokenCount } : {}),
-    ...(attempt !== undefined ? { attempt } : {}),
-    ...(maxAttempts !== undefined ? { maxAttempts } : {}),
-    ...(startedAt !== undefined ? { startedAt } : {}),
-    ...(endedAt !== undefined ? { endedAt } : {}),
-  };
-}
-
-function compactFailureToTimelineEvent(
-  taskId: string,
-  traceId: TraceId,
-  inputId: InputId | undefined,
-  reason: string,
-): Extract<ZCodeStreamEvent, { type: "agent_message_chunk" }> {
-  return {
-    type: "agent_message_chunk",
-    taskId,
-    traceId,
-    ...(inputId ? { inputId } : {}),
-    content: "",
-    zcodeTimeline: {
-      version: 1,
-      kind: "synthetic",
-      type: "context_compaction",
-      operationId: `compact-failed-${inputId ?? traceId}`,
-      status: /abort|cancel|interrupt|stop/i.test(reason) ? "interrupted" : "failed",
-      trigger: "manual",
-      display: "separator",
-      ...(inputId ? { inputId } : {}),
-      reason,
-      endedAt: Date.now(),
-    },
-  };
-}
-
 function mapToolUpdated(
   taskId: string,
   traceId: TraceId,
@@ -5099,12 +3551,6 @@ function isSubagentDispatchToolName(toolName: string | undefined): boolean {
   return toolName === "Agent" || toolName === "Task";
 }
 
-function parentToolUseIdFromToolPayload(payload: Record<string, unknown>): string | null {
-  // ZCode Protocol 发送的父级字段叫 parentToolCallId；
-  // UI stream 模型统一消费 parentToolUseId，必须在服务投影层完成一次性归一。
-  return stringValue(payload.parentToolUseId) ?? stringValue(payload.parentToolCallId) ?? null;
-}
-
 function normalizeToolResultContent(
   toolName: string | undefined,
   result: Record<string, unknown>,
@@ -5169,433 +3615,21 @@ function agentTextFromContentField(value: unknown): string | undefined {
   return text || undefined;
 }
 
-function permissionRequestToStreamEvent(
-  taskId: string,
-  request: ZCodePermissionRequestParams,
-): ZCodePermissionRequest {
-  return {
-    type: "permission_request",
-    taskId,
-    traceId: generateTraceId(taskId),
-    requestId: request.requestId,
-    description: request.reason || request.toolName,
-    kind: request.toolName,
-    title: request.toolName,
-    options: request.options,
-    ...(request.origin ? { origin: request.origin } : {}),
-    raw: request,
-  };
-}
-
-function pendingPermissionToStreamEvent(
-  taskId: string,
-  permission: ZCodeSessionStateSnapshot["projection"]["pendingPermissions"][number],
-): ZCodePermissionRequest {
-  return {
-    type: "permission_request",
-    taskId,
-    traceId: generateTraceId(taskId),
-    requestId: permission.requestId,
-    description: permission.reason || permission.toolName,
-    kind: permission.toolName,
-    title: permission.toolName,
-    options: permission.options,
-    ...(permission.origin ? { origin: permission.origin } : {}),
-    raw: permission,
-  };
-}
-
-function userInputRequestToElicitationStreamEvent(
-  taskId: string,
-  request: ZCodeUserInputRequestParams,
-): ZCodeStreamEvent {
-  const questions =
-    request.questions?.map((question) => ({
-      question: question.question,
-      header: question.header,
-      options: question.options.map((option) => ({
-        value: option.value,
-        label: option.label,
-        description: option.description,
-      })),
-      ...(question.multiSelect ? { multiSelect: true } : {}),
-    })) ?? [];
-  const firstQuestion = questions[0];
-  const requestSchema = asRecord(request.schema);
-  const requestInput = asRecord(request.input);
-  const plan =
-    requestSchema.interaction === "plan_approval" &&
-    typeof requestInput.plan === "string" &&
-    requestInput.plan.trim()
-      ? requestInput.plan.trim()
-      : undefined;
-  return {
-    type: "elicitation_request",
-    taskId,
-    traceId: generateTraceId(taskId),
-    requestId: request.requestId,
-    message: firstQuestion?.question ?? request.prompt ?? "Input required",
-    header: firstQuestion?.header,
-    options: firstQuestion?.options ?? [],
-    ...(firstQuestion?.multiSelect ? { multiSelect: true } : {}),
-    ...(questions.length > 0 ? { questions } : {}),
-    ...(request.origin ? { origin: request.origin } : {}),
-    // ExitPlanMode 的 request 同时携带 schema 和 input；直接取 `schema ?? input`
-    // 会丢掉 input.plan，审批投影因而缺少正文。
-    // 这里只合入 plan，保持普通 elicitation 以及其他工具 input 的数据边界。
-    schema: plan ? { ...requestSchema, plan } : (request.schema ?? request.input),
-  };
-}
-
-function userInputResponseToElicitationStreamEvent(
-  taskId: string,
-  requestId: string,
-  response: ZCodeUserInputResponse,
-): Extract<ZCodeStreamEvent, { type: "elicitation_response" }> {
-  return {
-    type: "elicitation_response",
-    taskId,
-    traceId: generateTraceId(taskId),
-    requestId,
-    action: response.action,
-    ...(response.content ? { content: response.content } : {}),
-  };
-}
-
-type PendingElicitationQuestion = {
-  question: string;
-  header: string;
-  options: Array<{ value: string; label: string; description?: string }>;
-  multiSelect?: boolean;
-};
-
-function pendingUserInputBackedPermissionToElicitationEvent(
-  taskId: string,
-  permission: ZCodeSessionStateSnapshot["projection"]["pendingPermissions"][number],
-): Extract<ZCodeStreamEvent, { type: "elicitation_request" }> | null {
-  if (isAskUserQuestionToolName(permission.toolName)) {
-    return pendingAskUserQuestionToElicitationEvent(taskId, permission);
-  }
-  if (isExitPlanModeToolName(permission.toolName)) {
-    return pendingExitPlanModeToElicitationEvent(taskId, permission);
-  }
-  return null;
-}
-
-function pendingAskUserQuestionToElicitationEvent(
-  taskId: string,
-  permission: ZCodeSessionStateSnapshot["projection"]["pendingPermissions"][number],
-): Extract<ZCodeStreamEvent, { type: "elicitation_request" }> | null {
-  const questions = askUserQuestionInputToElicitationQuestions(permission.input);
-  if (questions.length === 0) {
-    return null;
-  }
-  const firstQuestion = questions[0];
-  return {
-    type: "elicitation_request",
-    taskId,
-    traceId: generateTraceId(taskId),
-    requestId: permission.requestId,
-    message: firstQuestion?.question ?? permission.reason,
-    header: firstQuestion?.header,
-    options: firstQuestion?.options ?? [],
-    ...(firstQuestion?.multiSelect ? { multiSelect: true } : {}),
-    questions,
-    ...(permission.origin ? { origin: permission.origin } : {}),
-    schema: permission.input,
-  };
-}
-
-function pendingExitPlanModeToElicitationEvent(
-  taskId: string,
-  permission: ZCodeSessionStateSnapshot["projection"]["pendingPermissions"][number],
-): Extract<ZCodeStreamEvent, { type: "elicitation_request" }> {
-  const questions = createExitPlanModeApprovalQuestions();
-  const firstQuestion = questions[0];
-  const input = asRecord(permission.input);
-  const plan = typeof input.plan === "string" && input.plan.trim() ? input.plan.trim() : undefined;
-  return {
-    type: "elicitation_request",
-    taskId,
-    traceId: generateTraceId(taskId),
-    requestId: permission.requestId,
-    message: firstQuestion.question,
-    header: firstQuestion.header,
-    options: firstQuestion.options,
-    questions,
-    ...(permission.origin ? { origin: permission.origin } : {}),
-    // 计划审批投影必须展示本次 ExitPlanMode 对应的计划正文；
-    // 这里只定向投影 plan，避免把其他 permission input 泄漏到通用 elicitation schema。
-    schema: {
-      interaction: "plan_approval",
-      toolName: permission.toolName,
-      ...(plan ? { plan } : {}),
-    },
-  };
-}
-
-function setTaskBackgroundTaskControlCache(
-  cache: Map<string, ZCodeBackgroundTaskControlItem[]> | undefined,
-  cacheKey: string,
-  jobs: ZCodeBackgroundTaskControlItem[],
-) {
-  cache?.set(cacheKey, jobs);
-}
-
-function updateTaskBackgroundTaskControlCacheFromPayload(
-  cache: Map<string, ZCodeBackgroundTaskControlItem[]> | undefined,
-  cacheKey: string,
-  payload: Record<string, unknown>,
-): ZCodeBackgroundTaskControlItem[] | null {
-  const parsedJobs = parseZCodeBackgroundTaskControlItems([payload]);
-  if (parsedJobs.length === 0) {
-    return null;
-  }
-  if (!cache) {
-    return parsedJobs;
-  }
-  const nextJobs = mergeZCodeBackgroundTaskControlItems(cache.get(cacheKey) ?? [], parsedJobs);
-  cache.set(cacheKey, nextJobs);
-  return nextJobs;
-}
-
-function createExitPlanModeApprovalQuestions(): [PendingElicitationQuestion] {
-  return [
-    {
-      header: "Plan",
-      options: [
-        {
-          description: "Exit plan mode and start implementation.",
-          label: "Approve",
-          value: EXIT_PLAN_MODE_APPROVAL_APPROVE,
-        },
-      ],
-      question: EXIT_PLAN_MODE_APPROVAL_QUESTION,
-    },
-  ];
-}
-
-function askUserQuestionInputToElicitationQuestions(input: unknown): PendingElicitationQuestion[] {
-  type ElicitationOption = PendingElicitationQuestion["options"][number];
-  const questions = asRecord(input).questions;
-  if (!Array.isArray(questions)) {
-    return [];
-  }
-  return questions
-    .map((question) => {
-      const record = asRecord(question);
-      const questionText = stringValue(record.question);
-      const header = stringValue(record.header) ?? questionText;
-      const rawOptions = Array.isArray(record.options) ? record.options : [];
-      const options: ElicitationOption[] = rawOptions
-        .map((option) => {
-          const optionRecord = asRecord(option);
-          const label = stringValue(optionRecord.label);
-          if (!label) {
-            return null;
-          }
-          const description = stringValue(optionRecord.description);
-          const parsedOption: ElicitationOption = {
-            value: label,
-            label,
-            ...(description ? { description } : {}),
-          };
-          return parsedOption;
-        })
-        .filter((option): option is ElicitationOption => option !== null);
-      if (!questionText || !header || options.length === 0) {
-        return null;
-      }
-      const parsedQuestion: PendingElicitationQuestion = {
-        question: questionText,
-        header,
-        options,
-        ...(record.multiSelect === true ? { multiSelect: true } : {}),
-      };
-      return parsedQuestion;
-    })
-    .filter((question): question is PendingElicitationQuestion => question !== null);
-}
-
-function permissionPayloadToStreamEvent(
-  taskId: string,
-  traceId: TraceId,
-  inputId: InputId | undefined,
-  payload: Record<string, unknown>,
-): ZCodeStreamEvent {
-  return {
-    type: "permission_request",
-    taskId,
-    traceId,
-    ...(inputId ? { inputId } : {}),
-    requestId: stringValue(payload.requestId) ?? stringValue(payload.toolCallId) ?? "unknown",
-    description:
-      stringValue(payload.reason) ?? stringValue(payload.toolName) ?? "Permission required",
-    kind: stringValue(payload.toolName) ?? "tool",
-    title: stringValue(payload.toolName),
-    options: permissionOptionsFromPayload(payload),
-    raw: payload,
-  };
-}
-
-function permissionOptionsFromPayload(payload: Record<string, unknown>): ZCodePermissionOption[] {
-  return Array.isArray(payload.options) ? (payload.options as ZCodePermissionOption[]) : [];
-}
-
-function permissionResolvedPayloadToStreamEvents(
-  taskId: string,
-  traceId: TraceId,
-  inputId: InputId | undefined,
-  payload: Record<string, unknown>,
-  toolNameById?: Map<string, string>,
-): ZCodeStreamEvent[] {
-  const toolCallId = stringValue(payload.toolCallId);
-  const toolName =
-    stringValue(payload.toolName) ?? (toolCallId ? toolNameById?.get(toolCallId) : undefined);
-  const decision = stringValue(payload.decision);
-  const requestId = stringValue(payload.requestId) ?? toolCallId ?? "unknown";
-
-  if (isUserInputBackedPermissionToolName(toolName)) {
-    return [
-      {
-        type: "elicitation_response",
-        taskId,
-        traceId,
-        ...(inputId ? { inputId } : {}),
-        requestId,
-        action: decision === "deny" ? "decline" : "accept",
-      },
-    ];
-  }
-
-  const permissionResponse = {
-    type: "permission_response",
-    taskId,
-    traceId,
-    ...(inputId ? { inputId } : {}),
-    requestId,
-    optionId: decision ?? "allow",
-    response: {
-      decision: decision === "deny" ? "deny" : "allow",
-    },
-  } as Extract<ZCodeStreamEvent, { type: "permission_response" }>;
-
-  if (decision !== "deny" || !toolCallId) {
-    return [permissionResponse];
-  }
-
-  // Plan mode 等运行时拒绝会先发 permission.resolved，
-  // 但不一定有对应 tool.updated(error) 实时事件；只清权限请求会让已 started 的工具卡一直转。
-  return [
-    permissionResponse,
-    {
-      type: "tool_call_update",
-      taskId,
-      traceId,
-      ...(inputId ? { inputId } : {}),
-      toolId: toolCallId,
-      parentToolUseId: parentToolUseIdFromToolPayload(payload),
-      status: "failed",
-      toolName,
-      kind: toolName,
-      title: toolName,
-      error: stringValue(payload.reason) ?? "Permission denied",
-      raw: payload,
-    },
-  ];
-}
-
 function mapSessionInfoLikePayload(
   taskId: string,
   traceId: TraceId,
   inputId: InputId | undefined,
   eventId: string | undefined,
   payload: Record<string, unknown>,
-  backgroundTaskControlsByTaskKey?: Map<string, ZCodeBackgroundTaskControlItem[]>,
-  cacheKey = taskId,
+  backgroundTaskControlsByTaskKey: Map<string, ZCodeBackgroundTaskControlItem[]>,
+  cacheKey: string,
 ): ZCodeStreamEvent[] {
-  const events: ZCodeStreamEvent[] = [];
-  // event.taskId 是对外 session id；内部 cache 必须沿用 workspace-aware taskKey，
-  // 否则 replayable snapshot seed 和后续 live update 会分裂成两份 background job 状态。
-  const backgroundTaskControlCacheKey = cacheKey;
-  const tokenUsageDelta = taskTokenUsageDeltaFromPayload(
-    taskId,
-    traceId,
-    inputId,
-    eventId,
-    payload,
-  );
-  if (tokenUsageDelta) {
-    events.push(tokenUsageDelta);
-  }
-  const networkDebugStatus = zcodeTaskNetworkDebugStatusFromPayload({
-    taskId,
-    traceId,
-    ...(inputId ? { inputId } : {}),
-    ...(eventId ? { eventId } : {}),
-    payload,
-  });
-  if (networkDebugStatus) {
-    events.push(networkDebugStatus);
-  }
-  const contextUsage = contextUsageFromPayload(payload);
-  if (contextUsage) {
-    events.push({
-      type: "usage_update",
-      taskId,
-      traceId,
-      ...(inputId ? { inputId } : {}),
-      used: contextUsage.used,
-      size: contextUsage.size,
-      cost: contextUsage.cost ?? null,
-      ...(contextUsage.cache ? { cache: contextUsage.cache } : {}),
-      ...(contextUsage.breakdown ? { breakdown: contextUsage.breakdown } : {}),
-    });
-  }
-  const title = stringValue(payload.title);
-  if (title) {
-    events.push({
-      type: "session_info_update",
-      taskId,
-      traceId,
-      ...(inputId ? { inputId } : {}),
-      title,
-    });
-  }
-  const apiRetry = apiRetryFromSessionInfoPayload(payload);
-  if (apiRetry !== undefined) {
-    events.push({
-      type: "session_info_update",
-      taskId,
-      traceId,
-      ...(inputId ? { inputId } : {}),
-      apiRetry,
-    });
-  }
-  if ("target" in payload && ("action" in payload || "source" in payload)) {
-    events.push({
-      type: "session_info_update",
-      taskId,
-      traceId,
-      ...(inputId ? { inputId } : {}),
-      target: {
-        action: stringValue(payload.action) === "cleared" ? "cleared" : "set",
-        source: stringValue(payload.source) === "tool" ? "tool" : "runtime",
-        target: payload.target ? fromZCodeGoal(payload.target as never) : null,
-        previousTarget: payload.previousTarget
-          ? fromZCodeGoal(payload.previousTarget as never)
-          : undefined,
-      },
-    });
-  }
   const projection = asRecord(payload.projection);
+  const events = projectTaskSessionInfo(taskId, traceId, inputId, eventId, payload, projection);
+  // 对外用 session id；快照和增量共用 workspace-aware taskKey。先应用全量，再合并本条 job。
   if (Array.isArray(projection.backgroundJobs)) {
     const jobs = parseZCodeBackgroundTaskControlItems(projection.backgroundJobs);
-    setTaskBackgroundTaskControlCache(
-      backgroundTaskControlsByTaskKey,
-      backgroundTaskControlCacheKey,
-      jobs,
-    );
+    backgroundTaskControlsByTaskKey.set(cacheKey, jobs);
     events.push({
       type: "background_bash_jobs_update",
       taskId,
@@ -5604,341 +3638,22 @@ function mapSessionInfoLikePayload(
       jobs,
     });
   }
-  const backgroundJobUpdate = updateTaskBackgroundTaskControlCacheFromPayload(
-    backgroundTaskControlsByTaskKey,
-    backgroundTaskControlCacheKey,
-    payload,
-  );
-  if (backgroundJobUpdate) {
+  const updates = parseZCodeBackgroundTaskControlItems([payload]);
+  if (updates.length) {
+    const jobs = mergeZCodeBackgroundTaskControlItems(
+      backgroundTaskControlsByTaskKey.get(cacheKey) ?? [],
+      updates,
+    );
+    backgroundTaskControlsByTaskKey.set(cacheKey, jobs);
     events.push({
       type: "background_bash_jobs_update",
       taskId,
       traceId,
       ...(inputId ? { inputId } : {}),
-      jobs: backgroundJobUpdate,
+      jobs,
     });
   }
   return events;
-}
-
-function taskTokenUsageDeltaFromPayload(
-  taskId: string,
-  traceId: TraceId,
-  inputId: InputId | undefined,
-  eventId: string | undefined,
-  payload: Record<string, unknown>,
-): Extract<ZCodeStreamEvent, { type: "task_token_usage_delta" }> | null {
-  if (!isModelCompleteUsagePayload(payload)) {
-    return null;
-  }
-  const usage = usageFromPayload(payload.usage);
-  if (!usage || usage.totalTokens <= 0) {
-    return null;
-  }
-  const querySource = stringValue(payload.querySource);
-  const queryId = stringValue(payload.queryId);
-  // 累计 Token 要跟随每次模型完成实时更新，而不是等 task_complete 的整轮汇总；
-  // eventId 是 protocol 流的稳定单事件标识，用它去重可避免前后台 monitor 重复记账。
-  const eventKey =
-    eventId ??
-    `${traceId}:${inputId ?? "no-input"}:${queryId ?? "no-query"}:${querySource ?? "unknown"}:${usage.inputTokens}:` +
-      `${usage.outputTokens}:${usage.totalTokens}`;
-  return {
-    type: "task_token_usage_delta",
-    taskId,
-    traceId,
-    ...(inputId ? { inputId } : {}),
-    ...(queryId ? { queryId } : {}),
-    eventKey,
-    ...(eventId ? { eventId } : {}),
-    ...(querySource ? { querySource } : {}),
-    usage,
-  };
-}
-
-function isModelCompleteUsagePayload(payload: Record<string, unknown>): boolean {
-  if (!("usage" in payload)) {
-    return false;
-  }
-  return (
-    stringValue(payload.stopReason) !== undefined ||
-    "contextWindow" in payload ||
-    stringValue(payload.querySource) !== undefined
-  );
-}
-
-function apiRetryFromSessionInfoPayload(
-  payload: Record<string, unknown>,
-): ZCodeApiRetryStatus | null | undefined {
-  if ("apiRetry" in payload) {
-    return normalizeZCodeApiRetryStatus(payload.apiRetry);
-  }
-
-  const runtimeRetry = normalizeZCodeApiRetryStatus(asRecord(payload.runtime).apiRetry);
-  if (runtimeRetry !== undefined) {
-    return runtimeRetry;
-  }
-
-  const metaRetry = normalizeZCodeApiRetryStatus(asRecord(asRecord(payload._meta).zcode).apiRetry);
-  if (metaRetry !== undefined) {
-    return metaRetry;
-  }
-
-  return (
-    zcodeApiRetryFromStreamRecoveryPayload(payload) ??
-    zcodeApiRetryFromModelNetworkStatusPayload(payload)
-  );
-}
-
-type ContextUsageUpdate = Pick<
-  Extract<ZCodeStreamEvent, { type: "usage_update" }>,
-  "used" | "size" | "cost" | "cache" | "breakdown"
->;
-
-function contextUsageFromProjection(
-  projection: ZCodeSessionStateSnapshot["projection"],
-): ContextUsageUpdate | null {
-  if (projection.contextWindow <= 0 || projection.contextUsed <= 0) {
-    return null;
-  }
-  return {
-    used: projection.contextUsed,
-    size: projection.contextWindow,
-    cost: null,
-  };
-}
-
-function contextUsageFromRuntime(
-  runtimeUsage: ZCodeSessionStateSnapshot["runtime"]["contextUsage"] | undefined,
-): ContextUsageUpdate | null {
-  if (!runtimeUsage || runtimeUsage.size <= 0 || runtimeUsage.used <= 0) {
-    return null;
-  }
-  // session resume 时 protocol projection 可能还没重放主轮次 usage。
-  // runtime.contextUsage 来自持久化 assistant token 记录，应优先用于恢复旧 task UI。
-  return {
-    used: runtimeUsage.used,
-    size: runtimeUsage.size,
-    cost: runtimeUsage.cost ?? null,
-    ...(runtimeUsage.cache ? { cache: runtimeUsage.cache } : {}),
-    ...(runtimeUsage.breakdown ? { breakdown: runtimeUsage.breakdown } : {}),
-  };
-}
-
-function contextUsageFromPayload(payload: Record<string, unknown>): ContextUsageUpdate | null {
-  const projection = asRecord(payload.projection);
-  const usage = asRecord(payload.usage);
-  const size = numberValue(payload.contextWindow ?? projection.contextWindow);
-  const explicitUsed = numberValue(payload.contextUsed ?? projection.contextUsed);
-  const useModelUsageForContext = shouldUseModelUsageForContext(payload);
-  const modelUsageUsed = useModelUsageForContext ? contextUsageTokensFromPayload(usage) : undefined;
-  const used =
-    modelUsageUsed ??
-    // 主轮次模型返回 usage 时必须以真实网络 token 统计为准；
-    // context window 是 input + output 共享窗口，不能再只用 inputTokens 渲染 meter。
-    // projection.contextUsed 是 runtime 估算/恢复事实源，只在缺少 usage 时兜底。
-    explicitUsed;
-  if (size === undefined || size <= 0) {
-    return null;
-  }
-  // ZCode Protocol 的 session.updated 里 contextUsed/contextWindow 是 projection 事实源；
-  // 旧 task stream 只认识 usage_update，adapter 不转换就会让右下角 context meter 永远拿不到数据。
-  // used=0 只表示初始化或异常兜底，不能渲染成可用的 context meter。
-  if (used === undefined || used <= 0) {
-    return null;
-  }
-  return {
-    used,
-    size,
-    cost: null,
-    ...(useModelUsageForContext ? optionalContextCacheUsageFromPayload(payload, usage) : {}),
-    ...(useModelUsageForContext ? optionalContextUsageBreakdownFromPayload(payload) : {}),
-  };
-}
-
-function optionalContextUsageBreakdownFromPayload(
-  payload: Record<string, unknown>,
-): Pick<ContextUsageUpdate, "breakdown"> {
-  const parsed = zcodeContextUsageBreakdownSchema.safeParse(payload.contextUsageBreakdown);
-  return parsed.success && parsed.data.length > 0 ? { breakdown: parsed.data } : {};
-}
-
-function contextUsageTokensFromPayload(usage: Record<string, unknown>): number | undefined {
-  const inputTokens = positiveIntegerValue(usage.inputTokens ?? usage.input);
-  if (inputTokens !== undefined) {
-    // AI SDK v6 已把 Anthropic cache read/write 并入 inputTokens。
-    // adapter 只需要加 output；再加 cacheReadTokens 会把输入栏 context meter 算大。
-    return inputTokens + (nonNegativeIntegerValue(usage.outputTokens ?? usage.output) ?? 0);
-  }
-
-  const totalTokens = positiveIntegerValue(usage.totalTokens ?? usage.total);
-  if (totalTokens !== undefined) {
-    return totalTokens;
-  }
-
-  const cacheTokens =
-    (nonNegativeIntegerValue(usage.cachedReadTokens ?? usage.cacheReadTokens) ?? 0) +
-    (nonNegativeIntegerValue(usage.cachedWriteTokens ?? usage.cacheWriteTokens) ?? 0);
-  return cacheTokens > 0
-    ? cacheTokens + (nonNegativeIntegerValue(usage.outputTokens ?? usage.output) ?? 0)
-    : undefined;
-}
-
-function optionalContextCacheUsageFromPayload(
-  payload: Record<string, unknown>,
-  usage: Record<string, unknown>,
-): Pick<ContextUsageUpdate, "cache"> {
-  const cache = contextCacheUsageFromPayload(payload, usage);
-  return cache ? { cache } : {};
-}
-
-function shouldUseModelUsageForContext(payload: Record<string, unknown>): boolean {
-  const querySource = stringValue(payload.querySource);
-  // 只有主会话模型请求的 inputTokens 才代表当前可见上下文。
-  // 标题、压缩、prompt enhance 等 sidecar 请求即使带 contextWindow，也不能覆盖输入栏 context meter。
-  return querySource === undefined || querySource === "main_turn";
-}
-
-function contextCacheUsageFromPayload(
-  payload: Record<string, unknown>,
-  usage: Record<string, unknown>,
-): ContextUsageUpdate["cache"] {
-  const aggregate = asRecord(payload.cacheHit);
-  if (Object.keys(aggregate).length > 0) {
-    const inputTokens = nonNegativeIntegerValue(aggregate.inputTokens) ?? 0;
-    const cacheReadTokens = nonNegativeIntegerValue(aggregate.cacheReadTokens) ?? 0;
-    const cacheWriteTokens = nonNegativeIntegerValue(aggregate.cacheWriteTokens) ?? 0;
-    const latestHitRate = numberValue(aggregate.latestHitRate);
-    const hitRate = numberValue(aggregate.hitRate);
-    const hitRateRequestCount = nonNegativeIntegerValue(aggregate.hitRateRequestCount);
-    const totalInputTokens = nonNegativeIntegerValue(aggregate.totalInputTokens);
-    const totalCacheReadTokens = nonNegativeIntegerValue(aggregate.totalCacheReadTokens);
-    const totalCacheWriteTokens = nonNegativeIntegerValue(aggregate.totalCacheWriteTokens);
-    return {
-      inputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      ...(latestHitRate !== undefined ? { latestHitRate: Math.max(0, latestHitRate) } : {}),
-      ...(hitRateRequestCount !== undefined ? { hitRateRequestCount } : {}),
-      ...(totalInputTokens !== undefined ? { totalInputTokens } : {}),
-      ...(totalCacheReadTokens !== undefined ? { totalCacheReadTokens } : {}),
-      ...(totalCacheWriteTokens !== undefined ? { totalCacheWriteTokens } : {}),
-      hitRate: hitRate !== undefined ? Math.max(0, hitRate) : null,
-    };
-  }
-
-  const hasCacheRead = "cachedReadTokens" in usage || "cacheReadTokens" in usage;
-  const hasCacheWrite = "cachedWriteTokens" in usage || "cacheWriteTokens" in usage;
-  const hasHitRate = "cacheHitRate" in usage || "hitRate" in usage;
-  if (!hasCacheRead && !hasCacheWrite && !hasHitRate) {
-    return undefined;
-  }
-  const inputTokens = nonNegativeIntegerValue(usage.inputTokens ?? usage.input) ?? 0;
-  const cacheReadTokens =
-    nonNegativeIntegerValue(usage.cachedReadTokens ?? usage.cacheReadTokens) ?? 0;
-  const cacheWriteTokens =
-    nonNegativeIntegerValue(usage.cachedWriteTokens ?? usage.cacheWriteTokens) ?? 0;
-  const explicitHitRate = numberValue(usage.cacheHitRate ?? usage.hitRate);
-  return {
-    inputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    latestHitRate:
-      explicitHitRate !== undefined
-        ? Math.max(0, explicitHitRate)
-        : inputTokens > 0
-          ? cacheReadTokens / inputTokens
-          : null,
-    // UI 展示的是 agent/app 协议返回的命中率；provider 没直接给时，
-    // 在 adapter 侧按 provider usage 归一化一次，避免各 UI 入口重复理解 token 字段。
-    hitRate:
-      explicitHitRate !== undefined
-        ? Math.max(0, explicitHitRate)
-        : inputTokens > 0
-          ? cacheReadTokens / inputTokens
-          : null,
-  };
-}
-
-function usageFromPayload(value: unknown): ZCodeUsage | undefined {
-  const usage = asRecord(value);
-  if (Object.keys(usage).length === 0) {
-    return undefined;
-  }
-  const inputTokens = numberValue(usage.inputTokens ?? usage.input) ?? 0;
-  const outputTokens = numberValue(usage.outputTokens ?? usage.output) ?? 0;
-  const reasoningTokens = numberValue(usage.reasoningTokens ?? usage.reasoning);
-  const cachedInputTokens = numberValue(usage.cachedReadTokens ?? usage.cacheReadTokens);
-  const cachedWriteInputTokens = numberValue(usage.cachedWriteTokens ?? usage.cacheWriteTokens);
-  const inputSideTokens =
-    inputTokens > 0 ? inputTokens : (cachedInputTokens ?? 0) + (cachedWriteInputTokens ?? 0);
-  const totalTokens =
-    numberValue(usage.totalTokens ?? usage.total) ?? inputSideTokens + outputTokens;
-  return {
-    inputTokens,
-    outputTokens,
-    totalTokens,
-    reasoningTokens,
-    cachedInputTokens,
-    cachedWriteInputTokens,
-  };
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function isAskUserQuestionToolName(value: string | undefined): boolean {
-  return value === ASK_USER_QUESTION_TOOL_NAME;
-}
-
-function isExitPlanModeToolName(value: string | undefined): boolean {
-  return value === EXIT_PLAN_MODE_TOOL_NAME;
-}
-
-function isUserInputBackedPermissionToolName(value: string | undefined): boolean {
-  return isAskUserQuestionToolName(value) || isExitPlanModeToolName(value);
-}
-
-function numberValue(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function nonNegativeIntegerValue(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
-}
-
-function positiveIntegerValue(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
-}
-
-function booleanValue(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined;
-}
-
-function timelineStatusValue(value: unknown): ZCodeTimelineStatus | undefined {
-  return value === "started" ||
-    value === "retrying" ||
-    value === "skipped" ||
-    value === "completed" ||
-    value === "failed" ||
-    value === "interrupted"
-    ? value
-    : undefined;
-}
-
-function timelineTriggerValue(value: unknown): ZCodeTimelineTrigger | undefined {
-  return value === "manual" ||
-    value === "auto" ||
-    value === "reactive" ||
-    value === "partial" ||
-    value === "session_memory"
-    ? value
-    : undefined;
 }
 
 function stringArray(value: unknown): string[] {

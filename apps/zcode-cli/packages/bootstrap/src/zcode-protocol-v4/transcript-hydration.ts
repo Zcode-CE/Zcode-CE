@@ -743,9 +743,12 @@ function synthesizeToolPart(
     return { resultType: "success", toolCallCount: 0 };
   }
   const toolCallId = part.callID;
-  const persistedMetadata = parseCompletedToolPartMetadata(
-    "metadata" in part.state ? part.state.metadata : part.metadata,
-  );
+  const toolCallCount = part.providerExecuted ? 0 : 1;
+  const persistedMetadata = part.providerExecuted
+    ? undefined
+    : parseCompletedToolPartMetadata(
+        "metadata" in part.state ? part.state.metadata : part.metadata,
+      );
   push(
     SessionEventType.ToolCallScheduled,
     {
@@ -754,16 +757,16 @@ function synthesizeToolPart(
       toolName: part.tool,
       input: part.state.input,
       ...(persistedMetadata?.display ? { display: persistedMetadata.display } : {}),
-      schedule: stableToolSchedule(toolCallId),
+      ...(part.providerExecuted ? { providerExecuted: true } : {}),
+      schedule: part.providerExecuted
+        ? { executionOrder: [], parallelGroups: [] }
+        : stableToolSchedule(toolCallId),
     },
     turnId,
   );
 
-  const started =
-    part.state.status === "running" ||
-    part.state.status === "completed" ||
-    part.state.status === "error";
-  if (started) {
+  // 服务端调用没有本地执行阶段；按名称补 Agent 生命周期会在冷恢复时凭空生成子会话。
+  if (!part.providerExecuted && part.state.status !== "pending") {
     push(
       SessionEventType.ToolCallStarted,
       {
@@ -778,11 +781,10 @@ function synthesizeToolPart(
       },
       turnId,
     );
-  }
-
-  const subagentInfo = subagentInfoFromToolPart(part);
-  if (subagentInfo && started) {
-    synthesizeSubagentLifecycle(subagentInfo, subagentStatusFromToolPart(part), push, turnId);
+    const subagentInfo = subagentInfoFromToolPart(part);
+    if (subagentInfo) {
+      synthesizeSubagentLifecycle(subagentInfo, subagentStatusFromToolPart(part), push, turnId);
+    }
   }
 
   if (part.state.status === "completed") {
@@ -799,7 +801,7 @@ function synthesizeToolPart(
       },
       turnId,
     );
-    return { resultType: "success", toolCallCount: 1 };
+    return { resultType: "success", toolCallCount };
   }
 
   if (part.state.status === "error") {
@@ -819,12 +821,12 @@ function synthesizeToolPart(
       },
       turnId,
     );
-    return { resultType: "success", toolCallCount: 1 };
+    return { resultType: "success", toolCallCount };
   }
 
   // CLI 重启后无法证明历史 pending/running 工具仍在运行，不能把
   // active work / stop 按钮复活；让 TurnComplete(cancelled) 统一收口成只读历史。
-  return { resultType: "cancelled", toolCallCount: 1 };
+  return { resultType: "cancelled", toolCallCount };
 }
 
 function synthesizeCompactPart(

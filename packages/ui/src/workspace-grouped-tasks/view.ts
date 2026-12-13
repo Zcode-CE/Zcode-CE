@@ -508,7 +508,11 @@ function moveTaskByMenu(
 ): ZCodeGroupedTaskView {
   const targetTaskKey = taskKey(targetTask);
   const currentGroupId = getTaskGroupIdInView(view, targetTaskKey);
-  if (currentGroupId === targetGroupId) {
+  // 菜单打开后另一个窗口可能已取消目标组；不能先移除任务再发现没有落点。
+  if (
+    currentGroupId === targetGroupId ||
+    (targetGroupId && findGroupIndex(view, targetGroupId) < 0)
+  ) {
     return view;
   }
 

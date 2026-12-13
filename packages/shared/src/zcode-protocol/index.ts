@@ -1,6 +1,4 @@
 import { zcodeProtocolTraceSchema } from "./trace.js";
-// Bot 反向回复的名字解析/待澄清结果与 App、CLI 使用同一严格 schema。
-export { channelReplyRequestSchema, channelReplyResultSchema } from "../channel-mention.js";
 export { zcodeProtocolTraceSchema, type ZCodeProtocolTrace } from "./trace.js";
 import {
   MCP_APPS_APP_TOOLS_MAX_PER_INSTANCE,
@@ -1447,7 +1445,10 @@ export const zcodeSessionTitleUpdatedEventPayloadSchema = z
   .strict();
 export const zcodeTurnStartedEventPayloadSchema = z
   .object({
+    // Runtime 用 timeOrigin + now() 记录，包含小数毫秒；丢失开始事件将无法区分同任务的不同输入。
+    executionStartedAt: z.number().nonnegative().optional(),
     turnNumber: z.number().int().nonnegative(),
+    epilogueStart: z.number().int().nonnegative().optional(),
     input: z.string(),
     inputId: nonEmptyString.optional(),
     queryId: nonEmptyString.optional(),
@@ -1483,6 +1484,17 @@ export const zcodeTurnSteerQueuedEventPayloadSchema = z
     inputSize: z.number().int().nonnegative(),
     commandKind: zcodeTurnSteerCommandKindSchema.optional(),
     source: zcodeTurnSteerSourceSchema.optional(),
+    inputPresentation: z
+      .enum([
+        "user_steer",
+        "coordinator_steer",
+        "coordinator_input",
+        "subagent_reply_steer",
+        "subagent_reply",
+        "task_notification_steer",
+        "task_notification",
+      ])
+      .optional(),
     toolDisallowlist: z.array(nonEmptyString).optional(),
     delivery: zcodeTurnSteerDeliverySchema.optional(),
     targetTurnId: nonEmptyString,
@@ -1514,6 +1526,7 @@ export const zcodeTurnSteerDrainedEventPayloadSchema = z
   .strict();
 export const zcodeTurnCompletedEventPayloadSchema = z
   .object({
+    executionKind: z.enum(["agent", "controlOnly"]).optional(),
     response: z.string(),
     tokenCount: z.number().int().nonnegative(),
     usage: z.unknown().optional(),
@@ -1542,6 +1555,8 @@ export const zcodeTurnCompletedEventPayloadSchema = z
       "error_max_tool_calls",
     ]),
     backgroundSubagentResultConsumed: z.boolean().optional(),
+    workflowResultConsumed: z.boolean().optional(),
+    preserveQueueAutoDrainOnCancel: z.boolean().optional(),
   })
   .strict();
 export const zcodeTurnFailedEventPayloadSchema = z
@@ -1550,6 +1565,7 @@ export const zcodeTurnFailedEventPayloadSchema = z
     turnPhase: z.string(),
     inputId: nonEmptyString.optional(),
     backgroundSubagentResultConsumed: z.boolean().optional(),
+    workflowResultConsumed: z.boolean().optional(),
   })
   .strict();
 export const zcodeMessageUpsertedEventPayloadSchema = z
@@ -1609,6 +1625,7 @@ export const zcodeToolUpdatedEventPayloadSchema = z.discriminatedUnion("kind", [
       kind: z.literal("scheduled"),
       // 修复：CLI 调度事件已携带所属消息 ID；漏声明会让严格校验丢弃整条事件。
       assistantMessageId: nonEmptyString.optional(),
+      providerExecuted: z.boolean().optional(),
       toolName: nonEmptyString,
       input: z.unknown().optional(),
       inputByteLength: z.number().int().nonnegative().optional(),
@@ -2290,6 +2307,7 @@ export type ZCodeSessionSetModeParams = z.infer<typeof zcodeSessionSetModeParams
 export const zcodeSessionCloseParamsSchema = z
   .object({
     sessionId: nonEmptyString,
+    workspace: zcodeWorkspaceRefSchema.optional(),
     expectedPersistence: zcodeSessionPersistenceSchema.optional(),
   })
   .strict();
@@ -4120,7 +4138,6 @@ export const zcodeProtocolMethods = {
   pluginsValidate: "plugins/validate",
   pluginsDescribe: "plugins/describe",
   automationCreate: "automation/create",
-  channelReply: "bot/channel/reply",
   automationUpdate: "automation/update",
   automationCheckTaskBinding: "automation/checkTaskBinding",
   automationList: "automation/list",

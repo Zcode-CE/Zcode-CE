@@ -1,19 +1,11 @@
 #!/usr/bin/env node
-/* eslint-disable max-lines */
 /**
  * 端到端验收：把「装配好的发布根」当成远程资源 CDN，跑完整 connectRemote。
  *
  * 链路（与真实 SSH 远程工作区同一套代码，只是把 ssh2 传输换成同机的 POSIX 假后端）：
  *   读 <root>/<版本>/manifest-<平台>.json  → 按组件下载 + sha256 校验 → 上传"远端" →
- *   在"远端"起 zcode-server → 握手 → 建立 RPC 通道。
- *
- * 为什么要固化成脚本（而不是一次性探针）：
- *   1. 之前的一次性探针跑完不退出（残留句柄/子进程），超时被杀 ⇒ 这里显式收尾并 process.exit；
- *   2. "远端" HOME 重定向到临时目录，绝不碰真实 ~/.zcode；
- *   3. 退出码语义明确：0 = 全链路通过。
- *   4. 收尾必须"先等远端进程真的退出、再删临时目录"：远端 server 进程活着时仍在写它的 HOME
- *      （sqlite WAL、日志），与 rmSync 抢同一个目录会返回 ENOTEMPTY，把 PASS 判成 FAIL
- *      （CI run 36142453581 的实际现象）。
+ *   在临时 HOME 启动 zcode-server → 分别验证就绪即关、首帧文件读取和 ACK 紧跟 EOF。
+ *   每个进程都必须正常退出后才能删除 HOME，否则残留的 SQLite 与日志写入会干扰清理。
  *
  * 用法：
  *   node scripts/assemble-remote-assets.mjs            # 先装配
@@ -25,15 +17,17 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import {
   appendFileSync,
+  createReadStream,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
 } from "node:fs";
-import { createReadStream } from "node:fs";
-import { mkdtempSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { setTimeout as deadline } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -115,6 +109,8 @@ class LocalPosixBackend {
   }
 
   async exec(command) {
+    const { createCloseEventController } =
+      await import("../packages/server/src/remote/closeEvent.js");
     appendFileSync(logPath, `[fake-remote] exec ${command.replace(/\n/gu, " | ")}\n`);
     const child = spawn("/bin/sh", ["-c", command], {
       env: { ...process.env, HOME: remoteHome },
@@ -125,21 +121,10 @@ class LocalPosixBackend {
     });
     this.#children.add(child);
     child.on("exit", () => this.#children.delete(child));
-    const listeners = [];
-    let fired = false;
-    const onClose = (fn) => {
-      listeners.push(fn);
-      return { dispose: () => listeners.splice(listeners.indexOf(fn), 1) };
-    };
-    // 回调可能顺手 dispose 自己；先在快照上迭代，避免边遍历边改数组。
-    const fire = (code) => {
-      if (fired) return;
-      fired = true;
-      for (const fn of listeners.slice()) fn(code);
-    };
-    child.on("exit", (code) => fire(code ?? 0));
-    child.on("error", () => fire(1));
-    return { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, onClose };
+    const close = createCloseEventController();
+    child.on("exit", (code) => close.fire(code ?? 1));
+    child.on("error", () => close.fire(1));
+    return { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, onClose: close.event };
   }
 
   async exists(remotePath) {
@@ -157,17 +142,7 @@ class LocalPosixBackend {
 
   dispose() {}
 
-  /**
-   * 收尾：先 SIGTERM 整个进程组，**等它们真的退出**，超时才 SIGKILL。
-   *
-   * 为什么必须等（而不是发完信号就走）：CI run 36142453581 的现象是「RESULT: PASS 之后清理
-   * 临时目录报 ENOTEMPTY」。根因是远端 server 进程没干净退出（日志里的
-   * "remote stdio close timed out after 5000ms"），仍在写自己的 HOME，而调用方紧接着
-   * rmSync 同一个目录 —— 目录在遍历中被写入就返回 ENOTEMPTY，于是「验证通过」被清理步骤判成失败。
-   * 等待是消除竞态的**唯一**正确做法：重试只能缩小窗口，等待才能关掉窗口。
-   *
-   * 为什么杀进程组：见 exec() 里 detached 的说明。
-   */
+  // 失败清理也要等进程组退出，防止后台写入与删除临时 HOME 竞态。
   async shutdown({ graceMs = 5_000 } = {}) {
     const children = [...this.#children];
     if (children.length === 0) {
@@ -290,9 +265,9 @@ async function main() {
   }
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   if (manifest.appVersion !== manifestVersion) {
-    // 客户端 remoteAssetCache.ts:1264 会拒绝 appVersion 不一致的 manifest；这里提前给出可读原因。
+    // 与客户端 parseRemoteAssetManifestFromResponse 的版本检查一致。
     throw new Error(
-      `manifest.appVersion(${manifest.appVersion}) 与待验收版本(${manifestVersion}) 不一致；客户端会直接拒绝（remoteAssetCache.ts:1264）`,
+      `manifest.appVersion(${manifest.appVersion}) 与待验收版本(${manifestVersion}) 不一致，客户端将拒绝此清单`,
     );
   }
   // 客户端版本必须等于 manifest.appVersion，否则拿不到资源：这是硬约束，不是我们的测试技巧。
@@ -305,27 +280,67 @@ async function main() {
 
   // 用相对路径而不是裸名 @zcode/server：scripts/ 不是 workspace 包，裸名解析不到 workspace 链接；
   // 而 packages/server/src 内部的 @zcode/server/remote/*.js 自引用由它自己的 package.json exports 解析。
-  const { connectRemote } = await import("../packages/server/src/remote/connect.js");
+  const { connectRemote, buildRemoteServerCommand } =
+    await import("../packages/server/src/remote/connect.js");
+  const { performHandshake } = await import("../packages/server/src/remote/handshake.js");
   const backend = new LocalPosixBackend();
-  let exitCode = 1;
   try {
-    const connection = await connectRemote(backend, {
-      remoteCdnBaseUrl: baseUrl,
-      remoteCacheDir: join(tempDir, "cache"),
-      deployLockMode: "caller-serialized",
-      appVersion: manifestVersion,
-      handshakeTimeout: 30_000,
-      signal: AbortSignal.timeout(300_000),
-    });
-    await connection.disposeAndWait({ timeoutMs: 5_000 });
-    exitCode = 0;
+    const path = join(remoteHome, "首帧.bin");
+    const payload = Buffer.from([0, 0xff, 0x0a, 0x80]);
+    await writeFile(path, payload);
+    for (const readFile of [false, true]) {
+      let exitCode;
+      const connection = await connectRemote(backend, {
+        remoteCdnBaseUrl: baseUrl,
+        remoteCacheDir: join(tempDir, "cache"),
+        deployLockMode: "caller-serialized",
+        appVersion: manifestVersion,
+        handshakeTimeout: 30_000,
+        signal: AbortSignal.timeout(300_000),
+        skipDeploy: readFile,
+        onDidRemoteClose: ({ code }) => {
+          exitCode = code;
+        },
+      });
+      try {
+        if (readFile) {
+          const received = await Promise.race([
+            connection.services.fileService.readFileRange({
+              path,
+              offset: 0,
+              length: payload.length,
+            }),
+            deadline(10_000, undefined, { ref: false }),
+          ]);
+          if (!received) throw new Error("首条 RPC 未返回");
+          if (!payload.equals(received)) throw new Error("首条 RPC 文件内容不一致");
+        }
+      } finally {
+        await connection.disposeAndWait();
+      }
+      const scenario = readFile ? "首帧读取" : "连接后立即关闭";
+      if (exitCode !== 0) throw new Error(`${scenario}：退出码 ${exitCode ?? "未收到退出通知"}`);
+      console.log(`${scenario}：退出码 0`);
+    }
+    // 绕过客户端的 RPC 就绪等待，独立检验服务端能否处理初始化期间的 EOF。
+    const stream = await backend.exec(
+      buildRemoteServerCommand({ appVersion: manifestVersion }, undefined),
+    );
+    const { promise: closed, resolve: onExit } = Promise.withResolvers();
+    stream.onClose(onExit);
+    stream.stderr.resume();
+    await performHandshake(stream, "early-eof", 30_000);
+    stream.stdin.end();
+    stream.stdout.resume();
+    const code = await Promise.race([closed, deadline(5_000, undefined, { ref: false })]);
+    if (code !== 0) throw new Error(`ACK 后立即 EOF：退出码 ${code ?? "未收到退出通知"}`);
+    console.log("ACK 后立即 EOF：退出码 0");
+    return 0;
   } finally {
-    // 顺序即修复：先等远端进程真的退出，再交给外层的临时目录清理 —— 反过来就是 ENOTEMPTY 竞态。
     await backend.shutdown();
     backend.dispose();
     server.close();
   }
-  return exitCode;
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));

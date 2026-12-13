@@ -1,20 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { classifyDatabaseStartupError, type DatabaseMigrationFacts } from "@zcode/shared";
+import { TaskIndexRepo } from "../src/session/taskIndexRepo.js";
+import { AutomationRepo } from "../src/session/automationRepo.js";
+import { OffPeakTaskRepo } from "../src/session/offPeakTaskRepo.js";
 import { runTasksDatabaseMigrations } from "../src/session/tasksDatabase/migrations.js";
 import { prepareTasksIndexStorage } from "../src/session/tasksDatabase/startup.js";
 
-/**
- * 任务索引的 schema_too_new 守卫。
- *
- * 为什么必须单独钉住：官方任务索引会追加 0006/0007（本版只知道到 0005），CE 从官方切回时
- * 若静默在官方库上写，任务树两边可见集合漂移，且官方 task_purge 触发器的 ABORT 无 UX。
- * 守卫的判据与会话库同源（`@zcode/shared` 的 assertSchemaNotTooNew），但两条链各自有自己的
- * 账本表名与事务位置，漏接一条就等于没守。
- */
+/** 任务索引和会话库使用不同账本，启动前分别拒绝无法识别的高版本。 */
 
 function tempDatabasePath(): { root: string; dbPath: string } {
   const root = mkdtempSync(join(tmpdir(), "zcode-tasks-schema-"));
@@ -104,21 +101,136 @@ test("⑤b 任务索引账本里是 ≤ 本版最大 id 的未知别名 ⇒ 放�
   }
 });
 
-test("⑤c 真实入口 prepareTasksIndexStorage 也把 schema_too_new 交给上游（Host 才能分类）", async () => {
-  const { root, dbPath } = tempDatabasePath();
-  try {
-    await prepareTasksIndexStorage(dbPath, () => {});
-    insertLedgerRow(dbPath, "0006_task_groups");
+for (const kind of ["schema_too_new", "checksum_mismatch", "corrupt"] as const) {
+  test(`任务索引启动预检失败 ${kind} 不先改写 DELETE 模式的库头`, async (t) => {
+    const { root, dbPath } = tempDatabasePath();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    migrate(dbPath);
+    if (kind === "schema_too_new") {
+      insertLedgerRow(dbPath, "0006_task_groups");
+    } else if (kind === "checksum_mismatch") {
+      withDatabase(dbPath, (db) => db.exec("update tasks_schema_migration set checksum='invalid'"));
+    } else {
+      // 保留合法库头，只破坏账本的 B 树页；若先切 WAL，SQLite 能改写库头才报错。
+      const offset = withDatabase(dbPath, (db) => {
+        // 空主键索引可以独立回答所有按 ID 查询，损坏的表页却会在第一次 INSERT 时出错。
+        db.exec("delete from tasks_schema_migration");
+        const page = db
+          .prepare("select rootpage from sqlite_master where name='tasks_schema_migration'")
+          .get();
+        const pageSize = db.prepare("pragma page_size").get()?.page_size;
+        return (Number(page?.rootpage) - 1) * Number(pageSize);
+      });
+      const bytes = readFileSync(dbPath);
+      bytes.writeUInt8(0, offset);
+      writeFileSync(dbPath, bytes);
+    }
+    const before = readFileSync(dbPath);
     await assert.rejects(
       () => prepareTasksIndexStorage(dbPath, () => {}),
       (error: unknown) => {
-        const migrationError = error as { kind?: string; migrationId?: string };
-        assert.equal(migrationError.kind, "schema_too_new");
-        assert.equal(migrationError.migrationId, "0006_task_groups");
+        assert.equal(classifyDatabaseStartupError(error), kind);
+        if (kind === "schema_too_new") {
+          assert.ok(error instanceof Error && "migrationId" in error);
+          assert.equal(error.migrationId, "0006_task_groups");
+        }
         return true;
       },
     );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+    assert.deepEqual(readFileSync(dbPath), before);
+  });
+}
+
+test("预检后另一写入方升级任务索引，锁内仍拒绝未知版本", async (t) => {
+  const { root, dbPath } = tempDatabasePath();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  await prepareTasksIndexStorage(dbPath, () => {});
+  await assert.rejects(
+    () =>
+      prepareTasksIndexStorage(dbPath, (phase, migration) => {
+        if (phase === "checking" && migration) insertLedgerRow(dbPath, "0006_task_groups");
+      }),
+    { kind: "schema_too_new", migrationId: "0006_task_groups" },
+  );
 });
+
+test("预检失败后回滚和关闭也失败，仍返回账本版本错误", async (t) => {
+  const { root, dbPath } = tempDatabasePath();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  migrate(dbPath);
+  insertLedgerRow(dbPath, "0006_task_groups");
+  const { exec, close } = DatabaseSync.prototype;
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    exec.call(this, sql);
+    if (sql === "ROLLBACK") throw new Error("rollback failed");
+  });
+  t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+    close.call(this);
+    throw new Error("close failed");
+  });
+  await assert.rejects(
+    prepareTasksIndexStorage(dbPath, () => {}),
+    {
+      kind: "schema_too_new",
+      migrationId: "0006_task_groups",
+    },
+  );
+});
+
+test("迁移提交后连接关闭失败，保留提交计数且不报告就绪", async (t) => {
+  const { root, dbPath } = tempDatabasePath();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const phases: string[] = [];
+  const close = DatabaseSync.prototype.close;
+  const error = new Error("close failed");
+  await assert.rejects(
+    prepareTasksIndexStorage(dbPath, (phase) => {
+      phases.push(phase);
+      if (phase === "maintaining") {
+        t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+          close.call(this);
+          throw error;
+        });
+      }
+    }),
+    (cause: unknown) => cause === error,
+  );
+  assert.ok("startupMigration" in error);
+  const facts = error.startupMigration as DatabaseMigrationFacts;
+  assert.ok(facts.executedCount > 0);
+  assert.equal(facts.committedCount, facts.executedCount);
+  assert.equal(phases.includes("ready"), false);
+});
+
+for (const failMaintenance of [true, false]) {
+  test(
+    failMaintenance
+      ? "维护抛出空值时关闭失败不能覆盖首因"
+      : "首个维护连接关闭失败仍释放其余连接且不就绪",
+    async (t) => {
+      const { root, dbPath } = tempDatabasePath();
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const phases: string[] = [];
+      if (failMaintenance) {
+        t.mock.method(OffPeakTaskRepo.prototype, "ensureReady", async () => {
+          throw null;
+        });
+      }
+      const close = TaskIndexRepo.prototype.close;
+      const error = new Error("close failed");
+      t.mock.method(TaskIndexRepo.prototype, "close", function (this: TaskIndexRepo) {
+        close.call(this);
+        throw error;
+      });
+      const automation = t.mock.method(AutomationRepo.prototype, "close");
+      const offPeak = t.mock.method(OffPeakTaskRepo.prototype, "close");
+      await assert.rejects(
+        prepareTasksIndexStorage(dbPath, (phase) => phases.push(phase)),
+        (cause: unknown) => cause === (failMaintenance ? null : error),
+      );
+      assert.equal(automation.mock.callCount(), 1);
+      assert.equal(offPeak.mock.callCount(), 1);
+      assert.equal(phases.includes("ready"), false);
+    },
+  );
+}

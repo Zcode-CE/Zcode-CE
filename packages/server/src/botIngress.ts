@@ -49,7 +49,7 @@ import { resolveClientAddress, type AuthThrottle, type TrustedProxyRange } from 
 /**
  * /bot/** 的请求体上限（spec §7.1）。
  *
- * 取值依据：入站附件有一条 dataBase64 通道走请求体（botsService 的 resolveAttachmentBytes），
+ * 入站附件的 dataBase64 通道走请求体（inboundAttachments 的 resolveAttachmentBytes），
  * 而附件上限是 4 个 × 5 MiB ⇒ base64 膨胀后合法最大值 = 26.67 MB。
  * 取 32 MiB 覆盖合法值并留余量；32 * 1024 * 1024 也是仓库既有的常量口径
  * （packages/shared/src/zcode-protocol-v4/core.ts 等 5 处）。

@@ -136,7 +136,8 @@ export function createSystemCredentialCipher(
   const allowKeyCreation = options.allowKeyCreation ?? true;
   const filePath = resolve(options.filePath);
   const store = options.keyStore ?? systemKeyStore(filePath);
-  const cache = keyCacheFor(options.keyStore);
+  const verifyCopy = options.verifyCopy === true;
+  let verificationKey: Promise<KeyMaterial> | undefined;
   let explicitSecret: Promise<string | undefined> | undefined;
   const getExplicitSecret = (): Promise<string | undefined> => {
     explicitSecret ??= resolveExplicitSecret(env);
@@ -146,7 +147,7 @@ export function createSystemCredentialCipher(
   /**
    * 系统库不可用时的判定；这里是不变式 I1/I2 的落点：
    * - 不允许创建（无头/Server）⇒ 原样报错，不生成替代密钥
-   * - 目录里已有 v2 密文 ⇒ 报错且不清库（P2 才做自动重置）
+   * - 目录里已有 v2 密文 ⇒ 报错且不清库，只能离线确认后处置。
    * - 否则目录没有任何数据依赖系统密钥，只删来源标记后改用私有文件（D1'：只解除绑定、
    *   不清库）。把 P1 已知的「钥匙串坏掉就卡死」降级为「重新登录一次」。
    */
@@ -164,8 +165,8 @@ export function createSystemCredentialCipher(
     return { key: digest(secret), source: "env", legacySecret: secret };
   };
 
-  /** 调用方须持密钥锁。顺序：显式配置 > 私有文件 > 系统库；已绑定 os 的目录只走系统库。 */
-  const resolveKeyLocked = async (create: boolean): Promise<KeyMaterial> => {
+  /** 常规加载须持密钥锁；迁移期间两端已停写，只读检查不在源目录创建锁或来源标记。 */
+  const resolveStoredKey = async (create: boolean): Promise<KeyMaterial> => {
     const sourceState = await readCredentialSource(filePath);
     if (sourceState.kind === "invalid") throw unavailable("source");
     const values = recordValues(await readOptionalBytes(filePath));
@@ -188,7 +189,7 @@ export function createSystemCredentialCipher(
       const key = Buffer.from(lookup.encoded, "base64url");
       if (key.length !== KEY_BYTES) throw unavailable("invalid");
       // 系统库成功初始化时在同一把密钥锁内原子固定来源；标记只写一次，之后不再切换。
-      if (!pinnedOs) await writeOsSourceMarkerLocked(filePath);
+      if (!pinnedOs && !verifyCopy) await writeOsSourceMarkerLocked(filePath);
       return { key, source: "os" };
     }
     if (lookup.kind === "missing") throw unavailable("missing");
@@ -201,12 +202,15 @@ export function createSystemCredentialCipher(
   const loadKey = async (create: boolean): Promise<KeyMaterial> => {
     const secret = await getExplicitSecret();
     if (secret) return { key: digest(secret), source: "env", legacySecret: secret };
+    // 切换后要由新进程重新取钥，缓存命中无法证明条目仍在；失败也不能污染下一次切换。
+    if (verifyCopy) return (verificationKey ??= resolveStoredKey(false));
+    const cache = keyCacheFor(options.keyStore);
     const cached = cache.get(filePath);
     if (cached) return cached;
     let lockAcquired = false;
     const pending = withFileLock(credentialKeyLockPath(filePath), async () => {
       lockAcquired = true;
-      return await resolveKeyLocked(create);
+      return await resolveStoredKey(create);
     });
     cache.set(filePath, pending);
     // 未取得锁就没有访问系统库，不能缓存：另一进程持锁等待系统授权超过锁等待上限时，
@@ -227,6 +231,14 @@ export function createSystemCredentialCipher(
     async shareKeyWithCopiedCredentials(targetFilePath, targetKeyStore): Promise<void> {
       const target = resolve(targetFilePath);
       if (target === filePath) return;
+      if (verifyCopy) {
+        // 即使当前没有密文，漏复制或混入另一份私有密钥也会改变后续凭据的密钥来源。
+        const [original, copied] = await Promise.all([
+          readPrivateSecretFile(privateSecretPath(filePath)),
+          readPrivateSecretFile(privateSecretPath(target)),
+        ]);
+        if (original !== copied) throw unavailable("invalid");
+      }
       const [sourcePrints, targetPrints, sourcePinned, targetPinned] = await Promise.all([
         readOsKeyFingerprints(filePath),
         readOsKeyFingerprints(target),
@@ -252,17 +264,20 @@ export function createSystemCredentialCipher(
         return;
       }
       const destinationStore = targetKeyStore ?? systemKeyStore(target);
-      // 已受影响的根（切换后缺自己的条目）按恢复流程切回原路径时，本目录可能没有密钥；
-      // 切换只需保证目标条目能解开目标密文，所以指纹已匹配时直接成功，不加载本目录密钥。
-      const registered = await destinationStore.get().catch((cause: unknown) => {
-        throw unavailable("read", cause);
-      });
-      const registeredFingerprint = registered === null ? null : encodedKeyFingerprint(registered);
-      if (
-        registeredFingerprint !== null &&
-        (requiredFingerprint === null || registeredFingerprint === requiredFingerprint)
-      ) {
-        return;
+      if (!verifyCopy) {
+        // 恢复切回原路径时本目录可能已失钥，可以只验证目标条目。迁移不能走此捷径：
+        // 即使只剩 os 标记，也要在目标锁内核对是否为同一把密钥。
+        const registered = await destinationStore.get().catch((cause: unknown) => {
+          throw unavailable("read", cause);
+        });
+        const registeredFingerprint =
+          registered === null ? null : encodedKeyFingerprint(registered);
+        if (
+          registeredFingerprint !== null &&
+          (requiredFingerprint === null || registeredFingerprint === requiredFingerprint)
+        ) {
+          return;
+        }
       }
       const { key, source } = await loadKey(false);
       if (
@@ -278,7 +293,7 @@ export function createSystemCredentialCipher(
           const existing = await destinationStore.get();
           if (existing === encoded) return;
           // 目标路径已有另一把密钥时可能仍有数据依赖它，不能覆盖；明确失败让调用方中止切换。
-          if (existing !== null) throw unavailable("create");
+          if (existing !== null) throw unavailable(verifyCopy ? "invalid" : "create");
           await destinationStore.set(encoded);
           if ((await destinationStore.get()) !== encoded) throw unavailable("verify");
         } catch (error) {

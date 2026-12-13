@@ -3,7 +3,6 @@ import { createNodeContextSourceAdapter } from "@zcode/adapters/context";
 import { createNodeExecutionAdapter } from "@zcode/adapters/exec";
 import { createNodeFileSystemAdapter } from "@zcode/adapters/fs";
 import { createNodeWebFetchHttpClientAdapter } from "@zcode/adapters/http";
-import { createNodeSkillAdapter } from "@zcode/adapters/skills";
 import type { ConfigResult } from "@zcode/adapters/config";
 import {
   AgentRuntime,
@@ -31,7 +30,6 @@ import {
   type WorkflowEscalatePort,
   type WorkflowSubmitPort,
 } from "@zcode/contracts";
-import { collectDisabledPaths } from "../skill-command-overrides.js";
 import { parseProviderQualifiedModelSelection } from "./provider-registry-selection.js";
 import type { ZCodeAppOptions } from "./types.js";
 
@@ -39,6 +37,7 @@ export interface ScriptWorkflowAgentRuntimeDeps {
   /** 同 workflow-facade：Owner 已删除，缺席时由 core 的 NOOP 兜底，不再强制注入。 */
   agentTelemetry?: AgentExecutionTelemetryPort;
   appOptions: ZCodeAppOptions;
+  skillPort: AgentRuntimeDeps["skillPort"];
   appVersion: string;
   artifactStore?: ToolArtifactStorePort;
   configResult: ConfigResult;
@@ -143,9 +142,7 @@ export function createScriptWorkflowAgentRuntime(input: {
       ...(input.workflowSubmitPort && input.workflowSubmitSchema
         ? { workflowSubmitSchema: input.workflowSubmitSchema }
         : {}),
-      ...(input.workflowEscalatePort
-        ? { workflowEscalatePort: input.workflowEscalatePort }
-        : {}),
+      ...(input.workflowEscalatePort ? { workflowEscalatePort: input.workflowEscalatePort } : {}),
       ...(input.modelRequestAdmission
         ? { modelRequestAdmission: input.modelRequestAdmission }
         : {}),
@@ -228,15 +225,7 @@ function createRuntimeDeps(
     ...deps.runtime.createChildClientPorts(clientPortsContext),
     permissionService: deps.permissionService,
     sessionStore: deps.sessionStore,
-    skillPort:
-      deps.configResult.config.features.skill && deps.configResult.config.skills.enabled
-        ? (deps.appOptions.skillPort ??
-          createNodeSkillAdapter({
-            extraRoots: deps.configResult.config.skills.roots,
-            // 脚本 workflow child runtime 不能绕过用户禁用的 SKILL.md 路径。
-            disabledPaths: collectDisabledPaths(deps.configResult.config.skillOverrides),
-          }))
-        : undefined,
+    skillPort: deps.skillPort,
     traceContext,
   };
 }

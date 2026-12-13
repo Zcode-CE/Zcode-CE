@@ -13,6 +13,8 @@
  * （packages/desktop/src/main/exportLogs.ts）。
  */
 
+import { isFeedbackIdentityKey, redactFeedbackIdentifiers } from "./feedbackPrivacy.js";
+
 const REDACTED_PLACEHOLDER = "***REDACTED***";
 // 已脱敏过的键名：敏感父字段下的键会被整体替换，重跑时必须原样保留，
 // 否则每导出一次就多一层序号，脱敏不幂等。
@@ -41,24 +43,8 @@ const REDACTED_PRIVATE_KEY_LINE = `${REDACTED_PLACEHOLDER} private key block`;
 // 敏感键名“族”：只要键名里包含这些子串就视为敏感（兜底通配），
 // 从而覆盖自定义命名（如 db_password、my_secret、x-conn-string 等）而不必逐个精确列举。
 // 注意：`token` / `auth` 等是宽松子串，配合下方白名单排除误伤项（如 input_tokens、author）。
-const SENSITIVE_KEY_SUBSTRING_PATTERN = [
-  "password",
-  "passwd",
-  "pwd",
-  "secret",
-  "token",
-  "credential",
-  "api(?:_|-)?key",
-  "access(?:_|-)?key",
-  "private(?:_|-)?key",
-  "auth",
-  "cookie",
-  "dsn",
-  "conn(?:ection)?(?:_|-)?str(?:ing)?",
-  "database(?:_|-)?url",
-  "db(?:_|-)?url",
-].join("|");
-const SENSITIVE_KEY_NAME_REGEX = new RegExp(`(?:${SENSITIVE_KEY_SUBSTRING_PATTERN})`, "i");
+const SENSITIVE_KEY_NAME_REGEX =
+  /password|passwd|passphrase|pwd|secret|token|credential|auth|cookie|dsn|(?:api|access|private)[_-]?key|conn(?:ection)?[_-]?str(?:ing)?|(?:database|db)[_-]?url/i;
 // 白名单：命中敏感子串但实际并非密钥的常见键名，避免脱掉排障需要的上下文。
 // 不能把任意 "*_tokens" 都白名单化，否则 access_tokens/session_tokens 会被原样导出；
 // max_tokens/budget_tokens 是模型输出与思考预算，不是凭据，需保留用于判断 provider 请求是否撞限；
@@ -69,22 +55,8 @@ const SENSITIVE_KEY_NAME_REGEX = new RegExp(`(?:${SENSITIVE_KEY_SUBSTRING_PATTER
 // camelCase 计数（cacheReadTokens、maxOutputTokens）。buildSnapshot 是快照耗时，误中了 "dsn" 子串。
 // 下面的 "_" 是键名分隔符占位，组装完整个正则后统一换成“可选的 _ 或 -”（兼容 camelCase）。
 const TOKEN_COUNT_KEY_PREFIX_PATTERN = [
-  "prompt",
-  "completion",
-  "total",
-  "input",
-  "output",
-  "reasoning",
-  "max",
-  "budget",
-  "audio",
-  "candidates",
-  "thoughts",
-  "accepted_prediction",
-  "rejected_prediction",
-  "tool_use_prompt",
-  "max_output",
-  "max_completion",
+  "prompt|completion|total|input|output|reasoning|max|budget|audio|candidates|thoughts",
+  "(?:accepted|rejected)_prediction|tool_use_prompt|max_(?:output|completion)",
   "prompt_cache_(?:hit|miss)",
   "(?:un)?cached(?:_(?:read|write|content))?(?:_input)?",
   "cache_(?:read|write|creation)(?:_input)?",
@@ -104,26 +76,25 @@ function isSensitiveKeyName(keyName: string): boolean {
   if (NON_SENSITIVE_KEY_NAME_ALLOWLIST_REGEX.test(keyName)) {
     return false;
   }
-  return SENSITIVE_KEY_NAME_REGEX.test(keyName);
+  return SENSITIVE_KEY_NAME_REGEX.test(keyName) || isFeedbackIdentityKey(keyName);
 }
 // 以下正则先宽松捕获“键名 + 值”，再由 isSensitiveKeyName 决定是否脱敏，
 // 这样键名黑名单不再是硬编码列表，而是“敏感族 + 通配 + 白名单例外”。
 // 第三个分支只取对象/数组的开括号，由 redactJsonStyleValues 按括号配对整段替换（见该函数）。
 const JSON_STYLE_SENSITIVE_VALUE_REGEX =
   /(["'])([A-Za-z0-9_.-]+)\1(\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[[{]|[^,\r\n}\]]+)/g;
-// 赋值行允许行首之外的空白或分隔符前缀：真实日志常带时间戳或级别前缀
-// （如 "[info] OPENAI_API_KEY=…"），只在行首匹配会让这类敏感字段漏脱敏。
-const ASSIGNMENT_STYLE_SENSITIVE_VALUE_REGEX =
-  /((?:^|[\s,;])[ \t]*)([A-Za-z0-9_.-]+)([ \t]*=[ \t]*)([^\r\n#]+)/g;
-const HEADER_STYLE_SENSITIVE_VALUE_REGEX =
-  /((?:^|\n)[ \t]*)([A-Za-z0-9-]+)([ \t]*:[ \t]*)([^\r\n]+)/g;
+// 不能让 model=... 这样的普通字段先匹配到行尾，否则同行稍后的用户名和凭据会漏掉。
+// 先找键，敏感值才消费到下一组赋值；带引号的值和 Cookie 等整行头不能从中间切开。
+const FIELD_PREFIX = /(?:^|[\s,;(])([\w.-]+)[ \t]*([=:])[ \t]*/g;
+const ASSIGNMENT_VALUE =
+  /(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')(?=$|[\s,;])|[^\r\n]+?(?=$|[\r\n]|[\t ,;][\w.-]+[ \t]*=)/y;
+const HEADER_VALUE = /[^\r\n]+/y;
 // Bearer、URL query、连接串三条规则与 staging 一致：值里的引号和反斜杠一律当内容。
 // JSONL 行已按结构脱敏，这里只处理已解码的字符串和解析不了的文本行；为保护文本里内嵌的 JSON
 // 而在引号处停下，会让 `p"a"s`、`ex'ample` 这类口令整段或部分原样导出（审查两次复现）。
 // 代价是文本行里的内嵌 JSON 可能被多替换一段（例如吞到下一个字段的 @），只损失上下文，不泄露。
 const BEARER_TOKEN_REGEX = /(Bearer\s+)([^\s"']+)/g;
-const QUERY_TOKEN_REGEX =
-  /([?&](?:key|api(?:_|-)?key|access(?:_|-)?token|refresh(?:_|-)?token|token|password|passwd|pwd|secret|client(?:_|-)?secret|auth(?:_|-)?token|session(?:_|-)?token)=)([^&#\s]+)/gi;
+const QUERY_FIELD_REGEX = /([?&]([\w.-]+)=)([^&#\s]+)/g;
 // 按“值形态”脱敏：连接串 scheme://user:pass@host 里的凭据部分，
 // 不依赖键名即可覆盖 postgres/mysql/mongodb/redis/amqp 等数据库连接信息。保留 scheme 与 host 便于排障。
 // 用户名段允许为空以覆盖 redis://:password@host；口令段贪婪匹配到最后一个 @（host 段不含 @），
@@ -141,16 +112,8 @@ function redactValue(rawValue: string, quoteBareValue = false): string {
   const trailingSpaces = rawValue.match(/\s*$/)?.[0] ?? "";
   const core = rawValue.trim();
   // JSON 键（双引号）下的裸值（数字、布尔、null）换成带引号的占位符，保证该行仍是合法 JSON。
-  const quote =
-    core.startsWith('"') && core.endsWith('"')
-      ? '"'
-      : core.startsWith("'") && core.endsWith("'")
-        ? "'"
-        : quoteBareValue
-          ? '"'
-          : "";
-  const redacted = quote ? `${quote}${REDACTED_PLACEHOLDER}${quote}` : REDACTED_PLACEHOLDER;
-  return `${leadingSpaces}${redacted}${trailingSpaces}`;
+  const quote = /^["']/.test(core) && core[0] === core.at(-1) ? core[0] : quoteBareValue ? '"' : "";
+  return `${leadingSpaces}${quote}${REDACTED_PLACEHOLDER}${quote}${trailingSpaces}`;
 }
 
 function redactHeaderValue(rawValue: string): string {
@@ -231,30 +194,40 @@ function redactJsonStyleValues(content: string): string {
   return output + content.slice(cursor);
 }
 
+function redactTextFields(content: string): string {
+  let output = "";
+  let cursor = 0;
+  FIELD_PREFIX.lastIndex = 0;
+  for (let match = FIELD_PREFIX.exec(content); match; match = FIELD_PREFIX.exec(content)) {
+    const key = match[1]!;
+    if (!isSensitiveKeyName(key)) continue;
+    const start = FIELD_PREFIX.lastIndex;
+    const isHeader = match[2] === ":" || /cookie/i.test(key);
+    const value = isHeader ? HEADER_VALUE : ASSIGNMENT_VALUE;
+    value.lastIndex = start;
+    const raw = value.exec(content)?.[0];
+    if (!raw) continue;
+    output += content.slice(cursor, start) + (isHeader ? redactHeaderValue(raw) : redactValue(raw));
+    cursor = FIELD_PREFIX.lastIndex = value.lastIndex;
+  }
+  return output + content.slice(cursor);
+}
+
 function sanitizeSensitiveLogContent(rawContent: string): string {
   // 导出日志不能按文件原样拷贝：会把用户配置和协议日志里的 token/apiKey 一并带出。
   // 线上排障需要“保留文件结构和上下文”，但不应该泄露密钥本体；
   // 这里在导出阶段统一对常见敏感值做脱敏，字段和日志行仍完整保留，支持继续定位问题。
   // 键名不再是硬编码黑名单，而是“敏感键名族 + 子串通配 + 白名单例外”（isSensitiveKeyName），
   // 并叠加按值形态的连接串脱敏，以覆盖数据库连接串等自定义命名的敏感信息。
-  return redactJsonStyleValues(redactConnectionStringCredentials(rawContent))
-    .replace(
-      ASSIGNMENT_STYLE_SENSITIVE_VALUE_REGEX,
-      (match, prefix: string, keyName: string, separator: string, rawValue: string) =>
-        isSensitiveKeyName(keyName)
-          ? `${prefix}${keyName}${separator}${redactValue(rawValue)}`
-          : match,
-    )
-    .replace(
-      HEADER_STYLE_SENSITIVE_VALUE_REGEX,
-      (match, prefix: string, headerName: string, separator: string, rawValue: string) =>
-        isSensitiveKeyName(headerName)
-          ? `${prefix}${headerName}${separator}${redactHeaderValue(rawValue)}`
-          : match,
-    )
-    .replace(BEARER_TOKEN_REGEX, `$1${REDACTED_PLACEHOLDER}`)
-    .replace(QUERY_TOKEN_REGEX, `$1${REDACTED_PLACEHOLDER}`)
-    .replace(CREDENTIAL_SHAPED_VALUE_REGEX, REDACTED_PLACEHOLDER);
+  const content = redactJsonStyleValues(redactConnectionStringCredentials(rawContent));
+  return redactFeedbackIdentifiers(
+    redactTextFields(content)
+      .replace(BEARER_TOKEN_REGEX, `$1${REDACTED_PLACEHOLDER}`)
+      .replace(QUERY_FIELD_REGEX, (match, prefix: string, key: string) =>
+        /^key$/i.test(key) || isSensitiveKeyName(key) ? `${prefix}${REDACTED_PLACEHOLDER}` : match,
+      )
+      .replace(CREDENTIAL_SHAPED_VALUE_REGEX, REDACTED_PLACEHOLDER),
+  );
 }
 
 interface JsonRedactionState {
@@ -294,7 +267,7 @@ function parseJsonPreservingNumbers(text: string): unknown {
  * 解析并脱敏一段 JSON 文本。先用普通 JSON.parse 判断是否需要改；只有需要改时才按原始数字字面量
  * 重新解析再写回，未命中的行不承担 reviver 的开销，也不会被重新序列化。
  */
-function redactJsonText(text: string, depth: number): JsonRedactionResult {
+function redactJsonText(text: string, depth: number, indent?: number): JsonRedactionResult {
   const parsed = parseJsonLine(text);
   if (parsed === undefined) return { kind: "invalid" };
   const probe: JsonRedactionState = { changed: false };
@@ -302,7 +275,7 @@ function redactJsonText(text: string, depth: number): JsonRedactionResult {
   if (!probe.changed) return { kind: "unchanged" };
   const state: JsonRedactionState = { changed: false };
   const redacted = redactJsonValue(parseJsonPreservingNumbers(text), false, state, depth);
-  return { kind: "changed", text: JSON.stringify(redacted) };
+  return { kind: "changed", text: JSON.stringify(redacted, null, indent) };
 }
 
 function redactJsonStringValue(value: string, state: JsonRedactionState, depth: number): string {
@@ -455,19 +428,9 @@ export function createPrivateKeyRedactionState(): PrivateKeyRedactionState {
  * 返回 null 表示这一行与私钥块无关，交回按行 JSON 与文本规则处理。
  */
 function redactPrivateKeyBlockLine(line: string, state: PrivateKeyRedactionState): string | null {
-  if (state.insidePrivateKeyBlock) {
-    if (PRIVATE_KEY_END_REGEX.test(line)) {
-      state.insidePrivateKeyBlock = false;
-    }
-    return REDACTED_PRIVATE_KEY_LINE;
-  }
-  if (!PRIVATE_KEY_BEGIN_REGEX.test(line)) {
-    return null;
-  }
+  if (!state.insidePrivateKeyBlock && !PRIVATE_KEY_BEGIN_REGEX.test(line)) return null;
   // BEGIN 与 END 同行是异常形态，仍整行替换，避免残留块体。
-  if (!PRIVATE_KEY_END_REGEX.test(line)) {
-    state.insidePrivateKeyBlock = true;
-  }
+  state.insidePrivateKeyBlock = !PRIVATE_KEY_END_REGEX.test(line);
   return REDACTED_PRIVATE_KEY_LINE;
 }
 
@@ -485,32 +448,58 @@ export function sanitizeSensitiveLogChunk(chunk: string, state: PrivateKeyRedact
  * 整份文件是一个 JSON 值时按结构脱敏（config.json 这类多行格式化 JSON）。
  * 逐行文本规则只能按行判断键名：`"token": {` 与后续 `"value": …` 分属不同行，
  * 内层键名不敏感时凭据会原样留下；因此这里先整份解析。
- * 返回 null 表示不是单值 JSON（JSONL、普通文本日志）或已无需改写，交回逐行文本脱敏。
+ * 返回 null 表示不是单值 JSON（JSONL、普通文本日志），交回逐行文本脱敏。
  */
 export function sanitizeJsonDocumentText(text: string): string | null {
-  const probe = parseJsonLine(text);
-  if (!probe) return null;
-  const probeState: JsonRedactionState = { changed: false };
-  redactJsonValue(probe.value, false, probeState);
-  if (!probeState.changed) return text;
-  const state: JsonRedactionState = { changed: false };
-  const redacted = redactJsonValue(parseJsonPreservingNumbers(text), false, state);
-  return `${JSON.stringify(redacted, null, 2)}\n`;
+  const result = redactJsonText(text, 0, 2);
+  if (result.kind === "invalid") return null;
+  return result.kind === "unchanged" ? text : `${result.text}\n`;
 }
 
 /**
  * 两条导出入口的清单共用这段脱敏说明。用户会把这个包发给别人，所以既要写清已经脱敏了什么，
  * 也要写清哪些形态按原样保留：形态上与普通文本无法区分的自定义字段。
- * 二进制文件的处置两条入口不同（导出日志原样复制、反馈归档不打包），
- * 由各入口用自己的事实单独声明，避免清单写成对方的行为。
+ * 两个入口在完成收集后再把本次实际跳过的数量写入清单。
  */
 export const LOG_REDACTION_NOTICE_LINES: readonly string[] = [
   "日志脱敏说明",
   "- 导出前对可识别的文本日志做结构化脱敏：JSON/JSONL 按键名与结构处理，覆盖嵌套对象和字符串里转义的 JSON。",
   "- 键名族包含 token、apiKey、authorization、cookie、password、secret、privateKey、连接串等；",
   "  另外按值形态处理 URL query 凭据、Authorization/Bearer、连接串口令、PEM 私钥块，以及 JWT、sk- 等常见密钥形态。",
-  "- 自定义字段里形态上与普通文本无法区分的字符串无法自动识别，导出前请确认日志中没有手工粘贴的凭据。",
+  "- 隐藏常见的用户名、用户 ID、设备标识、主机名字段，以及邮箱和用户目录路径。二进制或无法解码的文件不纳入归档。",
+  "- 文件名、自由文本和业务内容仍可能包含隐私，请在分享前检查。",
 ];
+
+const SKIP_REASONS = {
+  "unsupported-text": "二进制或无法解码",
+  "read-failed": "无法读取",
+  "unsafe-path": "不是安全的普通文件或存在链接",
+  "file-changed": "读取时文件已变化",
+  "not-today": "非当天修改",
+  "file-limit": "超过单文件大小限制",
+  "archive-limit": "超过归档总量限制",
+  "redacted-size-limit": "脱敏后超过大小限制",
+};
+export type LogFileSkipReason = keyof typeof SKIP_REASONS;
+
+export function describeSkippedLogFiles(
+  counts: Partial<Record<LogFileSkipReason, number>>,
+): string {
+  // 清单只输出固定分类及数字。文件名、路径和系统错误本身都可能含身份信息。
+  const reasons = (Object.keys(SKIP_REASONS) as LogFileSkipReason[])
+    .filter((key) => counts[key])
+    .map((key) => `${SKIP_REASONS[key]} ${counts[key]} 个`);
+  return reasons.length ? `本次跳过文件：${reasons.join("；")}。` : "本次没有跳过候选文件。";
+}
+
+// UTF-8 可解码不代表是文本：带 NUL 等控制字节的二进制也可能通过解码。
+export function isDiagnosticLogText(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code < 32 && code !== 9 && code !== 10 && code !== 13) return false;
+  }
+  return true;
+}
 
 /**
  * 多行格式化 JSON（config.json 这类）才按整份解析：单行就是完整 JSON 的文件交给按行结构脱敏，

@@ -18,6 +18,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -88,7 +89,6 @@ import type { AppSlashCommand } from "@/slashCommandHelpers.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import { logger } from "@/logger.js";
 import { runUserAction, startUserAction } from "@/lib/userActionTelemetry.js";
-import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import type { ComposerMentionPrefill } from "@/store/zcodeSessionStoreTypes.js";
 import { FileDisplayIcon, resolveFileDisplayDescriptor } from "@/lib/fileDisplay.js";
 import {
@@ -127,7 +127,7 @@ import {
 } from "@/v4/composer/followupModeSettings.js";
 import { isAppleKeyboardPlatform } from "@/lib/keyboardShortcuts.js";
 import { usePrimaryFollowupModifier } from "@/v4/composer/usePrimaryFollowupModifier.js";
-import { consumeV4ComposerDraftWorkspaceTransferRequest } from "@/v4/composer/composerDraftWorkspaceTransfer.js";
+import { captureComposerContent } from "@/v4/composer/composerEditorContent.js";
 import { useComposerAttachments } from "@/v4/composer/useComposerAttachments.js";
 import type { ConversationDropTargetController } from "@/v4/composer/conversationDropTarget.js";
 import { CodeCommentAttachmentChip } from "@/v4/composer/CodeCommentAttachmentChip.js";
@@ -229,7 +229,6 @@ function applyExternalTextInsertRequestToComposer({
   inputApi,
   request,
   requestFocus,
-  scheduleDraftPersist,
   updateText,
 }: {
   appliedRequestId: number | null;
@@ -243,7 +242,6 @@ function applyExternalTextInsertRequestToComposer({
   > | null;
   request: ExternalTextInsertRequest | null | undefined;
   requestFocus: () => void;
-  scheduleDraftPersist: () => void;
   updateText: (text: string) => void;
 }): number | null {
   if (!request || request.requestId === appliedRequestId) {
@@ -259,7 +257,6 @@ function applyExternalTextInsertRequestToComposer({
     // Bug 原因：安装完成后若回放点击时保存的旧 prompt，会覆盖用户安装期间的编辑。
     // 节点级前置保留编辑器当前的 mention 与段落结构，再从编辑器读取 canonical 草稿。
     updateText(inputApi.getMarkdown());
-    scheduleDraftPersist();
     requestFocus();
     return request.requestId;
   }
@@ -274,7 +271,6 @@ function applyExternalTextInsertRequestToComposer({
     inputApi.setText(request.text);
   }
   updateText(request.text);
-  scheduleDraftPersist();
   requestFocus();
   return request.requestId;
 }
@@ -299,7 +295,6 @@ function applyComposerRestoreRequestToComposer({
   requestFocus,
   restoreSessionOwnedAttachments,
   restoreDraftConfig,
-  scheduleDraftPersist,
   updateText,
 }: {
   appliedRequestId: number | null;
@@ -311,7 +306,6 @@ function applyComposerRestoreRequestToComposer({
   requestFocus: () => void;
   restoreSessionOwnedAttachments: (attachments: readonly AttachmentRef[]) => boolean;
   restoreDraftConfig?: (config: NonNullable<ComposerRestoreRequest["config"]>) => void;
-  scheduleDraftPersist: () => void;
   updateText: (text: string) => void;
 }): number | null {
   if (!request || request.requestId === appliedRequestId) {
@@ -331,7 +325,6 @@ function applyComposerRestoreRequestToComposer({
   inputApi.setText(request.text);
   updateText(request.text);
   if (request.config) restoreDraftConfig?.(request.config);
-  scheduleDraftPersist();
   requestFocus();
   return request.requestId;
 }
@@ -352,6 +345,7 @@ interface ConversationComposerProps {
   draftConfig?: Partial<SessionConfigState>;
   /** SessionPane 注入的完整 Draft owner；生产路径不再由编辑器直接覆盖持久记录。 */
   composerDraft: V4ComposerDraft;
+  isCurrentComposer: () => boolean;
   updateComposerContent: (
     content: Pick<V4ComposerDraft, "text" | "editorStateJson" | "mention">,
   ) => void;
@@ -472,6 +466,7 @@ function ConversationComposerImpl({
   draftMode = false,
   draftConfig,
   composerDraft,
+  isCurrentComposer,
   updateComposerContent,
   replaceComposerDraft,
   submissionReady = true,
@@ -524,7 +519,7 @@ function ConversationComposerImpl({
   const draftScopeId = sessionId ?? V4_DRAFT_SCOPE_ROOT;
   const workspaceKey = workspaceIdentity?.trim() || workspacePath;
   const configPickerScopeKey = `${workspaceKey}\0${draftScopeId}`;
-  const [text, setText] = useState("");
+  const [text, setText] = useState(composerDraft.text);
   const [pending, setPending] = useState(false);
   const [configPickerState, setConfigPickerState] = useState<{
     scopeKey: string;
@@ -567,9 +562,9 @@ function ConversationComposerImpl({
   } | null>(null);
   const [sendTooltipOpen, setSendTooltipOpen] = useState(false);
   // submit 经 ref 读取最新文本/pending，避免回调随每次输入变更引用。
-  const textRef = useRef("");
+  const textRef = useRef(composerDraft.text);
   const contentRevisionRef = useRef(0);
-  const pendingRef = useRef(false);
+  const pendingRef = useRef<typeof isCurrentComposer | null>(null);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   // 这条线断过一次：composer 原本读一个平行的 sharedContextImport prop，而 SessionPane 从没
@@ -721,69 +716,31 @@ function ConversationComposerImpl({
   } = useConversationSelectionReferences({ sessionId, workspaceKey });
   const hasConversationSelectionReferences = conversationSelectionReferences.length > 0;
 
-  // ── 草稿 per-session 持久化（切会话/刷新不丢；mention pill 经 editorStateJson 保真）──
-  const draftScopeRef = useRef(draftScopeId);
-  const draftTargetRef = useRef({
-    workspacePath,
-    workspaceIdentity,
-    scopeId: draftScopeId,
-  });
-  const ownerDraftRef = useRef({
-    draft: composerDraft,
-    workspacePath,
-    workspaceIdentity,
-    scopeId: draftScopeId,
-  });
-  const draftPersistTimerRef = useRef<number | null>(null);
-  const suppressDraftPersistRef = useRef(false);
-
-  const snapshotDraftOfEditor = useCallback((): {
-    text: string;
-    editorStateJson?: string;
-  } => {
-    const currentText = textRef.current;
-    let editorStateJson: string | undefined;
-    try {
-      const editorState = inputApiRef.current?.getEditorState();
-      editorStateJson = editorState ? JSON.stringify(editorState.toJSON()) : undefined;
-    } catch (error) {
-      logger.warn(`[v4-composer] 草稿 editorState 序列化失败: ${String(error)}`);
-    }
-    return currentText.trim()
-      ? { text: currentText, ...(editorStateJson ? { editorStateJson } : {}) }
-      : { text: "" };
-  }, []);
-
-  const persistDraftNow = useCallback(
-    (scopeId: string) => {
-      if (suppressDraftPersistRef.current) return;
-      const content = snapshotDraftOfEditor();
-      if (scopeId === draftScopeRef.current) {
-        updateComposerContent(content);
-        return;
-      }
+  // 正文与结构化节点在同一次编辑器更新中进入同一 owner。清理阶段再读 ref
+  // 可能已经跨了 workspace、重挂载或拿到 null；不再用延时写和卸载写补齐 JSON。
+  const editorEchoRef = useRef<string | null>(null);
+  const restoreDraft = useCallback(
+    (draft: V4ComposerDraft) => {
+      const inputApi = inputApiRef.current;
+      if (!inputApi) return;
+      editorEchoRef.current = draft.text;
+      updateText(
+        restorePersistedComposerDraftIntoInput({
+          draft,
+          inputApi,
+          onEditorStateError: (error) => {
+            logger.warn(`[v4-composer] 草稿 editorState 恢复失败，退纯文本: ${String(error)}`);
+          },
+        }),
+      );
     },
-    [snapshotDraftOfEditor, updateComposerContent, workspaceIdentity, workspacePath],
+    [updateText],
   );
-
-  const scheduleDraftPersist = useCallback(() => {
-    if (typeof window === "undefined") return;
-    if (draftPersistTimerRef.current !== null) {
-      window.clearTimeout(draftPersistTimerRef.current);
-    }
-    draftPersistTimerRef.current = window.setTimeout(() => {
-      draftPersistTimerRef.current = null;
-      persistDraftNow(draftScopeRef.current);
-    }, 350);
-  }, [persistDraftNow]);
 
   // ── 自动聚焦（新建任务 / 切会话 / 挂载后把光标交还输入框）──
   // 触发源：startDraft 递增的 draftFocusVersion（覆盖 Cmd/Ctrl+N 与所有「新建任务」入口）、
   // sessionId→draftScopeId 变化（切会话/切草稿）、以及挂载。三者置位聚焦意图；因切到需
   // 连接的会话时 composer 短暂 disabled，聚焦意图暂存，待可编辑时兑现一次。
-  const draftFocusVersion = useZCodeSessionStore(
-    (state) => state.getWorkspaceState(workspacePath, workspaceIdentity).draftFocusVersion,
-  );
   const pendingFocusRef = useRef(false);
   // 本次 focus 是否由程序触发（见 flushPendingFocus），供 send_input_focus 过滤非用户动作。
   const programmaticFocusRef = useRef(false);
@@ -847,6 +804,21 @@ function ConversationComposerImpl({
     scopeKey: `${workspaceKey}\0${draftScopeId}`,
   });
 
+  // Lexical 的子级 effect 先安装 API。先恢复作用域，再处理同一批外部预填，
+  // 不把回填排到下一帧，否则会覆盖这一帧输入的首字符或已插入的 mention。
+  const restoreCurrentDraft = useEffectEvent(() => {
+    restoreDraft(composerDraft);
+    requestComposerFocus();
+  });
+  useEffect(() => {
+    pendingRef.current = null;
+    setPending(false);
+    setHeldQueueConfirmation(null);
+    appliedExternalTextInsertRequestRef.current = null;
+    // 正文和模型变化不重新回填，否则每次编辑都会重置光标和输入法组合。
+    restoreCurrentDraft();
+  }, [isCurrentComposer]);
+
   useEffect(() => {
     if (!composerRestoreRequest) return;
     const applyRequest = () => {
@@ -868,13 +840,12 @@ function ConversationComposerImpl({
         // 撤回项携带独立 Submission 配置；沿用草稿 owner，一次恢复且保留已处理授权标记。
         restoreDraftConfig: (config) =>
           replaceComposerDraft({
-            ...ownerDraftRef.current.draft,
+            ...composerDraft,
             ...config,
             text: composerRestoreRequest.text,
             editorStateJson: undefined,
             mention: undefined,
           }),
-        scheduleDraftPersist,
         updateText,
       });
       const appliedNow =
@@ -894,10 +865,10 @@ function ConversationComposerImpl({
     codeCommentContexts.length,
     composerRestoreRequest,
     conversationSelectionReferences.length,
+    composerDraft,
     onComposerRestoreApplied,
     replaceComposerDraft,
     requestComposerFocus,
-    scheduleDraftPersist,
     sessionId,
     updateText,
     webElementContexts.length,
@@ -905,108 +876,17 @@ function ConversationComposerImpl({
     workspaceKey,
   ]);
 
-  // scope 切换：先落旧 scope 草稿，再恢复新 scope（editorStateJson 优先，退纯文本）。
-  useEffect(() => {
-    const previousTarget = draftTargetRef.current;
-    const targetChanged =
-      previousTarget.scopeId !== draftScopeId ||
-      previousTarget.workspacePath !== workspacePath ||
-      previousTarget.workspaceIdentity !== workspaceIdentity;
-    let transferredDraft: ReturnType<typeof snapshotDraftOfEditor> | null = null;
-    if (targetChanged && !suppressDraftPersistRef.current) {
-      if (draftPersistTimerRef.current !== null) {
-        window.clearTimeout(draftPersistTimerRef.current);
-        draftPersistTimerRef.current = null;
-      }
-      const previousDraft = snapshotDraftOfEditor();
-      const shouldTransferDraft =
-        previousTarget.scopeId === V4_DRAFT_SCOPE_ROOT &&
-        draftScopeId === V4_DRAFT_SCOPE_ROOT &&
-        consumeV4ComposerDraftWorkspaceTransferRequest({
-          sourceWorkspacePath: previousTarget.workspacePath,
-          sourceWorkspaceIdentity: previousTarget.workspaceIdentity,
-          targetWorkspacePath: workspacePath,
-          targetWorkspaceIdentity: workspaceIdentity,
-        });
-      if (shouldTransferDraft) {
-        // 项目解绑只改变草稿的 cwd；输入正文、mention editor state 和组件内附件继续保留。
-        replaceComposerDraft({ ...ownerDraftRef.current.draft, ...previousDraft });
-        transferredDraft = previousDraft;
-      }
-    }
-    draftScopeRef.current = draftScopeId;
-    draftTargetRef.current = {
-      workspacePath,
-      workspaceIdentity,
-      scopeId: draftScopeId,
-    };
-
-    const draft = transferredDraft ?? composerDraft;
-    const restoreDraftInto = (api: LexicalChatInputHandle) => {
-      if (!draft) {
-        if (textRef.current) {
-          api.clear();
-          updateText("");
-        }
-        return;
-      }
-      updateText(
-        restorePersistedComposerDraftIntoInput({
-          draft,
-          inputApi: api,
-          onEditorStateError: (error) => {
-            logger.warn(`[v4-composer] 草稿 editorState 恢复失败，退纯文本: ${String(error)}`);
-          },
-        }),
-      );
-    };
-    const applyDraft = () => {
-      const api = inputApiRef.current;
-      if (!api) return;
-      restoreDraftInto(api);
-      // 草稿恢复后把光标交还输入框（切会话/切草稿/挂载）；连接中会话待可编辑后兑现。
-      requestComposerFocus();
-    };
-    // Lexical root 可能晚一帧就绪；draft 恢复排到下一帧（与旧 initialValue 回填同款时序）。
-    if (typeof requestAnimationFrame === "function") {
-      const frame = requestAnimationFrame(applyDraft);
-      return () => cancelAnimationFrame(frame);
-    }
-    applyDraft();
-    return undefined;
-    // 依赖收敛到 scope/workspace：draft 恢复只应发生在 scope 切换或 workspace 切换。
-  }, [
-    draftScopeId,
-    persistDraftNow,
-    requestComposerFocus,
-    snapshotDraftOfEditor,
-    updateText,
-    updateComposerContent,
-    workspaceIdentity,
-    workspacePath,
-    replaceComposerDraft,
-  ]);
-
-  useEffect(() => {
-    ownerDraftRef.current = {
-      draft: composerDraft,
-      workspacePath,
-      workspaceIdentity,
-      scopeId: draftScopeId,
-    };
-  }, [composerDraft, draftScopeId, workspaceIdentity, workspacePath]);
-
   // 外部预填和 scope 恢复可能在同一轮发生。若预填 effect 先执行，后续恢复会用旧草稿
   // 覆盖用户刚点的 Example Prompt；因此必须在 scope 恢复之后应用并确认单次插入请求。
   useEffect(() => {
     if (!externalTextInsertRequest) return;
     const applyRequest = () => {
+      editorEchoRef.current = null;
       const nextAppliedRequestId = applyExternalTextInsertRequestToComposer({
         appliedRequestId: appliedExternalTextInsertRequestRef.current,
         inputApi: inputApiRef.current,
         request: externalTextInsertRequest,
         requestFocus: requestComposerFocus,
-        scheduleDraftPersist,
         updateText,
       });
       const applied = nextAppliedRequestId === externalTextInsertRequest.requestId;
@@ -1020,51 +900,20 @@ function ConversationComposerImpl({
     if (typeof requestAnimationFrame !== "function") return;
     const frame = requestAnimationFrame(applyRequest);
     return () => cancelAnimationFrame(frame);
-  }, [
-    externalTextInsertRequest,
-    onExternalTextInsertApplied,
-    requestComposerFocus,
-    scheduleDraftPersist,
-    updateText,
-  ]);
-
-  // 新建任务（含已在草稿态重复 Cmd/Ctrl+N，scope 未变）：startDraft 递增 nonce 即重新聚焦。
-  const lastFocusVersionRef = useRef(draftFocusVersion);
-  useEffect(() => {
-    if (lastFocusVersionRef.current === draftFocusVersion) return;
-    lastFocusVersionRef.current = draftFocusVersion;
-    requestComposerFocus();
-  }, [draftFocusVersion, requestComposerFocus]);
+  }, [externalTextInsertRequest, onExternalTextInsertApplied, requestComposerFocus, updateText]);
 
   // 切到需连接的会话时 disabled=true，聚焦意图 defer；连接完成 disabled→false 时兑现一次。
   useEffect(() => {
     flushPendingFocus();
   }, [disabled, flushPendingFocus]);
 
-  // 刷新/关窗前落盘当前草稿。
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const flush = () => persistDraftNow(draftScopeRef.current);
-    window.addEventListener("pagehide", flush);
-    window.addEventListener("blur", flush);
-    return () => {
-      flush();
-      window.removeEventListener("pagehide", flush);
-      window.removeEventListener("blur", flush);
-      if (draftPersistTimerRef.current !== null) {
-        window.clearTimeout(draftPersistTimerRef.current);
-        draftPersistTimerRef.current = null;
-      }
-    };
-  }, [persistDraftNow]);
-
-  // ── prompt history（per-workspace localStorage，↑/↓ 导航由 PromptHistoryPlugin 消费）──
+  // ↑/↓ 也会把历史文本写回草稿；同路径的不同 Host 必须读各自的历史。
   const [promptHistory, setPromptHistory] = useState<readonly string[]>(() =>
-    readPromptHistoryEntries(workspacePath),
+    readPromptHistoryEntries(workspaceKey),
   );
   useEffect(() => {
-    setPromptHistory(readPromptHistoryEntries(workspacePath));
-  }, [workspacePath]);
+    setPromptHistory(readPromptHistoryEntries(workspaceKey));
+  }, [workspaceKey]);
 
   const mode = snapshot?.inputRouting.mode ?? "startNow";
   const modifiedEnterSubmits = shouldEnableModifiedEnterSubmit({
@@ -1133,10 +982,6 @@ function ConversationComposerImpl({
       const currentConversationSelections = conversationSelectionReferences;
       const hasPendingConversationSelections = currentConversationSelections.length > 0;
       const submittedShareContext = pendingShareContext;
-      // 草稿首发 accepted 后同一 composer 会原地从 __draft__ promotion 到
-      // session scope；若成功清理时再读可变 ref，会误清新 scope，并把首条输入残留在
-      // __draft__，下次新建任务又恢复。发送开始时冻结真正提交的 scope。
-      const submittedDraft = snapshotDraftOfEditor();
       let cleanupRevision = contentRevisionRef.current;
       const submission = createSubmissionFromComposer?.() ?? null;
       const submittedAttachmentIds = attachmentsApi.attachments.map((item) => item.id);
@@ -1148,7 +993,7 @@ function ConversationComposerImpl({
           !hasPendingPptxElementReferences &&
           !hasPendingConversationSelections &&
           !submittedShareContext) ||
-        pendingRef.current ||
+        pendingRef.current === isCurrentComposer ||
         !submissionReady ||
         (createSubmissionFromComposer !== undefined && submission === null) ||
         attachmentsApi.hasUnreadyAttachments
@@ -1161,63 +1006,42 @@ function ConversationComposerImpl({
         trigger: sendTriggerRef.current === "button" ? "button" : "shortcut",
         workspaceKind: workspaceIdentity?.trim() ? "remote" : "local",
       });
-      pendingRef.current = true;
+      pendingRef.current = isCurrentComposer;
       setPending(true);
       let promptHistoryBeforeSend: readonly string[] | null = null;
       let promptHistoryAfterAppend: readonly string[] | null = null;
       let promptHistoryWasPersisted = false;
-      let draftSubmissionClaimed = false;
       let editorClearedOptimistically = false;
-      const claimSubmittedDraft = () => {
-        if (draftPersistTimerRef.current !== null) {
-          window.clearTimeout(draftPersistTimerRef.current);
-          draftPersistTimerRef.current = null;
-        }
-        // 首发 promotion 会在 onSendText 返回前切换 scope 或重建 Composer。
-        // 若仍允许旧 scope effect 落盘，新 Composer 会把已经发送的正文当草稿恢复。
-        // 提交前先占用并隐藏该草稿；失败路径再恢复，避免用等待时间掩盖竞态。
-        suppressDraftPersistRef.current = true;
-        updateComposerContent({ text: "" });
-        draftSubmissionClaimed = true;
+      const canChangeEditor = () =>
+        isCurrentComposer() && contentRevisionRef.current === cleanupRevision;
+      const clearEditor = () => {
+        editorEchoRef.current = "";
+        inputApiRef.current?.clear();
+        updateText("");
+        cleanupRevision = contentRevisionRef.current;
       };
       const restoreSubmittedDraft = () => {
-        if (!draftSubmissionClaimed) return;
-        // 用户在等待期间已经产生更新时，当前完整正文是更新后的事实；旧失败回包不能覆盖。
-        if (contentRevisionRef.current === cleanupRevision) {
-          updateComposerContent(submittedDraft);
-        }
-        suppressDraftPersistRef.current = false;
-        draftSubmissionClaimed = false;
-        if (editorClearedOptimistically && contentRevisionRef.current === cleanupRevision) {
-          if (submittedDraft.editorStateJson) {
-            inputApiRef.current?.setEditorStateJson(submittedDraft.editorStateJson);
-          } else {
-            inputApiRef.current?.setText(submittedDraft.text);
-          }
-          updateText(submittedDraft.text);
-          editorClearedOptimistically = false;
-        }
-      };
-      const finalizeSubmittedDraft = () => {
-        if (!draftSubmissionClaimed) return;
-        suppressDraftPersistRef.current = false;
-        draftSubmissionClaimed = false;
+        if (editorClearedOptimistically && canChangeEditor()) restoreDraft(composerDraft);
       };
       const rollbackPromptHistory = () => {
         if (!promptHistoryWasPersisted || !promptHistoryBeforeSend || !promptHistoryAfterAppend) {
           return;
         }
-        const currentPromptHistory = readPromptHistoryEntries(workspacePath);
+        const currentPromptHistory = readPromptHistoryEntries(workspaceKey);
         if (arePromptHistoryEntriesEqual(currentPromptHistory, promptHistoryAfterAppend)) {
-          persistPromptHistoryEntries(workspacePath, promptHistoryBeforeSend);
-          setPromptHistory(promptHistoryBeforeSend);
+          persistPromptHistoryEntries(workspaceKey, promptHistoryBeforeSend);
+          if (isCurrentComposer()) setPromptHistory(promptHistoryBeforeSend);
           return;
         }
-        setPromptHistory(currentPromptHistory);
+        if (isCurrentComposer()) setPromptHistory(currentPromptHistory);
       };
       try {
         // 二次门禁：只消费预传完成的 ref，不在点击发送时回落上传。
         const readyAttachmentRefs = await attachmentsApi.prepareForSend();
+        if (!canChangeEditor()) {
+          sendAction.noop();
+          return;
+        }
         if (readyAttachmentRefs === null) {
           sendAction.fail({ failureStage: "attachment_not_ready" });
           return;
@@ -1243,26 +1067,23 @@ function ConversationComposerImpl({
             pptxElements: currentPptxElementReferences,
           }) + (submittedShareContext ? 1 : 0);
         if (trimmed) {
-          promptHistoryBeforeSend = readPromptHistoryEntries(workspacePath);
+          promptHistoryBeforeSend = readPromptHistoryEntries(workspaceKey);
           promptHistoryAfterAppend = appendPromptHistoryEntry(promptHistoryBeforeSend, trimmed);
           if (!arePromptHistoryEntriesEqual(promptHistoryBeforeSend, promptHistoryAfterAppend)) {
             // 预热首发 accepted 后，SessionPane 会立即 promote 到新 session，
             // draft composer 可能在 await 恢复前卸载；不能把写盘藏在 React state updater 里。
             // 这里继续沿用旧 UI 的 localStorage history，不接 input_history 数据库：
             // 发起真实发送前先同步写盘，若发送失败再恢复到发送前快照。
-            persistPromptHistoryEntries(workspacePath, promptHistoryAfterAppend);
+            persistPromptHistoryEntries(workspaceKey, promptHistoryAfterAppend);
             promptHistoryWasPersisted = true;
             setPromptHistory(promptHistoryAfterAppend);
           }
         }
-        claimSubmittedDraft();
         if (requestedDelivery === "startNow") {
           // 原子抢占需要等旧 turn 退出并提交新 TurnStarted ACK；
           // 若编辑器也等整条链路才清空，用户会误以为快捷键未生效。
           // 先清空可见正文；命令拒绝时用冻结 editor state 原样恢复。
-          inputApiRef.current?.clear();
-          updateText("");
-          cleanupRevision = contentRevisionRef.current;
+          clearEditor();
           editorClearedOptimistically = true;
         }
         const sendResult = await onSendText(promptText, {
@@ -1294,6 +1115,10 @@ function ConversationComposerImpl({
         if (sendResult === "confirmationRequired") {
           rollbackPromptHistory();
           restoreSubmittedDraft();
+          if (!isCurrentComposer()) {
+            sendAction.noop();
+            return;
+          }
           const latestQueueItemIds =
             snapshotRef.current?.queue.items.map((item) => item.queueItemId) ?? [];
           // 首次提交冻结当前队列；跨端 stale 后用最新投影替换，要求用户重新确认。
@@ -1305,14 +1130,10 @@ function ConversationComposerImpl({
           sendAction.noop();
           return;
         }
-        setHeldQueueConfirmation(null);
-        // 暂存内容只有在发送成功后才移交给 task；失败仍保留为可重试草稿。
+        if (isCurrentComposer()) setHeldQueueConfirmation(null);
+        // 仅提交前同一编辑周期、同一版正文允许清屏。附件移交可能晚于下一次编辑。
+        if (!editorClearedOptimistically && canChangeEditor()) clearEditor();
         await attachmentsApi.adoptSentAttachments(submittedAttachmentIds);
-        // Bug 原因：发送等待期间产生的新正文属于下一次 Submission，旧 ACK 不能清除。
-        if (contentRevisionRef.current === cleanupRevision) {
-          inputApiRef.current?.clear();
-          updateText("");
-        }
         attachmentsApi.clearAttachments(submittedAttachmentIds);
         // 与附件相同，只移除本次冻结的引用；等待期间新加入的引用属于下一条消息。
         currentCodeCommentContexts.forEach(removeCodeCommentContext);
@@ -1323,9 +1144,6 @@ function ConversationComposerImpl({
         currentConversationSelections.forEach((reference) =>
           removeConversationSelectionReference(reference.id),
         );
-        // 发送成功：清本次提交捕获的 scope 草稿；prompt history 已在真实发送前同步写盘，
-        // 避免首发 promote 丢失或误清 promotion 后的新 scope。
-        finalizeSubmittedDraft();
         sendAction.complete({ resultSource: "authority_ack", admissionResult: "accepted" });
       } catch (error) {
         rollbackPromptHistory();
@@ -1334,8 +1152,10 @@ function ConversationComposerImpl({
         logger.warn(`[v4-composer] 发送失败: ${String(error)}`);
         sendAction.fail({ failureStage: "composer_send" });
       } finally {
-        pendingRef.current = false;
-        setPending(false);
+        if (pendingRef.current === isCurrentComposer) {
+          pendingRef.current = null;
+          setPending(false);
+        }
       }
     },
     [
@@ -1354,9 +1174,11 @@ function ConversationComposerImpl({
       removePptxElementReference,
       removeWebElementContext,
       sessionId,
-      snapshotDraftOfEditor,
+      composerDraft,
+      isCurrentComposer,
+      restoreDraft,
       updateText,
-      updateComposerContent,
+      workspaceKey,
       webElementContexts,
       pptxElementReferences,
       workspaceIdentity,
@@ -1367,12 +1189,15 @@ function ConversationComposerImpl({
   // Lexical onChange（首字符也稳定回传，见 LexicalChatInput.TextContentPlugin）。
   const handleEditorChange = useCallback(
     (value: string) => {
+      if (!isCurrentComposer()) return;
+      // 恢复与乐观清屏也会触发 TextContentPlugin，不得算作新编辑或永久删掉待确认正文。
+      const echo = editorEchoRef.current;
+      editorEchoRef.current = null;
+      if (value === echo) return;
       updateText(value);
-      // 正文先进入与 mode/model 相同的内存 Draft；防抖只负责补充最新 Lexical JSON。
-      updateComposerContent({ text: value });
-      scheduleDraftPersist();
+      updateComposerContent(captureComposerContent(value, inputApiRef.current?.getEditorState()));
     },
-    [scheduleDraftPersist, updateComposerContent, updateText],
+    [isCurrentComposer, updateComposerContent, updateText],
   );
 
   const handleEditorFocus = useCallback(() => {
@@ -1460,11 +1285,15 @@ function ConversationComposerImpl({
 
   // ── 「加入对话」全局事件（workspace file tree 右键/按钮）→ mention 插入 ──
   useEffect(() => {
-    if (!listenAddToChatEvents || typeof window === "undefined") {
+    if (!listenAddToChatEvents || disabled || typeof window === "undefined") {
       return;
     }
     const handleWorkspaceFileAddToChat = (event: Event) => {
-      if (!isWorkspaceFileAddToChatEvent(event)) {
+      // 不同主机可能有相同路径；不能先确认接收再把远端文件作为本地绝对路径插入。
+      if (
+        !isWorkspaceFileAddToChatEvent(event) ||
+        (event.detail.workspaceIdentity?.trim() || "") !== (workspaceIdentity?.trim() || "")
+      ) {
         return;
       }
       event.preventDefault();
@@ -1481,7 +1310,7 @@ function ConversationComposerImpl({
     return () => {
       window.removeEventListener(WORKSPACE_FILE_ADD_TO_CHAT_EVENT, handleWorkspaceFileAddToChat);
     };
-  }, [listenAddToChatEvents, updateText, workspaceIdentity, workspacePath]);
+  }, [disabled, listenAddToChatEvents, updateText, workspaceIdentity, workspacePath]);
 
   // 动态 placeholder（旧 chatViewPlaceholder 语义）：无历史 → newTask；
   // 有历史空闲 → followUpAsk；有历史处理中 → followUpQueue。
@@ -1890,7 +1719,6 @@ function ConversationComposerImpl({
   // useMemo：composer 随流式 snapshot 高频重渲染，控制簇只在语义依赖变化时重建，
   // 避免每个 token 批次都重建 Tooltip/Select 子树。
   const composerUsage = snapshot?.usage ?? null;
-  const composerPhase = snapshot?.control.phase ?? null;
   const handleSelectModelTrace = useCallback(
     (nextProvider: string, nextModel: string, sourceModel: ModelSelectionSource | null) =>
       runUserAction({
@@ -1915,8 +1743,6 @@ function ConversationComposerImpl({
             modelSelectionView={modelSelectionView}
             modelSelectionState={modelSelectionState}
             modelSelectionReload={modelSelectionReload}
-            sessionId={sessionId ?? null}
-            phase={composerPhase}
             provider={provider}
             draftMode={draftMode}
             draftConfig={draftConfig}
@@ -1926,7 +1752,6 @@ function ConversationComposerImpl({
             onConfigPickerOpenChange={handleConfigPickerOpenChange}
             onSelectModel={handleSelectModelTrace}
             onSelectThought={onSelectThought}
-            onSwitchMode={onSwitchMode}
             onRecoverCustomModelSelection={onRecoverCustomModelSelection}
             onSendCompressionCommand={onSendCompressionCommand}
           />
@@ -1971,7 +1796,6 @@ function ConversationComposerImpl({
     [
       canSend,
       activeConfigPicker,
-      composerPhase,
       composerUsage,
       disabled,
       draftConfig,
@@ -1979,7 +1803,6 @@ function ConversationComposerImpl({
       handleStopClick,
       handleSendButtonClick,
       handleConfigPickerOpenChange,
-      mode,
       handleSelectModelTrace,
       modelSelectionReload,
       modelSelectionState,
@@ -1987,16 +1810,12 @@ function ConversationComposerImpl({
       onSelectThought,
       onRecoverCustomModelSelection,
       onSendCompressionCommand,
-      onSwitchMode,
       pending,
       provider,
       modifierTooltip,
       resolvedSendTooltipShortcut,
       resolvedSendTooltipTitle,
       sendTooltipOpen,
-      sendShortcut,
-      sendTooltipTitle,
-      sessionId,
       showStopControl,
       stopTooltipTitle,
       workspaceIdentity,
@@ -2010,8 +1829,6 @@ function ConversationComposerImpl({
     () => (
       <>
         <V4ComposerModeSwitch
-          workspacePath={workspacePath}
-          workspaceIdentity={workspaceIdentity}
           provider={provider}
           draftConfig={draftConfig}
           disabled={disabled}
@@ -2075,7 +1892,7 @@ function ConversationComposerImpl({
         centered && "max-w-2xl",
       )}
     >
-      {/* 旧 ChatViewComposer 同款隐藏 file input（web/无 native picker 平台回退）。 */}
+      {/* 桌面与 Web 共用文件选择器；桌面提交时仍保留真实路径。 */}
       <input
         ref={attachmentsApi.attachmentInputRef}
         type="file"
@@ -2091,7 +1908,6 @@ function ConversationComposerImpl({
           <ChatErrorBanner
             error={visibleError}
             onDismiss={onDismissError}
-            // 3007 自动重试一次仍失败时给手动入口；文案与动作同源（request-security-edition）。
             onRetry={visibleError.code === "3007" ? onRetryCaptcha : undefined}
             retryLabel={
               visibleError.code === "3007"
@@ -2124,6 +1940,7 @@ function ConversationComposerImpl({
           </div>
         ) : null}
         <ChatPromptEditor
+          key={configPickerScopeKey}
           workspacePath={workspacePath}
           workspaceIdentity={workspaceIdentity}
           taskId={sessionId}

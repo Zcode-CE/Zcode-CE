@@ -135,13 +135,8 @@ export function createOnboardingRecordService(
         let file: OnboardingRecordFile;
         if (existing) {
           if (existing.deviceMid !== deviceMid) {
-            logger.warn(
-              undefined,
-              "deviceMid mismatch, keep existing:",
-              existing.deviceMid,
-              "incoming:",
-              deviceMid,
-            );
+            // 两侧标识可能分别是设备 ID 和浏览器指纹。只记判定与处置，避免裸值随日志外发。
+            logger.warn(undefined, "deviceMid mismatch, keep existing onboarding record identity");
           }
           file = existing;
         } else {

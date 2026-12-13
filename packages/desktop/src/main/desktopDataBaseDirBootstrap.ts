@@ -1,11 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { setDataBaseDir } from "@zcode/services/node";
-
-function resolveBootstrapSettingsFile(homePath: string = homedir()): string {
-  return join(homePath, ".zcode", "v2", "setting.json");
-}
+import { getSettingsFile, setDataBaseDir } from "@zcode/services/node";
 
 function extractBootstrapDataBaseDir(rawValue: unknown): string | null {
   if (!rawValue || typeof rawValue !== "object") {
@@ -21,9 +15,7 @@ function extractBootstrapDataBaseDir(rawValue: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function readBootstrapDataBaseDirFromDisk(
-  settingsFile: string = resolveBootstrapSettingsFile(),
-): string | null {
+function readBootstrapDataBaseDirFromDisk(settingsFile: string = getSettingsFile()): string | null {
   if (!existsSync(settingsFile)) {
     return null;
   }

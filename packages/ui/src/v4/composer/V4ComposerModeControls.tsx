@@ -49,15 +49,10 @@ function V4ComposerModeSwitchImpl({
   onSwitchMode,
 }: Pick<
   V4ComposerToolbarProps,
-  | "workspacePath"
-  | "workspaceIdentity"
-  | "provider"
-  | "draftConfig"
-  | "disabled"
-  | "activeConfigPicker"
-  | "onConfigPickerOpenChange"
-  | "onSwitchMode"
->) {
+  "provider" | "draftConfig" | "disabled" | "activeConfigPicker" | "onConfigPickerOpenChange"
+> & {
+  onSwitchMode: (mode: string) => void;
+}) {
   const { intl } = useZCodeIntl();
   // 确认作用域跟随草稿回调换代：切走任务后旧确认不能把权限写进新选中的会话。
   const confirmMode = useYoloModeConfirmation(disabled ? null : onSwitchMode, draftConfig?.mode);

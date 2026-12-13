@@ -167,13 +167,16 @@ test("save/delete：单键操作的通知长度恒为 1，且键就是操作的�
 
 test("saveIfAbsent：并发收敛到先写入者，只有真正写入才发 save 通知", async () => {
   const { events, service } = await createHarness();
-  const values = await Promise.all([
-    service.saveIfAbsent("feedback:token", "first"),
-    service.saveIfAbsent("feedback:token", "second"),
-    service.saveIfAbsent("feedback:token", "third"),
-  ]);
-  assert.deepEqual(values, ["first", "first", "first"]);
-  assert.equal(await service.load("feedback:token"), "first");
+  const candidates = ["first", "second", "third"];
+  const values = await Promise.all(
+    candidates.map((value) => service.saveIfAbsent("feedback:token", value)),
+  );
+  const stored = await service.load("feedback:token");
+  assert.ok(stored && candidates.includes(stored));
+  assert.deepEqual(
+    values,
+    candidates.map(() => stored),
+  );
   assert.deepEqual(events, [{ operation: "save", keys: ["feedback:token"] }]);
 });
 

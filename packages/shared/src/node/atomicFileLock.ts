@@ -1,3 +1,4 @@
+// Modified by ZCode: Windows 建锁权限竞争复用等待预算，Linux 区分复用的 PID。
 import { ZCODE_FILE_LOCK_TIMEOUT_ERROR_CODE } from "../errors.js";
 import { mkdir, readFile, readdir, rmdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,14 +16,28 @@ function getErrorCode(error: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
-function isFileExistsError(error: unknown): boolean {
-  return getErrorCode(error) === "EEXIST";
+function isPermissionError(code: string | undefined): boolean {
+  return code === "EACCES" || code === "EPERM";
 }
 
 interface FileLockMetadata {
   createdAt: number | null;
   pid: number | null;
+  startTicks?: number;
 }
+
+// 崩溃重启后同一 PID 可能已属于其他进程。/proc 的第 22 个字段为启动时刻，
+// 进程名可含空格或右括号；取不到时保留仅凭 PID 判断的旧语义。
+async function readLinuxStartTicks(pid: number): Promise<number | undefined> {
+  const record = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => undefined);
+  if (!record) return undefined;
+  const end = record.lastIndexOf(")");
+  if (end < 0) return undefined;
+  const ticks = Number(record.slice(end + 2).split(" ", 20)[19]);
+  return Number.isSafeInteger(ticks) && ticks >= 0 ? ticks : undefined;
+}
+
+let ownStartTicks: Promise<number | undefined> | undefined;
 
 function parseLockTimestamp(value: unknown, observedAt: number): number | null {
   return typeof value === "number" &&
@@ -35,8 +50,14 @@ function parseLockTimestamp(value: unknown, observedAt: number): number | null {
 
 function parseLockMetadata(raw: string, observedAt: number): FileLockMetadata {
   try {
-    const parsed = JSON.parse(raw) as { createdAt?: unknown; pid?: unknown };
+    const parsed = JSON.parse(raw) as { createdAt?: unknown; pid?: unknown; startTicks?: unknown };
     return {
+      startTicks:
+        typeof parsed.startTicks === "number" &&
+        Number.isSafeInteger(parsed.startTicks) &&
+        parsed.startTicks >= 0
+          ? parsed.startTicks
+          : undefined,
       // 非有限、负数或明显未来的 createdAt 会让 ownerless 锁永久达不到 stale。
       // 元数据非法时交给调用方回退到同样受校验的文件 mtime。
       createdAt: parseLockTimestamp(parsed.createdAt, observedAt),
@@ -74,6 +95,13 @@ async function isOwnerFileReclaimable(
   const observedAt = Date.now();
   const raw = await readFile(ownerFile, "utf-8");
   const metadata = parseLockMetadata(raw, observedAt);
+  if (metadata.pid !== null) {
+    if (!isProcessAlive(metadata.pid)) return true;
+    if (metadata.startTicks === undefined || process.platform !== "linux") return false;
+    const ticks = await readLinuxStartTicks(metadata.pid);
+    return ticks !== undefined && ticks !== metadata.startTicks;
+  }
+
   let createdAt = metadata.createdAt;
   if (createdAt === null) {
     const ownerStat = await stat(ownerFile);
@@ -81,9 +109,7 @@ async function isOwnerFileReclaimable(
       parseLockTimestamp(ownerStat.mtimeMs, observedAt) ??
       observeLockInstance(ownerFile, ownerStat, observedAt);
   }
-  const ownerExited = metadata.pid !== null && !isProcessAlive(metadata.pid);
-  const ownerlessLockIsStale = metadata.pid === null && observedAt - createdAt >= ownerlessGraceMs;
-  return ownerExited || ownerlessLockIsStale;
+  return observedAt - createdAt >= ownerlessGraceMs;
 }
 
 async function removeAbandonedLock(
@@ -183,6 +209,10 @@ export async function acquireFileLock(
   const ownerFile = join(lockFile, `owner-${token}.json`);
   const payload = `${JSON.stringify({
     pid: process.pid,
+    startTicks:
+      process.platform === "linux"
+        ? await (ownStartTicks ??= readLinuxStartTicks(process.pid))
+        : undefined,
     createdAt: Date.now(),
     token,
   })}\n`;
@@ -227,43 +257,30 @@ export async function acquireFileLock(
         await rm(ownerFile, { force: true }).catch(() => {});
         await rmdir(lockFile).catch(() => {});
       }
-      const lostCreatedLock = createdLock && getErrorCode(error) === "ENOENT";
-      if (!isFileExistsError(error) && !lostCreatedLock) {
+      const code = getErrorCode(error);
+      // Windows 的目录删除尚未完成时，mkdir 可能暂报权限错误。
+      // 这不能证明原锁失效，也不能把登记 owner 时的真实权限错误当作竞争。
+      const pendingDelete = !createdLock && process.platform === "win32" && isPermissionError(code);
+      if (!pendingDelete && code !== "EEXIST" && !(createdLock && code === "ENOENT")) {
         throw error;
       }
 
-      // 等待者自身已等待多久不能证明当前锁 stale，否则旧锁释放后可能误删
-      // 后来 writer 的新锁。这里只回收 owner 已退出或无 PID 且超过短 grace 的锁，
-      // 其余竞争等待到 maxWaitMs，并保留明确的权限错误或锁超时。
-      const elapsedMs = Date.now() - startedAt;
-      if (elapsedMs >= maxWaitMs) {
-        // 旧顺序会在达到 maxWaitMs 后仍先做一次 stale 回收。
-        // 损坏 ownerless 锁可能恰好在这次检查跨过 grace，导致超时 waiter 越过
-        // 等待上限删除后来 writer 的锁。达到上限后直接超时，避免跨实例误删。
-        const removalErrorCode = getErrorCode(lastRemovalError);
-        if (removalErrorCode === "EACCES" || removalErrorCode === "EPERM") {
-          throw lastRemovalError;
-        }
-        throw createFileLockTimeoutError(filePath, lockFile, elapsedMs, error);
-      }
-      const removalAttempt = await removeAbandonedLock(
-        lockFile,
-        effectiveOwnerlessGraceMs,
-        observeLockInstance,
-      );
-      if (removalAttempt.removed) {
-        continue;
-      }
-      if (removalAttempt.error) {
-        lastRemovalError = removalAttempt.error;
+      // 等待时间不代表当前锁的年龄。到期后禁止再回收，避免误删后来写入方的新锁。
+      if (!pendingDelete && Date.now() - startedAt < maxWaitMs) {
+        const removal = await removeAbandonedLock(
+          lockFile,
+          effectiveOwnerlessGraceMs,
+          observeLockInstance,
+        );
+        if (removal.removed) continue;
+        if (removal.error) lastRemovalError = removal.error;
       }
 
-      const remainingMs = Math.max(maxWaitMs - elapsedMs, 0);
-      if (retryDelaysMs.length === 0 || remainingMs === 0) {
-        const removalErrorCode = getErrorCode(lastRemovalError);
-        if (removalErrorCode === "EACCES" || removalErrorCode === "EPERM") {
-          throw lastRemovalError;
-        }
+      const elapsedMs = Date.now() - startedAt;
+      const remainingMs = maxWaitMs - elapsedMs;
+      if (retryDelaysMs.length === 0 || remainingMs <= 0) {
+        if (pendingDelete) throw error;
+        if (isPermissionError(getErrorCode(lastRemovalError))) throw lastRemovalError;
         throw createFileLockTimeoutError(filePath, lockFile, elapsedMs, lastRemovalError ?? error);
       }
 

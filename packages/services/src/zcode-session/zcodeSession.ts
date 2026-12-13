@@ -5,16 +5,12 @@ import type {
   ZCodeDeliveryKind,
   ZCodeMessageWithParts,
   ModelSelection,
-  ZCodePermissionRequestParams,
-  ZCodeUserInputRequestParams,
-  ZCodeUserInputResponse,
   ZCodeSessionInfo,
   ZCodeSessionImportHistory,
   ZCodeSessionEvent,
   ZCodeSessionMode,
   ZCodeSessionPersistence,
   ZCodeSessionStateSnapshot,
-  ZCodeStateUpdatedNotification,
   ZCodeWorkspacePresentation,
 } from "@zcode/shared";
 import { createServiceDescriptor } from "#src/descriptors.js";
@@ -49,7 +45,7 @@ export interface ZCodeSessionResumeParams extends ZCodeTaskTarget {
   thoughtLevel?: string;
   mcpServers?: ZCodeAgentMcpServer[];
   /**
-   * 默认广播 resume 得到的历史快照，并让 shadow 订阅请求初始 snapshot。
+   * 默认广播恢复得到的历史快照。
    * 续聊发送前的 runtime 预恢复会关闭它，避免旧终态快照覆盖本地已开始的新输入运行态。
    */
   broadcastSnapshot?: boolean;
@@ -92,28 +88,6 @@ export interface ZCodeSessionSetModeParams extends ZCodeTaskTarget {
   mode: ZCodeSessionMode;
   expectedRevision?: number;
 }
-
-export interface ZCodeSessionSubscribeParams extends ZCodeTaskTarget {
-  deliveryKind: ZCodeDeliveryKind;
-  afterSeq?: number;
-  includeSnapshot?: boolean;
-  eventCoalescing?: {
-    mode: "background-summary";
-    intervalMs?: number;
-  };
-}
-
-export type ZCodeSessionServiceEvent =
-  | { type: "session.event"; event: ZCodeSessionEvent }
-  | { type: "state.updated"; notification: ZCodeStateUpdatedNotification }
-  | { type: "permission.request"; request: ZCodePermissionRequestParams }
-  | { type: "userInput.request"; request: ZCodeUserInputRequestParams }
-  | {
-      type: "userInput.response";
-      requestId: string;
-      response: ZCodeUserInputResponse;
-    }
-  | { type: "snapshot"; snapshot: ZCodeSessionStateSnapshot };
 
 export interface ZCodeSessionInitializeResult {
   available: boolean;

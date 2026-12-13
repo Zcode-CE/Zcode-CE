@@ -43,11 +43,12 @@ export const SortableWorkspaceSidebarItem = memo(function SortableWorkspaceSideb
   isExpanded: boolean;
   activateTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
-  toggleWorkspaceExpanded: (workspacePath: string) => void;
+  toggleWorkspaceExpanded: (workspaceKey: string) => void;
   onSelectTask: (
     targetWorkspacePath: string,
     taskId: string,
     targetWorkspaceIdentity?: string,
+    expectedUnreadAt?: number,
   ) => void;
   onStartDraftInWorkspace: (targetWorkspacePath: string, targetWorkspaceIdentity?: string) => void;
   taskItems: ZCodeTaskMeta[];

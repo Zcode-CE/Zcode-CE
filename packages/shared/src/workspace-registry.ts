@@ -1,14 +1,9 @@
 import { z } from "zod";
 
-/**
- * 工作区注册表（M1.1/M1.2）：服务端持有「可见工作区集合」的唯一真相源。
- *
- * 背景与决策见 docs/development/workspace-registry.md：现在可见集合来自客户端设置
- * （lastWorkspaceSession 23 条），而服务端数据侧有 52/53 个 workspace，导致「会话看起来丢了」
- * 与多客户端不一致。本模块只定义数据形状与纯选择规则，不含任何读写实现，便于两侧复用。
- */
+/** 只通知各端重读，列表内容以宿主生成的下一份快照为准。 */
+export const WORKSPACE_REGISTRY_CHANGED_BROADCAST_CHANNEL = "workspace-registry:changed";
 
-/** 注册表条目的来源标记（可多源并存，合并时取并集）。 */
+/** 服务端注册表的来源标记，合并时取并集。规则见 docs/development/workspace-registry.md。 */
 export const WORKSPACE_REGISTRY_SOURCES = [
   "task-index",
   "session-store",
@@ -24,24 +19,9 @@ export const workspaceRegistryEntrySchema = z.object({
   workspaceIdentity: z.string().trim().min(1).optional(),
   firstSeenAt: z.number().int().nonnegative(),
   lastActivityAt: z.number().int().nonnegative(),
-  /** 持久层的可见会话/任务条数（不依赖 runtime，用于「未启动」时也能如实显示有什么）。 */
+  /** 含归档的历史登记峰值。侧栏当前可打开的数量用 activeSessionCount。 */
   sessionCount: z.number().int().nonnegative(),
-  /**
-   * 其中未归档的会话条数 —— 与侧栏会话列表（只列未归档）同一口径。
-   *
-   * 为什么两个口径并存：sessionCount 不过滤 archived 是有意设计（保证「只有归档任务」的
-   * workspace 也在注册表里，见 workspaceRegistryRepo.ts 顶部注释），而侧栏展开后只显示未归档
-   * 会话。若只报 sessionCount，就会出现「说已有 N 个会话、点开是空的」（实测本机 52 个在册
-   * 工作区里 24 个如此）。因此展示用的数字必须取本字段。
-   *
-   * 口径取舍（有意接受，不是漏算）：本字段数的是 archived = 0，含置顶；侧栏 workspace 视图的
-   * 列表走 timeline 口径（!pinned && !archived）。因此用户置顶某会话时，本字段会比该视图的列表多 1。
-   * 不改成排除 pinned 的理由：置顶会话在「置顶区」里本来就可见；反过来若排除 pinned 就会出现
-   * 「注册表说 0 个、展开后置顶区有一条」——把「说多了」换成「说少了」，而说 0 会让用户以为会话
-   * 丢了，正是本能力要消灭的观感（workspace-registry.md §1）。两害相权取其轻。
-   *
-   * 兼容：老库升级后该列为 0，由随后的枚举 upsert 用 tasks 表真实计数覆盖（见 0005 迁移注释）。
-   */
+  /** 未归档数包含置顶项。普通列表不含置顶项；仅有归档的工作区仍在册，计数为零。 */
   activeSessionCount: z.number().int().nonnegative(),
   sources: z.array(workspaceRegistrySourceSchema).min(1),
 });
@@ -64,8 +44,10 @@ export function resolveWorkspaceRegistryKey(params: {
  * 不同的「默认视图」，那正是本任务要消灭的多客户端不一致。
  */
 export const workspaceRegistryListResultSchema = z.object({
-  /** 注册表全集（按最近活动降序）。 */
+  /** 可见的注册表全集（按最近活动降序）。 */
   entries: z.array(workspaceRegistryEntrySchema),
+  /** 防止客户端把隐藏的已打开标签当成尚未登记的目录补回侧栏。 */
+  hiddenKeys: z.array(z.string().min(1)).optional(),
   /** 默认视图 = 最近活跃窗口 ∪ 置顶（服务端计算，客户端只渲染）。 */
   defaultView: z.array(workspaceRegistryEntrySchema),
   /** 本次使用的活跃窗口天数（便于客户端展示与排查口径差异）。 */

@@ -63,9 +63,8 @@ export function normalizeReasoning(
 }
 
 /**
- * 非流式结果按 AI SDK result.content 的顺序给 reasoning、text、tool-call 编号
- * （上游 v3.18.2 docs/design/v2/model/assistant-block-order.md），跳过 tool-result、source、file 等其他类型。
- * 与已规范化的 text / reasoning / toolCalls 对不上时不编号，返回 undefined，调用方按旧数据处理。
+ * 非流式结果按 SDK content 的顺序给思考、正文、调用和终态编号。
+ * 预览和 SDK 本地校验错误不是服务端结果；块对不上时整组不编号，调用方按旧数据处理。
  */
 export function orderGeneratedContent(
   result: AiSdkGenerateTextResult,
@@ -73,41 +72,45 @@ export function orderGeneratedContent(
     text: string;
     reasoning?: ModelReasoningContentBlock[];
     toolCalls?: ModelTextResult["toolCalls"];
+    toolResults?: ModelToolResult[];
   },
 ): ModelTextContentBlock[] | undefined {
-  const content = (result as unknown as { content?: unknown[] }).content;
+  const content = result.content;
   if (!Array.isArray(content)) return undefined;
   const reasoning = normalized.reasoning ?? [];
-  const toolCallById = new Map((normalized.toolCalls ?? []).map((call) => [call.id, call]));
   const textBlocks: ModelTextContentBlock[] = [];
-  const reasoningIndices: number[] = [];
-  const toolIndices = new Map<string, number>();
-  let nextBlockIndex = 0;
+  const order: { blockIndex?: number }[] = [];
+  let reasoningIndex = 0;
+  let callIndex = 0;
+  let resultIndex = 0;
   for (const part of content) {
-    const record = asRecord(part);
-    const type = stringProperty(record, "type");
-    if (type === "reasoning" && typeof record?.text === "string") {
-      reasoningIndices.push(nextBlockIndex++);
-    } else if (type === "text" && typeof record?.text === "string") {
-      textBlocks.push({ type: "text", text: record.text, blockIndex: nextBlockIndex++ });
-    } else if (type === "tool-call") {
-      const toolCallId = stringProperty(record, "toolCallId");
-      if (toolCallId) toolIndices.set(toolCallId, nextBlockIndex);
-      nextBlockIndex++;
+    if (part.type === "reasoning") {
+      const block = reasoning[reasoningIndex++];
+      if (!block || block.text !== part.text) return undefined;
+      order.push(block);
+    } else if (part.type === "text") {
+      const block: ModelTextContentBlock = { type: "text", text: part.text };
+      textBlocks.push(block);
+      order.push(block);
+    } else if (part.type === "tool-call") {
+      const call = normalized.toolCalls?.[callIndex++];
+      if (!call || call.id !== part.toolCallId) return undefined;
+      order.push(call);
+    } else if (isFinalToolResult(part)) {
+      const output = normalized.toolResults?.[resultIndex++];
+      if (!output || output.id !== part.toolCallId) return undefined;
+      order.push(output);
     }
   }
   if (
-    reasoningIndices.length !== reasoning.length ||
-    textBlocks.map((block) => block.text).join("") !== normalized.text ||
-    toolIndices.size !== toolCallById.size ||
-    [...toolCallById.keys()].some((id) => !toolIndices.has(id))
-  ) {
+    reasoningIndex !== reasoning.length ||
+    callIndex !== (normalized.toolCalls?.length ?? 0) ||
+    textBlocks.map((block) => block.text).join("") !== normalized.text
+  )
     return undefined;
-  }
-  reasoning.forEach((block, index) => {
-    block.blockIndex = reasoningIndices[index];
+  order.forEach((block, index) => {
+    block.blockIndex = index;
   });
-  for (const [id, blockIndex] of toolIndices) toolCallById.get(id)!.blockIndex = blockIndex;
   return textBlocks;
 }
 
@@ -203,6 +206,11 @@ export function toModelStreamEvent(chunk: TextStreamPart<ToolSet>): ModelStreamE
       };
     }
 
+    case "tool-result":
+    case "tool-error":
+      if (chunk.providerExecuted !== true || !isFinalToolResult(chunk)) return undefined;
+      return { type: "tool_result", toolResult: normalizeToolResult(chunk) };
+
     case "finish":
       return {
         type: "finish",
@@ -262,47 +270,64 @@ export function normalizeToolCalls(
   });
 }
 
+type ContentPart = AiSdkGenerateTextResult["content"][number];
+type ToolOutput = Extract<ContentPart, { type: "tool-result" | "tool-error" }>;
+
+function isFinalToolResult(part: ContentPart): part is ToolOutput {
+  // SDK 把参数校验失败也包装成 tool-error，只有 providerExecuted 才是服务端终态。
+  return (
+    (part.type === "tool-result" && !part.preliminary) ||
+    (part.type === "tool-error" && part.providerExecuted === true)
+  );
+}
+
+function normalizeToolResult(
+  value: ToolOutput & { id?: string; name?: string; result?: unknown; isError?: boolean },
+): ModelToolResult {
+  return {
+    id: value.toolCallId ?? value.id ?? crypto.randomUUID(),
+    name: value.toolName ?? value.name ?? "unknown",
+    input: value.input,
+    // error 是供应商的结构化载荷，不能字符串化；显式 null 也不能回退到旧 result。
+    output:
+      value.type === "tool-error"
+        ? value.error
+        : value.output !== undefined
+          ? value.output
+          : value.result,
+    ...(value.type === "tool-error" || value.isError ? { isError: true } : {}),
+    providerExecuted: value.providerExecuted,
+    providerMetadata: isRecord(value.providerMetadata) ? value.providerMetadata : undefined,
+  };
+}
+
 export function normalizeToolResults(
   result: AiSdkGenerateTextResult,
   normalizedToolCalls?: ModelTextResult["toolCalls"],
 ): ModelToolResult[] | undefined {
-  const toolResults = (result as unknown as { toolResults?: unknown[] }).toolResults;
-  if (!Array.isArray(toolResults)) return undefined;
-  const normalizedInputByToolCallId = new Map(
-    (normalizedToolCalls ?? []).map((toolCall) => [toolCall.id, toolCall.input]),
-  );
-
-  const normalized = toolResults.map((toolResult) => {
-    const value = toolResult as {
-      toolCallId?: string;
-      id?: string;
-      toolName?: string;
-      name?: string;
-      input?: unknown;
-      output?: unknown;
-      result?: unknown;
-      providerExecuted?: boolean;
-      providerMetadata?: unknown;
-    };
-
-    const id = value.toolCallId ?? value.id ?? crypto.randomUUID();
-    return {
-      id,
-      name: value.toolName ?? value.name ?? "unknown",
-      // AI SDK 会为 invalid tool-call 生成携带原始 input 的 tool-error。
-      // 复用同 id final call 的归一化结果，避免 malformed string/null 从 toolResults 泄漏。
-      input: normalizedInputByToolCallId.has(id)
-        ? normalizedInputByToolCallId.get(id)
-        : value.input,
-      output: value.output ?? value.result,
-      providerExecuted: value.providerExecuted,
-      providerMetadata: isRecord(value.providerMetadata)
-        ? (value.providerMetadata as Record<string, unknown>)
-        : undefined,
-    };
-  });
-
-  return normalized.length > 0 ? normalized : undefined;
+  // SDK 6 的 toolResults getter 只含成功项；从 content 取终态才能保留失败和交错顺序。
+  let outputs: ModelToolResult[] | undefined;
+  if (Array.isArray(result.content)) {
+    for (const part of result.content) {
+      if (isFinalToolResult(part)) (outputs ??= []).push(normalizeToolResult(part));
+    }
+  }
+  if (!outputs) {
+    // 老版本只提供聚合结果，可能没有 type 字段。
+    const legacy = result.toolResults;
+    if (!Array.isArray(legacy)) return undefined;
+    for (const part of legacy) {
+      if (!part.type || isFinalToolResult(part)) (outputs ??= []).push(normalizeToolResult(part));
+    }
+  }
+  if (outputs && normalizedToolCalls?.length) {
+    // 与流式 assembler 一致，使用同 id final call 的归一化参数，不重复解析。
+    const inputs = new Map(normalizedToolCalls.map((call) => [call.id, call.input]));
+    for (const output of outputs) {
+      if (inputs.has(output.id)) output.input = inputs.get(output.id);
+    }
+  }
+  return outputs;
 }
 
 export function normalizeSources(result: AiSdkGenerateTextResult): ModelSource[] | undefined {

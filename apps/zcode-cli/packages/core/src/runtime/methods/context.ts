@@ -77,11 +77,14 @@ export async function getSkillCatalog(
   this: AgentRuntimeInternal,
   traceContext: TraceContext,
 ): Promise<SkillLoadOutcome> {
-  // Composer 曾独立扫描磁盘，所以运行中的 Session 会看到 AgentRuntime
-  // 尚未加载的新 Skill。先经过 runtime 唯一的 context 初始化门，再返回防御性副本，
-  // 让 UI 与本 Session 实际可用的 Skill 保持同一快照；新 runtime 会自然重新发现。
+  // 首次初始化已经发现过一次。后续只读请求不能覆盖在途 Turn 的目录，也不能用
+  // 调用方提供的工作区另建端口，否则会绕开会话的技能开关与附加目录。
+  const initialized = this.contextInitialized;
   await this.ensureContextInitialized(traceContext);
-  const outcome = this.skillLoadOutcome ?? {
+  const current = initialized
+    ? await this.discoverSkillsForContext(traceContext)
+    : this.skillLoadOutcome;
+  const outcome = current ?? {
     skills: [],
     diagnostics: [],
     totalDiscovered: 0,
@@ -215,13 +218,13 @@ export async function discoverSkillsForContext(
   this: AgentRuntimeInternal,
   traceContext: TraceContext,
 ): Promise<SkillLoadOutcome | undefined> {
-  if (!this.skillPort) {
+  if (!this.skillPort || !this.registry.has("Skill")) {
     return undefined;
   }
 
   try {
     const outcome = await this.skillPort.discoverSkills({
-      workingDirectory: this.workingDirectory,
+      workingDirectory: this.workspaceRoot,
       trace: traceContext,
     });
     this.logger?.debug("Skills discovered", {
@@ -308,42 +311,24 @@ export function extractToolCallsFromResult(
   this: AgentRuntimeInternal,
   result: any,
 ): ModelToolCall[] {
-  const toolCalls: ModelToolCall[] = [];
-
-  // Try different result formats
-  const responses = result.responses ?? result.finishReasons ?? [];
-
-  for (const response of responses) {
-    if (response.toolCalls && Array.isArray(response.toolCalls)) {
-      for (const tc of response.toolCalls) {
-        toolCalls.push({
-          id: tc.id,
-          name: tc.name ?? tc.toolName,
-          input: tc.input,
-          providerExecuted: tc.providerExecuted,
-          // 块序号随调用一起进历史：提交 assistant 时 buildAssistantEntries 需要它。
-          ...(tc.blockIndex !== undefined ? { blockIndex: tc.blockIndex } : {}),
-        });
-      }
+  const nested = result.responses ?? result.finishReasons ?? [];
+  if (!nested.length && !result.toolCalls?.length) return [];
+  const calls = new Map<string, ModelToolCall>();
+  // 旧 adapter 把同一调用同时放在 responses 和扁平列表。服务端标志优先，不能重复调度。
+  function collect(items?: (ModelToolCall & { toolName?: string })[]) {
+    if (!Array.isArray(items)) return;
+    for (const call of items) {
+      const previous = calls.get(call.id);
+      if (previous && (previous.providerExecuted || !call.providerExecuted)) continue;
+      calls.set(
+        call.id,
+        call.name == null && call.toolName !== undefined ? { ...call, name: call.toolName } : call,
+      );
     }
   }
-
-  // Also check for flat tool_calls array
-  if (result.toolCalls && Array.isArray(result.toolCalls)) {
-    for (const tc of result.toolCalls) {
-      if (!toolCalls.find((c) => c.id === tc.id)) {
-        toolCalls.push({
-          id: tc.id,
-          name: tc.name ?? tc.toolName,
-          input: tc.input,
-          providerExecuted: tc.providerExecuted,
-          ...(tc.blockIndex !== undefined ? { blockIndex: tc.blockIndex } : {}),
-        });
-      }
-    }
-  }
-
-  return toolCalls;
+  for (const response of nested) collect(response.toolCalls);
+  collect(result.toolCalls);
+  return [...calls.values()];
 }
 
 export function shouldStreamModelText(this: AgentRuntimeInternal): boolean {

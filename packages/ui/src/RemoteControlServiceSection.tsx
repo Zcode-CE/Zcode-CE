@@ -63,24 +63,27 @@ export function RemoteControlServiceSection({
   const { intl } = useZCodeIntl();
   const t = useCallback((id: string) => intl.formatMessage({ id }), [intl]);
   const confirmDialog = useConfirmDialog();
-  const [rotating, setRotating] = useState(false);
+  const [rotation, setRotation] = useState<"idle" | "running" | "done" | "failed">("idle");
+  const rotating = rotation === "running";
   const [switching, setSwitching] = useState(false);
 
   const rotateToken = useCallback(async () => {
-    if (!onRotateToken) return;
+    if (!running || !onRotateToken) return;
     const confirmed = await confirmDialog({
       title: t("remotePanel.confirm.rotateToken.title"),
       description: t("remotePanel.confirm.rotateToken.body"),
+      confirmLabel: t("remotePanel.action.rotateToken"),
       confirmVariant: "destructive",
     });
     if (!confirmed) return;
-    setRotating(true);
+    setRotation("running");
     try {
       await onRotateToken();
-    } finally {
-      setRotating(false);
+      setRotation("done");
+    } catch {
+      setRotation("failed");
     }
-  }, [confirmDialog, onRotateToken, t]);
+  }, [confirmDialog, onRotateToken, running, t]);
 
   const switchToLoopback = useCallback(async () => {
     if (!onSwitchToLoopback) return;
@@ -126,11 +129,11 @@ export function RemoteControlServiceSection({
             variant="outline"
             size="sm"
             data-testid={REMOTE_CONTROL_LISTEN_SCOPE_TEST_ID + "-loopback"}
-            disabled={switching}
+            disabled={switching || rotating}
             className="[@media(pointer:coarse)]:min-h-11"
             onClick={() => void switchToLoopback()}
           >
-            {t("remotePanel.listen.loopback")}
+            {t("remotePanel.listen.switchToLoopback")}
           </Button>
         ) : null}
       </div>
@@ -153,34 +156,38 @@ export function RemoteControlServiceSection({
           className="w-40 [@media(pointer:coarse)]:min-h-11"
           onChange={(event) => onPortChange(event.target.value)}
         />
-        <span className="text-ui-caption text-foreground-subtle">
-          {port.trim() === ""
-            ? t("remotePanel.listen.portAuto")
-            : t("remotePanel.listen.customPort")}
-        </span>
       </div>
 
       {/*
         令牌轮换：桌面专属（spec §6.5 决策④）。没有动作就整块不渲染 ——
         这一行是"Web 面板不暴露轮换入口"的可执行形式。
       */}
-      {onRotateToken ? (
+      {running && onRotateToken ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
             variant="outline"
             size="sm"
             data-testid={REMOTE_CONTROL_ROTATE_TOKEN_TEST_ID}
-            disabled={rotating}
+            disabled={rotating || switching}
             className="[@media(pointer:coarse)]:min-h-11"
             onClick={() => void rotateToken()}
           >
             <KeyRoundIcon aria-hidden="true" className="size-3.5" />
             {rotating ? t("remotePanel.action.rotatingToken") : t("remotePanel.action.rotateToken")}
           </Button>
-          <span className="min-w-0 text-ui-caption text-foreground-subtle">
+          <span className="min-w-32 flex-1 text-ui-caption text-foreground-subtle">
             {t("remotePanel.danger.sharedToken")}
           </span>
+          {rotation === "failed" ? (
+            <p role="alert" className="w-full text-ui-base text-destructive">
+              {t("remotePanel.action.rotationFailed")}
+            </p>
+          ) : rotation === "done" ? (
+            <p role="status" className="w-full text-ui-caption text-foreground-subtle">
+              {t("remotePanel.action.rotated")}
+            </p>
+          ) : null}
         </div>
       ) : null}
     </section>

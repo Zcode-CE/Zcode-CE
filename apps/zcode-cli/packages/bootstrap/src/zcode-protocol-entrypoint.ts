@@ -39,6 +39,7 @@ import {
   createOfficialMcpTrustedOriginRegistry,
   OFFICIAL_MCP_DEV_TRUSTED_ORIGINS_ENV,
   ZCODE_WORKSPACE_IDENTITY_ENV,
+  ZCODE_WORKSPACE_PATH_ENV,
   resolveRuntimeZCodeEndpointOrigin,
 } from "@zcode/shared";
 import { ZCodeProtocolAgentServer } from "./zcode-protocol/server.js";
@@ -186,18 +187,15 @@ export async function runZCodeProtocolAgent(
     // 与下面 trustedOrigins 的 resolveZCodeApiOrigin 必须是同一个表达式，否则两侧判定分叉。
     const resolveZCodeApiOrigin = (): string =>
       resolveRuntimeZCodeEndpointOrigin(options.env ?? process.env);
-    const workspaceIdentity = (options.env ?? process.env)[ZCODE_WORKSPACE_IDENTITY_ENV]?.trim();
+    const workspaceIdentity = runtimeEnv[ZCODE_WORKSPACE_IDENTITY_ENV]?.trim();
     const officialMcpAuth = {
       authHeadersPort: createOfficialMcpAuthHeadersPort({
         resolveContext: () => officialMcpAuthContext,
-        // workspaceKey 必须遵守仓库约定 `workspaceIdentity?.trim() || workspacePath`，
-        // 否则同路径不同 identity 的远端 workspace 在审计上下文里无法区分。
-        // 注意：agent 进程当前没有 identity 来源，因此实际多为 undefined，key 退化为 path；
-        // 详见 official-mcp-auth-port.ts 的"剩余缺口"说明。
-        resolveWorkspace: ({ workspaceIdentity, workspacePath }) => {
-          const path = workspacePath ?? options.cwd;
+        // 审计与会话使用同一业务工作区，进程启动目录可能是宿主指定的回退目录。
+        resolveWorkspace: (request) => {
+          const path = request.workspacePath ?? runtimeEnv[ZCODE_WORKSPACE_PATH_ENV] ?? options.cwd;
           if (!path) return undefined;
-          const identity = workspaceIdentity?.trim();
+          const identity = request.workspaceIdentity?.trim() || workspaceIdentity;
           return {
             ...(identity ? { workspaceIdentity: identity } : {}),
             workspaceKey: identity || path,
@@ -364,4 +362,3 @@ export async function runZCodeProtocolAgent(
     });
   }
 }
-

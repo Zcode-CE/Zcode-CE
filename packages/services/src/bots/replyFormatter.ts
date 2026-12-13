@@ -1,11 +1,15 @@
-/* eslint-disable max-lines -- Bot bot reply formatter 集中维护第三方消息的文本颗粒度、工具摘要和权限摘要，避免 provider 间文案分叉。 */
+// Modified by ZCode: 权限摘要与选项使用同一份请求预览（Apache-2.0）。
 import type {
   ZCodePermissionRequest,
   ZCodeStreamEvent,
   ZCodeTaskChangeSummary,
   Locale,
 } from "@zcode/shared";
-import { getCompactToolCallSummary, getPermissionRequestPreview } from "@zcode/shared";
+import {
+  getCompactToolCallSummary,
+  getPermissionRequestPreview,
+  type PermissionRequestPreview,
+} from "@zcode/shared";
 import { normalizeBotMessageLocale } from "./messages.js";
 
 export interface BotReplyToolCallState {
@@ -183,17 +187,9 @@ function formatBotDiffCount(changeStat: { added: number; removed: number }): str
   return parts.join(" ");
 }
 
-function formatPermissionRequestHeader(
-  request: Pick<ZCodePermissionRequest, "title" | "description" | "kind" | "raw">,
-  options?: BotReplyFormatOptions,
-): string {
-  const preview = getPermissionRequestPreview(request);
-  return `${t(options?.locale, "permissionRequired")}\n${formatPermissionRequestTitle(request, preview, options)}`;
-}
-
 function formatPermissionRequestTitle(
   request: Pick<ZCodePermissionRequest, "title" | "description" | "kind" | "raw">,
-  preview: ReturnType<typeof getPermissionRequestPreview>,
+  preview: PermissionRequestPreview,
   options?: BotReplyFormatOptions,
 ): string {
   if (request.kind !== "edit" || (preview.scope !== "file" && preview.fileChanges.length === 0)) {
@@ -215,7 +211,7 @@ function formatPermissionRequestTitle(
 
 function formatEditPermissionKindLabel(
   request: Pick<ZCodePermissionRequest, "title" | "description" | "kind" | "raw">,
-  preview: ReturnType<typeof getPermissionRequestPreview>,
+  preview: PermissionRequestPreview,
   locale?: Locale,
 ): string {
   const rawText = [
@@ -320,9 +316,9 @@ export function formatBotToolCallReply(
 export function formatBotPermissionRequestSummary(
   request: Pick<ZCodePermissionRequest, "title" | "description" | "kind" | "raw">,
   options?: BotReplyFormatOptions,
+  preview: PermissionRequestPreview = getPermissionRequestPreview(request),
 ): string {
-  const preview = getPermissionRequestPreview(request);
-  const header = formatPermissionRequestHeader(request, options);
+  const header = `${t(options?.locale, "permissionRequired")}\n${formatPermissionRequestTitle(request, preview, options)}`;
   if (preview.command) {
     return `${header}\n${formatMarkdownInlineCode(truncateMiddleText(preview.command))}`;
   }

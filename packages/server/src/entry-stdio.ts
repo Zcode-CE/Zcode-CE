@@ -61,6 +61,12 @@ async function main() {
     environmentConfigRoot: getAppConfigDir(),
     content: readBundledZCodeBuiltinProviderConfig(),
   });
+  // ACK 后没有剩余帧时，暂停的 stdin 仍可能在以上异步初始化期间发出 end。
+  // 这里到注册退出监听之间没有 await，已断开的客户端无需再创建服务。
+  if (process.stdin.readableEnded) {
+    log("stdin closed during initialization");
+    return;
+  }
   const { authorityModeParseResult, services } = createStdioServices({
     env: process.env,
     zcodeBuiltinProviderConfigFilePath,
@@ -82,8 +88,8 @@ async function main() {
     dispose: () => disposeServiceResourcesAndWait(services),
     exit: (code) => process.exit(code),
   });
-  // ready 日志必须在退出监听注册之后；否则 SSH 恰好在 ready 后断开时，
-  // SIGHUP/SIGTERM 仍可能落入 Node 默认处理并绕过 Agent cleanup。
+  // 必须等 RPC 与退出监听都接管后再恢复读取，否则初始化期间的首帧或 EOF 会丢失。
+  process.stdin.resume();
   log("stdio mode ready");
 }
 
@@ -93,36 +99,39 @@ function waitForAck(): Promise<HelloAckMessage> {
       reject(new Error("Handshake timeout: no hello-ack received within 10s"));
     }, 10_000);
 
-    let buffer = "";
+    const parts: Buffer[] = [];
+    const onEnd = () => {
+      clearTimeout(timeout);
+      reject(new Error("Handshake ended before hello-ack"));
+    };
     const onData = (chunk: Buffer) => {
-      buffer += chunk.toString("utf-8");
-      const newlineIdx = buffer.indexOf("\n");
-      if (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        // Remove listener — remaining data in buffer will be consumed by RPC
-        process.stdin.removeListener("data", onData);
-        clearTimeout(timeout);
+      const newline = chunk.indexOf(0x0a);
+      if (newline < 0) {
+        parts.push(chunk);
+        return;
+      }
 
-        try {
-          const rawValue = JSON.parse(line);
-          const result = helloAckMessageSchema.safeParse(rawValue);
-          if (!result.success) {
-            reject(new Error(`Invalid hello-ack: ${formatZodError(result.error)}`));
-            return;
-          }
-          const msg = result.data as HelloAckMessage;
-          // If there's remaining data after the newline, push it back
-          const remaining = buffer.slice(newlineIdx + 1);
-          if (remaining.length > 0) {
-            process.stdin.unshift(Buffer.from(remaining, "utf-8"));
-          }
-          resolve(msg);
-        } catch (err) {
-          reject(new Error(`Failed to parse hello-ack: ${err}`));
+      // 只移除 data 监听不会暂停流。ACK 后可能同包携带二进制 RPC，不能经 UTF-8 往返。
+      process.stdin.pause();
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      clearTimeout(timeout);
+      const tail = chunk.subarray(0, newline);
+      parts.push(tail);
+      const line = parts.length === 1 ? tail : Buffer.concat(parts);
+      try {
+        const result = helloAckMessageSchema.safeParse(JSON.parse(line.toString("utf8")));
+        if (!result.success) {
+          reject(new Error(`Invalid hello-ack: ${formatZodError(result.error)}`));
+          return;
         }
+        if (chunk.length > newline + 1) process.stdin.unshift(chunk.subarray(newline + 1));
+        resolve(result.data);
+      } catch (error) {
+        reject(new Error(`Failed to parse hello-ack: ${error}`));
       }
     };
-
+    process.stdin.once("end", onEnd);
     process.stdin.on("data", onData);
   });
 }

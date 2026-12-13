@@ -96,12 +96,7 @@ export interface IOnboardingRecordService {
 /** 工厂入参：userId 解析注入（正式装配用 oauthCredentialRepo，测试用桩）。 */
 export interface CreateOnboardingRecordServiceOptions {
   loadUserId: () => Promise<string | null>;
-  /**
-   * 本机是否已有任务。用于判定"老用户"——老用户升级到本版后不应被当成新用户引导。
-   *
-   * 不传时跳过该分支（等价于"没有本地任务"）。生产装配必须传：
-   * `node.ts` 用 `taskIndexRepo.listTaskMetas({})` 非空实现，与官方 `hasExistingLocalTask` 同义。
-   */
+  /** 生产环境检查本机索引中是否有未删除的任务，包含归档任务。未注入时跳过该判定。 */
   hasExistingLocalTask?: () => Promise<boolean>;
   /**
    * 记录文件不存在时，新建文件要固化的 deviceMid 从哪里来。

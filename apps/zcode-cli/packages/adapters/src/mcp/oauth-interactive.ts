@@ -118,6 +118,7 @@ async function leadAuthorization(
     transactionTtlMs: number;
   },
 ): Promise<McpInteractiveAuthorizationOutcome> {
+  input.signal?.throwIfAborted();
   const state = randomBytes(24).toString("base64url");
   const callbackPath = normalizeCallbackPath(input.config.redirectPath, input.serverName);
   // 每次授权都重新 listen(0)。彻底放弃端口复用：listener 在整个连接期长期存活，复用必撞；
@@ -148,16 +149,30 @@ async function leadAuthorization(
     openAuthorizationUrl: input.openAuthorizationUrl,
     requestedScope: input.requestedScope,
     serverName: input.serverName,
+    signal: input.signal,
     state,
     transactionTtlMs: context.transactionTtlMs,
   });
 
   try {
-    const redirected = await auth(provider, {
+    // SDK 的 discovery、注册和换码不会继承回调等待的取消信号。保留 SDK 自己的请求取消，
+    // 再绑定实际连接的寿命；单个租约的等待预算不控制这个共享事务。
+    const { signal, fetchFn = fetch } = input;
+    const fetchAuthorization: FetchLike = (url, init) => {
+      if (!signal) return fetchFn(url, init);
+      return fetchFn(url, {
+        ...init,
+        signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+      });
+    };
+    const authOptions = {
       serverUrl: input.serverUrl,
       ...(input.requestedScope ? { scope: input.requestedScope } : {}),
       ...(input.resourceMetadataUrl ? { resourceMetadataUrl: input.resourceMetadataUrl } : {}),
-      ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
+      fetchFn: fetchAuthorization,
+    };
+    const redirected = await auth(provider, {
+      ...authOptions,
       ...(input.forceReauthorization ? { forceReauthorization: true } : {}),
     });
     if (redirected === "AUTHORIZED") {
@@ -177,12 +192,9 @@ async function leadAuthorization(
     const authorizationCode = callbackParams.get("code") ?? callback.code;
     const issuerParam = callbackParams.get("iss");
     await auth(provider, {
-      serverUrl: input.serverUrl,
+      ...authOptions,
       authorizationCode,
       ...(issuerParam ? { iss: issuerParam } : {}),
-      ...(input.requestedScope ? { scope: input.requestedScope } : {}),
-      ...(input.resourceMetadataUrl ? { resourceMetadataUrl: input.resourceMetadataUrl } : {}),
-      ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
     });
     input.logger?.info("MCP OAuth authorization completed", {
       event: "mcp.oauth.authorization.completed",
@@ -230,6 +242,7 @@ async function followAuthorization(
     if (pending && pending.authorizationUrl !== projectedUrl) {
       // 设置页与 session 是独立 lease，leader 的 onAuthorizationRequired 回调对 follower
       // 不可见；follower 必须从共享 pending 键把同一个授权 URL 投影到自己的状态。
+      input.signal?.throwIfAborted();
       projectedUrl = pending.authorizationUrl;
       await input.onAuthorizationRequired?.({
         authorizationUrl: pending.authorizationUrl,
@@ -270,6 +283,7 @@ class InteractiveAuthorizationProvider implements OAuthClientProvider {
   /** 编排层算好的最终 scope（step-up 时为并集）；DCR 与 authorize 请求必须用同一个值。 */
   private readonly requestedScope?: string;
   private readonly serverName: string;
+  private readonly signal?: AbortSignal;
   private readonly stateValue: string;
   private readonly transactionId: string;
   private readonly transactionTtlMs: number;
@@ -290,6 +304,7 @@ class InteractiveAuthorizationProvider implements OAuthClientProvider {
     openAuthorizationUrl?: (context: McpOAuthAuthorizationContext) => Promise<void> | void;
     requestedScope?: string;
     serverName: string;
+    signal?: AbortSignal;
     state: string;
     transactionTtlMs: number;
   }) {
@@ -304,6 +319,7 @@ class InteractiveAuthorizationProvider implements OAuthClientProvider {
     this.openAuthorizationUrl = input.openAuthorizationUrl;
     this.requestedScope = input.requestedScope;
     this.serverName = input.serverName;
+    this.signal = input.signal;
     this.stateValue = input.state;
     this.transactionId = createHash("sha256").update(input.state).digest("hex");
     this.transactionTtlMs = input.transactionTtlMs;
@@ -358,6 +374,8 @@ class InteractiveAuthorizationProvider implements OAuthClientProvider {
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
+    // 响应可能已到达但尚未交给 provider；回收后不再开始发布，已开始的原子写仍等到完成再放锁。
+    this.signal?.throwIfAborted();
     const clientInformation = this.clientInformation();
     if (!clientInformation) {
       throw new Error(`Missing MCP OAuth client information for ${this.serverName}`);
@@ -381,6 +399,7 @@ class InteractiveAuthorizationProvider implements OAuthClientProvider {
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
+    this.signal?.throwIfAborted();
     const context: McpOAuthAuthorizationContext = {
       authorizationUrl: authorizationUrl.toString(),
       redirectUrl: this.redirectUrl,
@@ -401,8 +420,10 @@ class InteractiveAuthorizationProvider implements OAuthClientProvider {
       callbackPort: Number(new URL(this.redirectUrl).port),
       status: "waiting",
     });
+    this.signal?.throwIfAborted();
     await this.onAuthorizationRequired?.(context);
     // 默认只暴露 URL，等用户在设置页点击授权；自动拉起浏览器会打断当前操作。
+    this.signal?.throwIfAborted();
     await this.openAuthorizationUrl?.(context);
   }
 

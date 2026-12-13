@@ -1,11 +1,11 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import type { WorkflowRunState } from "@zcode/shared/zcode-protocol-v4";
 import type { PhaseBinder } from "@/components/workflow-graph/instance-phases.js";
 import { phaseNameMatches } from "@/components/workflow-graph/phase-name.js";
 import type { WorkflowCausalityGraphData } from "@/components/workflow-graph/types.js";
 
 /**
- * 一站观察到的东西（docs/dynamic-workflow/presentation.md「The timeline model」「Past six
- * participants」）：落在这一站站点上的实例，加上界在这一站花掉的表外条目。
+ * 一站观察到的东西：落在这一站站点上的实例，加上界在这一站花掉的表外条目。
  *
  * 住在时间线模型之外，与 timeline-bands.ts 同一个理由（主文件的 max-lines 门），也同一条纪律：
  * 纯函数、无 React、无 DOM、无时间。
@@ -60,8 +60,7 @@ export function stationUnlisted(
 type WorkflowRunPhaseEntry = NonNullable<WorkflowRunState["phases"]>[number];
 
 /**
- * 一站的进入记录：按名字关联（`phaseNameMatches`，docs/dynamic-workflow/presentation.md
- * 追记 2026-09-05；规则 2026-09-09 抽到 phase-name.ts，与实例绑定共用一条）。同一个 128 字
+ * 一站的进入记录：按名字关联（`phaseNameMatches`，与实例绑定共用规则）。同一个 128 字
  * 前缀下可能有两条记录，精确的那条优先。
  */
 export function phaseEntryFor(

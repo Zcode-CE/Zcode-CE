@@ -1,17 +1,4 @@
-/**
- * 远端常驻 daemon 的重连状态机（第二阶段）。
- *
- * 语义边界（Lead 决策 #4）：
- * - 只有 daemon 存活期内 的重连才算「恢复」：daemon 重启后 pty/agent scope 全丢
- *   （SPIKE §4.5 实测 `Terminal not found: 0`），所以 `generation`/`pid` 变化必须标成
- *   `needs-rebuild`，不能假装恢复成功；
- * - 重连只重跑 probe → admission → ticket → ws（端口每次启动都变），绝不静默切回 stdio：
- *   那会另起一个 server 进程，语义混乱；
- * - 重试耗尽或遇到不可重试的失败（未安装/不兼容/起不来）⇒ `disconnected` 并给出可操作原因
- *   （含 `coreLogPath`，指向 `<serverRoot>/run/core.log`）。
- *
- * 本模块是纯逻辑：所有 IO 由 `deps.reconnect` 注入，延迟/随机数/时钟也可注入 ⇒ 测试不碰真 sshd。
- */
+/** 只恢复同一常驻进程的连接。身份变化要求重建；断线重试不启动新服务，也不切回 stdio。 */
 
 // 权威定义在 @zcode/shared：host 产生、main 转发、renderer 展示共用同一结构。
 import type { RemoteDaemonIdentity, RemoteDaemonReconnectState } from "@zcode/shared";
@@ -19,7 +6,12 @@ export type { RemoteDaemonIdentity, RemoteDaemonReconnectState };
 
 /** 一次重连尝试的结果。success 时带回新的 daemon 身份，用于判断「同一 daemon」还是「重启过」。 */
 export type DaemonReconnectAttempt =
-  | { ok: true; identity: RemoteDaemonIdentity }
+  | {
+      ok: true;
+      identity: RemoteDaemonIdentity;
+      /** 还未交给 registry 时，取消、换代或身份不符都要释放候选。 */
+      discard?: () => void;
+    }
   | {
       ok: false;
       /** 与 daemon 传输的不可用分类对齐；not-installed/unsupported/incompatible 不重试。 */
@@ -28,18 +20,20 @@ export type DaemonReconnectAttempt =
       coreLogPath?: string;
     };
 
-export interface RemoteDaemonReconnectDeps {
+export interface RemoteDaemonReconnectDeps<
+  Result extends DaemonReconnectAttempt = DaemonReconnectAttempt,
+> {
   /** 执行一次完整重连（probe → admission → ticket → ws）。失败要返回分类而不是抛错。 */
-  reconnect: () => Promise<DaemonReconnectAttempt>;
+  reconnect: () => Promise<Result>;
   /**
    * 把重连后的新连接挂回窗口（registry 换 handle + renderer 端口换代）。
    * 成功才算 recovered；失败必须降级为 needs-rebuild（不谎报）。未提供视为不支持 re-attach。
    */
   reattach?: (
-    identity: RemoteDaemonIdentity,
+    candidate: Result & { ok: true },
   ) => Promise<{ ok: true } | { ok: false; reason: string }>;
   onStateChange?: (state: RemoteDaemonReconnectState) => void;
-  /** 重试上限（Lead 定的 3–5 区间，默认 4）。 */
+  /** 重试上限，默认 4。 */
   maxAttempts?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
@@ -61,26 +55,36 @@ const DEFAULT_BASE_DELAY_MS = 500;
 const DEFAULT_MAX_DELAY_MS = 8_000;
 
 /** 这些失败重试也没有意义：不是瞬断，而是 daemon 不在/不兼容/起不来。 */
-const NON_RETRYABLE: ReadonlySet<DaemonReconnectAttempt extends never ? never : string> = new Set([
+const NON_RETRYABLE: ReadonlySet<string> = new Set([
   "not-installed",
   "unsupported",
   "incompatible",
   "start-failed",
 ]);
 
-function sameIdentity(
-  previous: { generation?: number; pid?: number },
-  next: { generation?: number; pid?: number },
-): boolean {
-  // 两个字段都缺失时无法判断是否重启：按「同一 daemon」处理（保守：不谎报重建）。
-  if (previous.generation === undefined && previous.pid === undefined) return true;
-  if (previous.generation !== undefined && next.generation !== undefined) {
-    return previous.generation === next.generation;
-  }
-  if (previous.pid !== undefined && next.pid !== undefined) {
-    return previous.pid === next.pid;
-  }
-  return true;
+function isReconnectCandidate(
+  result: DaemonReconnectAttempt,
+): result is Extract<DaemonReconnectAttempt, { ok: true }> {
+  return result.ok;
+}
+
+function sameIdentity(previous: RemoteDaemonIdentity, next: RemoteDaemonIdentity): boolean {
+  // Supervisor 重启后 generation 可重新从 1 开始；只比较代号会把新进程的空会话当成旧会话。
+  if (previous.serverId !== next.serverId) return false;
+  const hasGeneration = previous.generation !== undefined && next.generation !== undefined;
+  const hasPid = previous.pid !== undefined && next.pid !== undefined;
+  return (
+    (hasGeneration || hasPid) &&
+    (!hasGeneration || previous.generation === next.generation) &&
+    (!hasPid || previous.pid === next.pid)
+  );
+}
+
+function processIdentity({ generation, pid }: RemoteDaemonIdentity) {
+  return {
+    ...(generation !== undefined ? { generation } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+  };
 }
 
 /** 指数退避：base, base*2, base*4 … 截断到 maxDelayMs。 */
@@ -89,15 +93,17 @@ export function reconnectDelayMs(attempt: number, baseDelayMs: number, maxDelayM
   return Math.min(raw, maxDelayMs);
 }
 
-export function createRemoteDaemonReconnectController(
-  deps: RemoteDaemonReconnectDeps,
+export function createRemoteDaemonReconnectController<Result extends DaemonReconnectAttempt>(
+  deps: RemoteDaemonReconnectDeps<Result>,
 ): RemoteDaemonReconnectController {
   const maxAttempts = Math.max(1, deps.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
   const baseDelayMs = Math.max(1, deps.baseDelayMs ?? DEFAULT_BASE_DELAY_MS);
   const maxDelayMs = Math.max(baseDelayMs, deps.maxDelayMs ?? DEFAULT_MAX_DELAY_MS);
   const sleep =
     deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  let cancelled = false;
+  // 单个布尔值会被下一次 start 重置，旧连接/旧端口的迟到结果就能覆盖新一轮。
+  let round = 0;
+  const cancelled = { kind: "disconnected", reason: "重连已取消" } as const;
   let state: RemoteDaemonReconnectState | null = null;
 
   const emit = (next: RemoteDaemonReconnectState): RemoteDaemonReconnectState => {
@@ -108,11 +114,10 @@ export function createRemoteDaemonReconnectController(
 
   return {
     async start(previous, triggerReason) {
-      cancelled = false;
+      const current = ++round;
       let lastReason = triggerReason;
       let lastCoreLogPath: string | undefined = previous.coreLogPath;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        if (cancelled) return emit({ kind: "disconnected", reason: "重连已取消" });
         // 第一次立即尝试（断线瞬间隧道抖动通常直接成功），之后按指数退避。
         // nextDelayMs 报的是「本次尝试之前等了多久」，UI 直接展示即可。
         const nextDelayMs =
@@ -124,67 +129,44 @@ export function createRemoteDaemonReconnectController(
           nextDelayMs,
           reason: lastReason,
         });
-        if (nextDelayMs > 0) {
-          await sleep(nextDelayMs);
-          if (cancelled) return emit({ kind: "disconnected", reason: "重连已取消" });
-        }
+        if (nextDelayMs > 0) await sleep(nextDelayMs);
+        if (current !== round) return cancelled;
         const result = await deps.reconnect();
-        if (result.ok) {
-          if (sameIdentity(previous, result.identity)) {
-            // 同一 daemon：还要把新连接挂回窗口，渲染进程的 services 引用才会指向新连接。
-            if (deps.reattach) {
-              emit({ kind: "reattaching", reason: "re-attaching new connection to window" });
-              const reattached = await deps.reattach(result.identity);
-              if (!reattached.ok) {
-                // re-attach 失败：连接没回来，绝不能报 recovered。
-                return emit({
-                  kind: "needs-rebuild",
-                  reason: "重连成功但无法接回窗口：" + reattached.reason,
-                  previous: {
-                    ...(previous.generation !== undefined
-                      ? { generation: previous.generation }
-                      : {}),
-                    ...(previous.pid !== undefined ? { pid: previous.pid } : {}),
-                  },
-                  current: {
-                    ...(result.identity.generation !== undefined
-                      ? { generation: result.identity.generation }
-                      : {}),
-                    ...(result.identity.pid !== undefined ? { pid: result.identity.pid } : {}),
-                  },
-                  identity: result.identity,
-                  ...((result.identity.coreLogPath ?? previous.coreLogPath)
-                    ? { coreLogPath: result.identity.coreLogPath ?? previous.coreLogPath }
-                    : {}),
-                });
-              }
+        if (current !== round) {
+          if (result.ok) result.discard?.();
+          return cancelled;
+        }
+        if (isReconnectCandidate(result)) {
+          const identity = result.identity;
+          const coreLogPath = identity.coreLogPath ?? previous.coreLogPath;
+          let reason: string | undefined;
+          if (!sameIdentity(previous, identity)) {
+            result.discard?.();
+            reason = "无法确认仍是同一 daemon 进程，请重新加载工作区";
+          } else if (deps.reattach) {
+            emit({ kind: "reattaching", reason: "re-attaching new connection to window" });
+            if (current !== round) {
+              result.discard?.();
+              return cancelled;
             }
+            // 自此候选的释放责任交给接管方。旧 ACK 不得再关闭下一轮已经换上的连接。
+            const reattached = await deps.reattach(result);
+            if (current !== round) return cancelled;
+            if (!reattached.ok) reason = "重连成功但无法接回窗口：" + reattached.reason;
+          }
+          if (reason) {
             return emit({
-              kind: "recovered",
-              identity: {
-                ...result.identity,
-                ...(previous.coreLogPath ? { coreLogPath: previous.coreLogPath } : {}),
-              },
+              kind: "needs-rebuild",
+              reason,
+              previous: processIdentity(previous),
+              current: processIdentity(identity),
+              identity,
+              ...(coreLogPath ? { coreLogPath } : {}),
             });
           }
-          // daemon 重启过：pty/agent scope 都没了，标成「需重建」。
           return emit({
-            kind: "needs-rebuild",
-            reason: "daemon 已重启，之前的会话不再存在",
-            previous: {
-              ...(previous.generation !== undefined ? { generation: previous.generation } : {}),
-              ...(previous.pid !== undefined ? { pid: previous.pid } : {}),
-            },
-            current: {
-              ...(result.identity.generation !== undefined
-                ? { generation: result.identity.generation }
-                : {}),
-              ...(result.identity.pid !== undefined ? { pid: result.identity.pid } : {}),
-            },
-            identity: result.identity,
-            ...((result.identity.coreLogPath ?? previous.coreLogPath)
-              ? { coreLogPath: result.identity.coreLogPath ?? previous.coreLogPath }
-              : {}),
+            kind: "recovered",
+            identity: coreLogPath ? { ...identity, coreLogPath } : identity,
           });
         }
         lastReason = result.reason;
@@ -204,7 +186,8 @@ export function createRemoteDaemonReconnectController(
       });
     },
     cancel() {
-      cancelled = true;
+      round++;
+      if (state?.kind === "reconnecting" || state?.kind === "reattaching") state = cancelled;
     },
     current() {
       return state;

@@ -1,11 +1,11 @@
 import type { Dispatch, SetStateAction } from "react";
 import type { IPlatformService, RemoteWorkspaceSessionEntry } from "@zcode/shared";
-import { stripRemoteTargetSecrets } from "@zcode/shared";
+import { buildRemoteWorkspaceIdentity, stripRemoteTargetSecrets } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import { toast } from "@/components/ui/toast.js";
 import {
   buildRemoteWorkspaceSessionMutation,
-  buildRemoteWorkspaceIdentity,
+  type RemoteWorkspaceSessionMutation,
   createRemoteTargetFromSnapshot,
   resolveRemoteWorkspaceSessionIdentity,
 } from "@/lib/remoteWorkspaceHistory.js";
@@ -14,8 +14,6 @@ import {
   bindRemoteWorkspaceIdentity,
   bindRemoteWorkspacePath,
 } from "@/store/remoteWorkspaceSessionStore.js";
-import { refreshRemotePinnedTasksForSession } from "@/store/remotePinnedTaskStore.js";
-import { refreshRemoteTimelineTasksForSession } from "@/store/remoteTimelineTaskStore.js";
 
 /** 把 UI 最终确定的 canonical workspacePath/workspaceIdentity 绑定回 main/host 的 logical session。 */
 export type BindRemoteWorkspaceSessionContextFn = (params: {
@@ -52,7 +50,7 @@ type ManualReconnectRemoteWorkspaceParams = {
     },
   ) => void;
   commitRemoteWorkspaceSessionMutation: (
-    mutation: ReturnType<typeof buildRemoteWorkspaceSessionMutation>,
+    mutation: RemoteWorkspaceSessionMutation,
   ) => Promise<RemoteWorkspaceSessionEntry>;
   getRemoteSessions: () => RemoteWorkspaceSessionEntry[];
   logger: Pick<typeof logger, "warn">;
@@ -218,19 +216,18 @@ export async function reconnectRemoteWorkspaceHistoryEntry({
         touchOpenedAt: true,
       }),
     );
-    await Promise.all([
-      refreshRemotePinnedTasksForSession({
-        sessionId,
-        workspacePath: resolvedWorkspacePath,
-        workspaceIdentity: resolvedWorkspaceIdentity,
-      }),
-      refreshRemoteTimelineTasksForSession({
-        sessionId,
-        workspacePath: resolvedWorkspacePath,
-        workspaceIdentity: resolvedWorkspaceIdentity,
-      }),
-    ]);
   } catch (error) {
+    if (
+      shouldKeepReconnectedWorkspace &&
+      !shouldKeepReconnectedWorkspace({
+        workspacePath: resolvedWorkspacePath,
+        workspaceIdentity: resolvedWorkspaceIdentity,
+      })
+    ) {
+      // 已取消的连接不能在关闭后把过期错误或已裁剪的凭据引用写回历史。
+      if (options?.throwOnFailure) throw error;
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
     logger.warn("[Root] 手动重连远程 workspace 失败", {
       workspacePath: resolvedWorkspacePath,

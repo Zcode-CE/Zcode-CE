@@ -1,7 +1,6 @@
 import { FolderOpen, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
-  isDataBaseDirForbiddenWindowsInstallDirError,
   TID_SETTINGS_DATA_BASE_DIR_BROWSE,
   TID_SETTINGS_DATA_BASE_DIR_INPUT,
   TID_SETTINGS_DATA_BASE_DIR_SAVE,
@@ -26,16 +25,13 @@ export function DataBaseDirControl({
   const effectiveDir = dataBaseDir || defaultHomeDir;
   const [localDataBaseDir, setLocalDataBaseDir] = useState(effectiveDir);
   const [isPickingDataBaseDir, setIsPickingDataBaseDir] = useState(false);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [errorMessageId, setErrorMessageId] = useState("settings.dataBaseDirCopyFailed");
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "error">("idle");
 
   useEffect(() => {
-    if (saveState !== "saved") {
-      setLocalDataBaseDir(effectiveDir);
-    }
-  }, [effectiveDir, saveState]);
+    setLocalDataBaseDir(effectiveDir);
+  }, [effectiveDir]);
 
-  const isDirty = localDataBaseDir.trim() !== effectiveDir;
+  const isDirty = localDataBaseDir !== effectiveDir;
   const isSaving = saveState === "saving";
 
   const handleBrowseDataBaseDir = useCallback(async () => {
@@ -46,50 +42,43 @@ export function DataBaseDirControl({
         return;
       }
 
-      // 之前这里允许手输任意字符串，用户填错路径后仍会触发整份数据复制。
-      // 这里改成只接受系统目录弹窗返回的真实文件夹路径，先更新草稿值，再由“保存”统一触发迁移，
-      // 避免把“浏览目录”和“执行数据迁移”这两个风险不同的动作混在一起。
       setLocalDataBaseDir(selectedDir);
-      if (saveState !== "idle") {
-        setSaveState("idle");
-      }
+      setSaveState("idle");
+    } catch {
+      setSaveState("error");
     } finally {
       setIsPickingDataBaseDir(false);
     }
-  }, [onSelectDataBaseDir, saveState]);
+  }, [onSelectDataBaseDir]);
 
   const handleSave = useCallback(async () => {
-    const trimmed = localDataBaseDir.trim();
-    const newValue = trimmed === defaultHomeDir ? "" : trimmed;
     setSaveState("saving");
     try {
-      await onDataBaseDirChange(newValue);
-      setSaveState("saved");
-    } catch (error) {
-      setErrorMessageId(
-        isDataBaseDirForbiddenWindowsInstallDirError(error)
-          ? "settings.dataBaseDirForbiddenInstallDir"
-          : "settings.dataBaseDirCopyFailed",
-      );
+      // 确认后主进程会关闭窗口。能返回这里的是取消或未通过预检，保留草稿方便重选。
+      await onDataBaseDirChange(localDataBaseDir);
+      setSaveState("idle");
+    } catch {
       setSaveState("error");
     }
-  }, [defaultHomeDir, localDataBaseDir, onDataBaseDirChange]);
+  }, [localDataBaseDir, onDataBaseDirChange]);
 
   return (
-    <div className="flex w-[320px] min-w-0 flex-col gap-2">
+    <div className="flex w-full min-w-0 max-w-[320px] flex-col gap-2">
       <div className="flex items-center gap-2">
         <FolderOpen className="size-4 shrink-0 text-foreground-subtle" />
         <Input
           size="lg"
           data-testid={TID_SETTINGS_DATA_BASE_DIR_INPUT}
           value={localDataBaseDir}
+          aria-label={intl.formatMessage({ id: "settings.dataBaseDir" })}
+          title={localDataBaseDir}
           readOnly
           disabled={isSaving || isPickingDataBaseDir}
           placeholder={intl.formatMessage({ id: "settings.dataBaseDirPlaceholder" })}
           className="flex-1 font-mono"
         />
       </div>
-      <div className="flex items-center justify-end gap-2">
+      <div className="flex flex-wrap items-center justify-end gap-2">
         <Button
           type="button"
           variant="outline"
@@ -104,13 +93,14 @@ export function DataBaseDirControl({
           type="button"
           size="sm"
           data-testid={TID_SETTINGS_DATA_BASE_DIR_SAVE}
+          aria-label={intl.formatMessage({ id: "settings.dataBaseDirChange" })}
           disabled={!isDirty || isSaving || isPickingDataBaseDir}
           onClick={() => void handleSave()}
         >
           {isSaving ? (
             <Loader2 className="size-4 animate-spin" />
           ) : (
-            intl.formatMessage({ id: "settings.dataBaseDirSave" })
+            intl.formatMessage({ id: "settings.dataBaseDirChange" })
           )}
         </Button>
       </div>
@@ -118,25 +108,19 @@ export function DataBaseDirControl({
         <p
           data-testid={TID_SETTINGS_DATA_BASE_DIR_STATUS}
           data-state="saving"
+          role="status"
           className="text-ui-base text-foreground-subtle"
         >
           {intl.formatMessage({ id: "settings.dataBaseDirCopying" })}
         </p>
-      ) : saveState === "saved" ? (
-        <p
-          data-testid={TID_SETTINGS_DATA_BASE_DIR_STATUS}
-          data-state="saved"
-          className="text-ui-base text-amber-600 dark:text-amber-400"
-        >
-          {intl.formatMessage({ id: "settings.dataBaseDirRestartRequired" })}
-        </p>
       ) : saveState === "error" ? (
         <p
+          role="alert"
           data-testid={TID_SETTINGS_DATA_BASE_DIR_STATUS}
           data-state="error"
           className="text-ui-base text-destructive"
         >
-          {intl.formatMessage({ id: errorMessageId })}
+          {intl.formatMessage({ id: "settings.dataBaseDirCopyFailed" })}
         </p>
       ) : null}
     </div>

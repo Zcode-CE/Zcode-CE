@@ -1,27 +1,8 @@
 /**
- * 示例 4: Remote 远程连接 —— 模拟 SSH/WSL/Docker 的完整流程
+ * 示例 4: 用内存 socket 模拟 SSH 地址解析后的远程文件服务。
  *
- * 这个示例模拟了 VS Code Remote 的完整架构：
- *
- * [客户端 (本地 VS Code)]
- *     ↓ authority = "ssh+myserver"
- * [RemoteAuthorityResolver] → { host: "192.168.1.100", port: 8080 }
- *     ↓
- * [RemoteSocketFactory] → 创建 socket 连接
- *     ↓
- * [PersistentProtocol] → 加 ACK + 心跳 + 重连
- *     ↓
- * [IPCClient] → channel.call('readFile', ...)
- *     ↓ (通过 socket 传输)
- * [服务端 (远程机器)]
- *     ↓
- * [ChannelServer] → fileService.readFile(...)
- *     ↓ (读取远程文件系统)
- * 返回结果
- *
- * 同时演示 URI 转换：
- *   客户端: vscode-remote://ssh+myserver/home/user/file.txt
- *   服务端: file:///home/user/file.txt
+ * RemoteAuthorityResolver → RemoteSocketFactory → SocketProtocol → ChannelClient / ChannelServer
+ * 演示 RPC 调用、文件变更事件和 URI 转换，不建立真实 SSH 隧道或演示鉴权、重连。
  */
 
 import {
@@ -32,7 +13,7 @@ import {
   DisposableStore,
   ChannelServer,
   ChannelClient,
-  IMessagePassingProtocol,
+  SocketProtocol,
   ProxyChannel,
   RemoteConnectionType,
   WebSocketRemoteConnection,
@@ -41,7 +22,6 @@ import {
   ISocketFactory,
   RemoteSocketFactoryService,
   ResolvedAuthority,
-  RemoteConnection,
   createURITransformer,
 } from "../src/index.js";
 
@@ -120,7 +100,7 @@ class SSHAuthorityResolver implements IRemoteAuthorityResolver {
     return {
       authority,
       connectTo: new WebSocketRemoteConnection(config.host, config.port),
-      connectionToken: "mock-token-" + authority,
+      connectionToken: undefined,
     };
   }
 }
@@ -133,18 +113,12 @@ class SSHAuthorityResolver implements IRemoteAuthorityResolver {
 const pendingServerSockets: MockSocket[] = [];
 
 class MockWebSocketFactory implements ISocketFactory<RemoteConnectionType.WebSocket> {
-  supports(connectTo: RemoteConnection & { type: RemoteConnectionType.WebSocket }): boolean {
+  supports(): boolean {
     return true;
   }
 
-  async connect(
-    connectTo: WebSocketRemoteConnection,
-    path: string,
-    query: string,
-  ): Promise<ISocket> {
-    console.log(
-      `  [Socket Factory] Connecting to ${connectTo.host}:${connectTo.port}${path}?${query}`,
-    );
+  async connect(connectTo: WebSocketRemoteConnection, path: string): Promise<ISocket> {
+    console.log(`  [Socket Factory] Connecting to ${connectTo.host}:${connectTo.port}${path}`);
 
     const [clientSocket, serverSocket] = MockSocket.createPair();
     pendingServerSockets.push(serverSocket);
@@ -217,16 +191,12 @@ async function main() {
 
   console.log('\n[2] Resolving remote authority "ssh+myserver"...');
   const resolved = await resolverService.resolveAuthority("ssh+myserver");
-  console.log(`  Result: ${resolved.connectTo}, token: ${resolved.connectionToken}`);
+  console.log(`  Result: ${resolved.connectTo}`);
 
   // ──────── 3. 建立 Socket 连接 ────────
 
   console.log("\n[3] Establishing socket connection...");
-  const clientSocket = await socketFactory.connect(
-    resolved.connectTo,
-    "/",
-    `token=${resolved.connectionToken}`,
-  );
+  const clientSocket = await socketFactory.connect(resolved.connectTo, "/", "");
 
   // 获取模拟的服务端 socket
   const serverSocket = pendingServerSockets.pop()!;
@@ -235,21 +205,8 @@ async function main() {
 
   console.log("\n[4] Setting up remote server...");
 
-  // 简化：直接用 ChannelServer + ChannelClient（不用 IPCServer/IPCClient 的 ctx 握手）
-  // 在真实场景中，这里会有完整的握手、认证流程
-
-  // 创建简单的 protocol（不用 PersistentProtocol 以简化演示）
-  const serverOnMsg = new Emitter<VSBuffer>();
-  const clientOnMsg = new Emitter<VSBuffer>();
-
-  const serverProtocol: IMessagePassingProtocol = {
-    send: (buf: VSBuffer) => setTimeout(() => clientOnMsg.fire(buf), 1),
-    onMessage: serverOnMsg.event,
-  };
-  const clientProtocol: IMessagePassingProtocol = {
-    send: (buf: VSBuffer) => setTimeout(() => serverOnMsg.fire(buf), 1),
-    onMessage: clientOnMsg.event,
-  };
+  const serverProtocol = new SocketProtocol(serverSocket);
+  const clientProtocol = new SocketProtocol(clientSocket);
 
   // 服务端注册远程文件系统 channel
   const remoteFileService = new RemoteFileServiceImpl();
@@ -317,6 +274,8 @@ async function main() {
   sub.dispose();
   client.dispose();
   server.dispose();
+  clientProtocol.dispose();
+  serverProtocol.dispose();
   clientSocket.dispose();
   serverSocket.dispose();
   disposables.dispose();

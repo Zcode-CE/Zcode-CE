@@ -471,8 +471,8 @@ export interface McpPort {
   disconnectServer(name: string): Promise<McpServerStatus | undefined>;
   /**
    * 主动探测连接是否仍然存活，返回 false 表示 transport 已断。
-   * HTTP/SSE MCP 被停掉时不会派发 onclose，status() 会长期停在 connected；
-   * 只有显式 ping 才能把这种"无声死亡"暴露出来。实现可选：未实现时调用方按存活处理。
+   * HTTP 未必有常驻流；即使 SSE 流仍开着，POST 端点也可能已经失效。
+   * 显式刷新时用 ping 探测。实现可选：未实现时调用方按存活处理。
    */
   pingServer?(name: string, options?: { timeoutMs?: number }): Promise<boolean>;
   /** Modified by ZCode:F5。可信配置派生的稳定来源与现有连接代际。断线时不签发新页面凭证。 */

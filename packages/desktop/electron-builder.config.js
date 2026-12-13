@@ -535,16 +535,9 @@ function assertPackagedKoffi(context) {
 /** @type {import("electron-builder").Configuration} */
 export default {
   appId: desktopProductIdentity.appId,
-  // Linux deb 打包（fpm）会校验 package metadata 中的 homepage、author.email、maintainer。
-  // CI 环境下若这些字段缺失会在产物阶段直接失败。这里统一在构建配置补齐，避免依赖外部注入。
   extraMetadata: {
     version: buildMetadata.appVersion,
     zcodeProductFlavor: desktopProductIdentity.flavor,
-    homepage: "https://zcode.z.ai",
-    author: {
-      name: "ZCode",
-      email: "dev@zcode.z.ai",
-    },
   },
   // macOS 签名阶段会对 Electron Framework 下每个语言包逐个 codesign。
   // 默认全量语言会产生大量 locale.pak 签名调用，显著拉长打包时长。
@@ -841,20 +834,21 @@ export default {
   linux: {
     target: ["AppImage", "deb", "rpm", "pacman"],
     artifactName: buildDesktopArtifactName("linux"),
-    // desktop 包名是 scoped package（@zcode/desktop），electron-builder 默认会把
-    // Linux executable/Icon 推成 @zcodedesktop。部分桌面环境无法按这个 icon name 命中
-    // hicolor 图标，最终回退成系统齿轮。这里固定成稳定的小写名称，让 Icon=zcode
-    // 与 /usr/share/icons/hicolor/*/apps/zcode.png 保持一致。
+    // 可执行文件、桌面条目和 hicolor 图标共用身份名。
     executableName: desktopProductIdentity.linuxExecutableName,
     category: "Development",
-    maintainer: "ZCode <dev@zcode.z.ai>",
+    vendor: "ZCode-CE",
+    maintainer: "ZCode-CE <xiaotianjuewo@foxmail.com>",
   },
   deb: {
     // 生产版与 Preview 必须是两个 dpkg package；只改可执行名仍会让安装器把另一版本当成升级替换。
     packageName: desktopProductIdentity.linuxPackageName,
+    // Debian 13 默认安装缺 libasound.so.2，不装推荐包时还缺 libgbm.so.1。
+    // 用 -d 追加而不覆盖 builder 的默认依赖；ALSA 优先选 t64 实包，兼容旧发行版。
+    fpm: ["-d", "libgbm1", "-d", "libasound2t64 | libasound2"],
   },
   pacman: {
-    // 与 deb/rpm 保持相同的 flavor 隔离，避免 Preview/Production 被 pacman 当作同一包覆盖。
+    maintainer: "ZCode-CE <https://github.com/Zcode-CE/Zcode-CE/issues>",
     packageName: desktopProductIdentity.linuxPackageName,
     // 显式列出 Arch 官方仓库可解析的 Electron 运行时依赖，替换 electron-builder
     // 陈旧默认集合，避免安装阶段因已移除包名直接失败。

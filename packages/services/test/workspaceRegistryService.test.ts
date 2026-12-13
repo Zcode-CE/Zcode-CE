@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,33 +13,12 @@ import {
 import { createWorkspaceRegistryRepo } from "../src/session/workspaceRegistryRepo.js";
 import { TaskIndexRepo } from "../src/session/taskIndexRepo.js";
 
-/**
- * 工作区注册表服务（M1.3）的护栏：默认视图口径 + 「列出工作区不产生子进程」。
- *
- * 为什么必须钉住：注册表是侧栏枚举的唯一真相源，而且是**被动订阅**的入口。
- * 一旦这条路径顺带拉起 Agent runtime，「能全看」的成本就会从 ≈14 KB/workspace
- * 变成每个 +20 MB 与一个子进程（50 个外推 ≈1 GB + 50 进程）——
- * 见 docs/development/workspace-registry.md §3.1 与
- * .local/reports/remote/workspace-registry-m1/PUBLISHER-SCALE-MEASUREMENT.md §2。
- */
-
 const DAY = 24 * 60 * 60 * 1000;
 
-/**
- * 本进程直接子进程数。Linux 上读 /proc（node:test 里没有更可靠的跨平台等价物）；
- * 其它平台返回 null，调用方跳过该断言而不是假装通过。
- */
 async function countChildProcesses(): Promise<number | null> {
-  try {
-    const path = `/proc/self/task/${process.pid}/children`;
-    const raw = await readdir("/proc/self/task");
-    assert.ok(raw.length > 0, "自我检查：必须能枚举线程目录");
-    const { readFile } = await import("node:fs/promises");
-    const text = await readFile(path, "utf8");
-    return text.trim().length === 0 ? 0 : text.trim().split(/\s+/).length;
-  } catch {
-    return null;
-  }
+  if (process.platform !== "linux") return null;
+  const text = (await readFile(`/proc/self/task/${process.pid}/children`, "utf8")).trim();
+  return text ? text.split(/\s+/).length : 0;
 }
 
 function withTempDb(run: (db: DatabaseSync, path: string) => void | Promise<void>) {
@@ -77,6 +56,7 @@ function insertTask(
 test("默认视图 = 最近活跃窗口 ∪ 置顶；窗口外的条目只在全集里", async () => {
   const now = 1_800_000_000_000;
   const service = createWorkspaceRegistryService({
+    readHiddenKeys: async () => undefined,
     now: () => now,
     listEntries: async () => [
       {
@@ -122,8 +102,6 @@ test("默认视图 = 最近活跃窗口 ∪ 置顶；窗口外的条目只在全
     "默认视图 = 窗口内 ∪ 置顶，且按最近活动降序",
   );
 
-  // 反向验证锚点：去掉「置顶」这一路后，defaultView 里必须出现 /proj/stale 之外的差异 ——
-  // 即 pinned-stale 会掉出默认视图（此断言随之变红）。
   const withoutPinned = await service.listWorkspaceRegistry();
   assert.ok(
     !withoutPinned.defaultView.some((entry) => entry.workspaceKey === "/proj/pinned-stale"),
@@ -134,6 +112,7 @@ test("默认视图 = 最近活跃窗口 ∪ 置顶；窗口外的条目只在全
 test("坏行被丢弃，且不抛错（一个坏行不得让整个侧栏变空）", async () => {
   const now = 1_800_000_000_000;
   const service = createWorkspaceRegistryService({
+    readHiddenKeys: async () => undefined,
     now: () => now,
     listEntries: async () => [
       {
@@ -163,74 +142,94 @@ test("坏行被丢弃，且不抛错（一个坏行不得让整个侧栏变空�
   );
 });
 
-test("列出 50 个工作区不产生任何子进程，且不改动任务行", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "ws-registry-50-"));
-  const path = join(dir, "tasks-index.sqlite");
-  {
-    const db = new DatabaseSync(path);
-    try {
-      runTasksDatabaseMigrations(db, {});
-      const now = Date.now();
-      for (let index = 0; index < 50; index += 1) {
-        insertTask(db, {
-          key: `/proj/ws-${index}`,
-          taskId: `t${index}`,
-          updatedAt: now - index * 1_000,
-        });
-      }
-    } finally {
-      db.close();
+test("列出 50 个工作区不产生子进程；另一窗口持写锁时可重读未变化的列表", async (t) => {
+  await withTempDb(async (db, path) => {
+    runTasksDatabaseMigrations(db, {});
+    for (let i = 0; i < 50; i++) {
+      insertTask(db, { key: `/proj/ws-${i}`, taskId: `t${i}`, updatedAt: 1000 - i });
     }
-  }
-  {
-    const repo = new TaskIndexRepo(path);
+    const repo = new TaskIndexRepo(path, 0);
     try {
+      const tasks = () => db.prepare("SELECT * FROM tasks ORDER BY task_id").all();
+      const original = tasks();
       const before = await countChildProcesses();
       const entries = await repo.listWorkspaceRegistryEntries();
-      const after = await countChildProcesses();
-      if (before !== null && after !== null) {
-        assert.equal(after, before, "列出工作区不得产生任何子进程（架构不变式 §3.1）");
-      } else {
-        t.diagnostic("非 Linux：跳过子进程计数断言（未做，不等于通过）");
-      }
-      assert.equal(entries.length, 50, "50 个 workspace 必须全部在册");
+      if (before !== null) assert.equal(await countChildProcesses(), before);
+      else t.diagnostic("非 Linux：未计数子进程");
+      assert.equal(entries.length, 50);
       assert.ok(
-        entries.every((entry) => entry.sessionCount === 1),
-        "持久层会话数必须来自任务行，不依赖 runtime",
+        entries.every((entry) => entry.sessionCount === 1 && entry.activeSessionCount === 1),
       );
+      assert.deepEqual(tasks(), original);
+      assert.deepEqual(createWorkspaceRegistryRepo({ database: db }).list(), entries);
+      db.exec("BEGIN IMMEDIATE");
+      db.exec("UPDATE tasks SET archived = 1");
+      assert.deepEqual(await repo.listWorkspaceRegistryEntries(), entries);
+      db.exec("COMMIT");
       assert.ok(
-        entries.every((entry) => entry.activeSessionCount === 1),
-        "未归档会话数同样来自任务行，且与 sessionCount 一致（这些任务都未归档）",
+        (await repo.listWorkspaceRegistryEntries()).every((e) => e.activeSessionCount === 0),
       );
+    } finally {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      repo.close();
+    }
+  });
+});
 
-      // 回填幂等：再来一次不得改变行数，也不得改动 tasks 表。
-      const again = await repo.listWorkspaceRegistryEntries();
+test("同路径最后一个活动任务删除后仅该身份归零，保留登记、其他来源和历史峰值", async () => {
+  await withTempDb(async (db, path) => {
+    runTasksDatabaseMigrations(db, {});
+    const local = "/work/app";
+    const remote = "remote:docker:a:/work/app";
+    const registry = createWorkspaceRegistryRepo({ database: db });
+    registry.upsertMany([
+      {
+        workspaceKey: "/external",
+        workspacePath: "/external",
+        firstSeenAt: 10,
+        lastActivityAt: 11,
+        sessionCount: 3,
+        activeSessionCount: 2,
+        sources: ["session-store"],
+      },
+    ]);
+    for (const key of [local, remote]) insertTask(db, { key, taskId: "same", updatedAt: 12 });
+    db.prepare(
+      "UPDATE tasks SET workspace_path = ?, workspace_identity = ? WHERE workspace_key = ?",
+    ).run(local, remote, remote);
+    const repo = new TaskIndexRepo(path);
+    const service = createWorkspaceRegistryService({
+      listEntries: () => repo.listWorkspaceRegistryEntries(),
+      readHiddenKeys: async () => undefined,
+    });
+    try {
+      await service.listWorkspaceRegistry();
+      db.prepare("UPDATE tasks SET deleted = 1 WHERE workspace_key = ?").run(remote);
+      const { entries } = await service.listWorkspaceRegistry();
       assert.deepEqual(
-        again.map((entry) => entry.workspaceKey),
-        entries.map((entry) => entry.workspaceKey),
-        "重复列出不得改变注册表内容",
+        Object.fromEntries(entries.map((e) => [e.workspaceKey, e.activeSessionCount])),
+        {
+          [local]: 1,
+          [remote]: 0,
+          "/external": 2,
+        },
       );
-      const verify = new DatabaseSync(path);
-      try {
-        const taskRows = verify.prepare("SELECT count(*) AS c FROM tasks").get() as {
-          c: number;
-        };
-        assert.equal(taskRows.c, 50, "注册表枚举/回填不得改动 tasks 表");
-        const registryRows = verify
-          .prepare("SELECT count(*) AS c FROM workspace_registry")
-          .get() as { c: number };
-        assert.equal(registryRows.c, 50, "注册表应被一次性幂等回填");
-      } finally {
-        verify.close();
-      }
+      const stored = registry.list().find((e) => e.workspaceKey === remote);
+      assert.equal(stored?.sessionCount, 1);
+      assert.equal(stored?.activeSessionCount, 0);
+      db.exec("UPDATE tasks SET deleted = 1");
+      assert.equal(
+        (await service.listWorkspaceRegistry()).entries.find((e) => e.workspaceKey === local)
+          ?.activeSessionCount,
+        0,
+      );
     } finally {
       repo.close();
     }
-  }
-  await rm(dir, { recursive: true, force: true });
+  });
 });
 
-test("注册表服务是只读面：ServiceCollection 里缺服务时 getOptional 返回 undefined（客户端必须回落到显式列出）", () => {
+test("缺少注册表服务时客户端可回落到显式列出", () => {
   const services = new ServiceCollection();
   assert.equal(services.getOptional(IWorkspaceRegistryService), undefined);
 });

@@ -1,3 +1,4 @@
+// Modified by ZCode: 飞书连接由 SDK 包装层统一取消，不再单独等待 abort。
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -272,14 +273,5 @@ export function waitFor(ms: number, signal: AbortSignal): Promise<void> {
     const timeout = setTimeout(finish, ms);
     // Bugfix: runtime 会长期复用同一个 signal；每次等待结束都必须移除监听器，避免重试时持续累积。
     signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-export async function waitForAbort(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) {
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    signal.addEventListener("abort", () => resolve(), { once: true });
   });
 }

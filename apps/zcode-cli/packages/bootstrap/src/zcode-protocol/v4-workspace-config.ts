@@ -53,7 +53,7 @@ export async function buildLiveWorkspaceConfigStateV4(
     dynamicWorkflowEnabled: context.appRuntimePreferences.dynamicWorkflowEnabled,
     env: context.deps.env,
     logger: context.logger,
-    workingDirectory: record.workspace.workspacePath,
+    workingDirectory: record.executionDirectory ?? record.workspace.workspacePath,
   });
   return toV4WorkspaceConfigState(settings, slashCommands);
 }

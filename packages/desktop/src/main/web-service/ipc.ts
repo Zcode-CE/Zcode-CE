@@ -73,6 +73,7 @@ function statusFingerprint(status: WebServiceStatus): string {
     status.loopback,
     status.host,
     status.port,
+    status.startedAt,
     status.staleReason,
   ]);
 }
@@ -84,36 +85,33 @@ export function registerWebServiceIpc(deps: WebServiceIpcDeps): void {
     deps.onError?.(error, channel);
   };
 
-  /** 广播**只**以 `controller.status()` 为载荷来源 ⇒ 结构上不可能带上令牌。 */
-  const broadcastStatus = async (): Promise<WebServiceStatus> => {
+  // 断开和轮换不会改变 running。沿用无令牌的状态广播作为失效通知，绝不广播清单或链接。
+  // 旧探活可能晚于停服到达；只让最新探活发布，并把未发出的失效通知交给它。
+  let probeId = 0;
+  let invalidated = false;
+  const readStatus = async (force = false): Promise<WebServiceStatus> => {
+    const id = ++probeId;
+    if (force) invalidated = true;
     const status = await deps.controller.status();
-    lastFingerprint = statusFingerprint(status);
-    deps.broadcast(WEB_SERVICE_CHANNELS.changed, status);
-    return status;
-  };
-
-  /** 读状态：结论变了（state/端点变化）才广播，一次变化只推一次。 */
-  const readStatusAndBroadcastIfChanged = async (): Promise<WebServiceStatus> => {
-    const status = await deps.controller.status();
+    if (id !== probeId) return status;
     const fingerprint = statusFingerprint(status);
-    if (fingerprint !== lastFingerprint) {
+    if (invalidated || fingerprint !== lastFingerprint) {
+      invalidated = false;
       lastFingerprint = fingerprint;
       deps.broadcast(WEB_SERVICE_CHANNELS.changed, status);
     }
     return status;
   };
 
-  deps.ipcMain.handle(WEB_SERVICE_CHANNELS.status, () => readStatusAndBroadcastIfChanged());
+  deps.ipcMain.handle(WEB_SERVICE_CHANNELS.status, () => readStatus());
 
   deps.ipcMain.handle(WEB_SERVICE_CHANNELS.start, async (_event, options?: unknown) => {
     try {
       await deps.controller.start((options ?? {}) as { scope?: "loopback" | "lan"; port?: number });
     } catch (error) {
       report(error, WEB_SERVICE_CHANNELS.start);
-      // 启动失败也要让面板看到真实状态（failed/stopped），否则 UI 会停在"启动中"。
-      return await broadcastStatus();
     }
-    return await broadcastStatus();
+    return await readStatus(true);
   });
 
   deps.ipcMain.handle(WEB_SERVICE_CHANNELS.stop, async () => {
@@ -121,9 +119,8 @@ export function registerWebServiceIpc(deps: WebServiceIpcDeps): void {
       await deps.controller.stop();
     } catch (error) {
       report(error, WEB_SERVICE_CHANNELS.stop);
-      return await broadcastStatus();
     }
-    return await broadcastStatus();
+    return await readStatus(true);
   });
 
   deps.ipcMain.handle(WEB_SERVICE_CHANNELS.connectionInfo, () => deps.controller.connectionInfo());
@@ -132,13 +129,7 @@ export function registerWebServiceIpc(deps: WebServiceIpcDeps): void {
   // 未注入 connectionPlane 时不注册（见 WebServiceIpcDeps 的说明）。
   const plane = deps.connectionPlane;
   if (plane) {
-    /**
-     * 读连接清单。不广播：连接数变化不是"探活结论"变化，
-     * 且广播需要一个服务端的推送源（今天没有）—— UI 侧的取数时机是
-     * "服务进入 running 时 / 打开面板时 / 每次撤销结算后"，不轮询。
-     *
-     * 返回 null（不知道）不报错：那是正常结论，不是失败。
-     */
+    // 读清单不广播，否则每个窗口刷新时又会触发其他窗口刷新。
     deps.ipcMain.handle(WEB_SERVICE_CHANNELS.connections, () => plane.list());
 
     /**
@@ -154,7 +145,9 @@ export function registerWebServiceIpc(deps: WebServiceIpcDeps): void {
         throw new Error("invalid revoke payload: expected { id } or { all: true }");
       }
       try {
-        return await plane.revoke(payload);
+        const result = await plane.revoke(payload);
+        await readStatus(true);
+        return result;
       } catch (error) {
         report(error, WEB_SERVICE_CHANNELS.revokeConnection);
         throw error;
@@ -164,7 +157,9 @@ export function registerWebServiceIpc(deps: WebServiceIpcDeps): void {
     /** 轮换令牌（写动作，桌面专属）。同样失败即上抛。 */
     deps.ipcMain.handle(WEB_SERVICE_CHANNELS.rotateToken, async () => {
       try {
-        return await plane.rotateToken();
+        const result = await plane.rotateToken();
+        await readStatus(true);
+        return result;
       } catch (error) {
         report(error, WEB_SERVICE_CHANNELS.rotateToken);
         throw error;

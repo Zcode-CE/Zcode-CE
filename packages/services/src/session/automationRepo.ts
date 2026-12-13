@@ -14,9 +14,7 @@ import {
   resolveWorkspaceKey,
   modelSelectionSchema,
   zcodeTaskModeSchema,
-  zcodeAutomationBotDeliveryTargetSchema,
   type ZCodeAutomation,
-  type ZCodeAutomationBotDeliveryTarget,
   type ZCodeAutomationCreateParams,
   type ZCodeAutomationDispatchStatus,
   type ZCodeAutomationLifecycleStatus,
@@ -67,7 +65,6 @@ interface AutomationRow {
   workspace_path: string;
   workspace_identity: string | null;
   target_task_id: string | null;
-  bot_delivery_target: string | null;
   location_kind: string;
   recurring: number;
   max_runs: number | null;
@@ -261,17 +258,15 @@ export class AutomationRepo {
   }
 
   close(options?: { throwOnError?: boolean }): void {
-    let closeError: unknown;
-    try {
-      this.db?.close();
-    } catch (error) {
-      closeError = error;
-      // ignore
-    }
+    const db = this.db;
     this.db = null;
     this.dbPath = null;
     this.initializePromise = null;
-    if (options?.throwOnError && closeError) throw closeError;
+    try {
+      db?.close();
+    } catch (error) {
+      if (options?.throwOnError) throw error;
+    }
   }
 
   private async initialize(path: string): Promise<void> {
@@ -336,7 +331,7 @@ export class AutomationRepo {
       db.prepare(
         `INSERT INTO automations (
           automation_id, title, cron_expr, prompt, model, provider, model_selection,
-          workspace_key, workspace_path, workspace_identity, target_task_id, bot_delivery_target, location_kind,
+          workspace_key, workspace_path, workspace_identity, target_task_id, location_kind,
           recurring, max_runs, end_at, schedule_rule, schedule_edited_by_user,
           run_count, enabled, lifecycle_status,
           next_run_at, last_run_at, running, claimed_at,
@@ -345,7 +340,7 @@ export class AutomationRepo {
           created_at, updated_at
         ) VALUES (
           @automation_id, @title, @cron_expr, @prompt, @model, @provider, @model_selection,
-          @workspace_key, @workspace_path, @workspace_identity, @target_task_id, @bot_delivery_target, 'local',
+          @workspace_key, @workspace_path, @workspace_identity, @target_task_id, 'local',
           @recurring, @max_runs, @end_at, @schedule_rule, 0,
           0, @enabled, @lifecycle_status,
           @next_run_at, NULL, 0, NULL,
@@ -368,10 +363,6 @@ export class AutomationRepo {
         workspace_path: params.workspacePath,
         workspace_identity: params.workspaceIdentity ?? null,
         target_task_id: params.targetTaskId ?? null,
-        // Bot 回推目标整对象 JSON 落库；scheduler 终态回推经 getBotDeliveryTarget 校验读回。
-        bot_delivery_target: params.botDeliveryTarget
-          ? JSON.stringify(params.botDeliveryTarget)
-          : null,
         recurring: params.recurring ? 1 : 0,
         max_runs: params.maxRuns ?? null,
         end_at: params.endAt ?? null,
@@ -425,25 +416,6 @@ export class AutomationRepo {
     const followsWorkspace = row.model_selection === "null";
     if (!followsWorkspace) throw new Error("Automation 模型选择不可用，请重新选择模型与思考档位");
     return undefined;
-  }
-
-  /**
-   * 仅供后台派发读取 Bot 回推目标；该内部来源信息不进入 automation 展示模型。
-   */
-  async getBotDeliveryTarget(
-    automationId: string,
-    workspaceKey?: string,
-  ): Promise<ZCodeAutomationBotDeliveryTarget | undefined> {
-    await this.ensureReady();
-    const raw = this.getRow(automationId, workspaceKey)?.bot_delivery_target;
-    if (!raw) return undefined;
-    try {
-      const parsed = zcodeAutomationBotDeliveryTargetSchema.safeParse(JSON.parse(raw));
-      return parsed.success ? parsed.data : undefined;
-    } catch {
-      // Bug 原因：历史/外部写入的脏 JSON 不能拖垮任务列表或 scheduler；无效来源按未配置处理。
-      return undefined;
-    }
   }
 
   async hasTaskBinding(scope: {
@@ -569,6 +541,7 @@ export class AutomationRepo {
             lifecycle_status = @lifecycle_status,
             updated_at = @now
         WHERE automation_id = @id
+          AND lifecycle_status IN ('active', 'paused')
           AND (@workspace_key IS NULL OR workspace_key = @workspace_key)`,
       )
       .run({
@@ -628,11 +601,7 @@ export class AutomationRepo {
     const db = this.getDatabase();
     db.exec("BEGIN IMMEDIATE");
     try {
-      db.prepare(
-        `UPDATE automations
-        SET running = 0, claimed_at = NULL
-        WHERE running = 1 AND claimed_at IS NOT NULL AND claimed_at <= @stale`,
-      ).run({ stale: options.now - CLAIM_STALE_MS });
+      this.releaseStaleClaims(options.now);
 
       const row = this.getRow(automationId, workspaceKey);
       if (!row) {
@@ -708,6 +677,17 @@ export class AutomationRepo {
 
   // ---- 调度状态机 ----
 
+  private releaseStaleClaims(now: number): void {
+    this.getDatabase()
+      .prepare(
+        `UPDATE automations
+         SET running = 0, claimed_at = NULL,
+             dispatch_status = CASE WHEN dispatch_status = 'claimed' THEN 'idle' ELSE dispatch_status END
+         WHERE running = 1 AND claimed_at IS NOT NULL AND claimed_at <= @stale`,
+      )
+      .run({ stale: now - CLAIM_STALE_MS });
+  }
+
   /**
    * single-flight 认领到期项：原子 running=0→1。同时回收认领超时（claimed_at 过期）的僵尸项。
    * due 判定同时看 next_run_at 与 retry_at，任一到期即 due。
@@ -721,15 +701,11 @@ export class AutomationRepo {
       db.prepare(
         `UPDATE automations
         SET lifecycle_status = 'completed', enabled = 0, next_run_at = NULL,
-            retry_at = NULL, running = 0, claimed_at = NULL, updated_at = @now
-        WHERE enabled = 1 AND end_at IS NOT NULL AND end_at < @now`,
+            retry_at = NULL, updated_at = @now
+        WHERE lifecycle_status IN ('active', 'paused') AND end_at IS NOT NULL AND end_at < @now`,
       ).run({ now });
       // 先回收僵尸认领（持有者崩溃，running=1 但 claimed_at 过期）。
-      db.prepare(
-        `UPDATE automations
-        SET running = 0, claimed_at = NULL
-        WHERE running = 1 AND claimed_at IS NOT NULL AND claimed_at <= @stale`,
-      ).run({ stale: now - CLAIM_STALE_MS });
+      this.releaseStaleClaims(now);
       // 认领条件：enabled 且未在途。
       // - 有 retry_at（transient 退避中）：只按 retry_at 到期认领，忽略 next_run_at——
       //   否则 next_run_at 仍停在过去会让退避被绕过、每 tick 立即重试。next_run_at 保持不变，
@@ -782,11 +758,7 @@ export class AutomationRepo {
     const db = this.getDatabase();
     db.exec("BEGIN IMMEDIATE");
     try {
-      db.prepare(
-        `UPDATE automations
-        SET running = 0, claimed_at = NULL
-        WHERE running = 1 AND claimed_at IS NOT NULL AND claimed_at <= @stale`,
-      ).run({ stale: now - CLAIM_STALE_MS });
+      this.releaseStaleClaims(now);
 
       const rows = db
         .prepare(
@@ -804,7 +776,6 @@ export class AutomationRepo {
             a.workspace_path AS a_workspace_path,
             a.workspace_identity AS a_workspace_identity,
             a.target_task_id AS a_target_task_id,
-            a.bot_delivery_target AS a_bot_delivery_target,
             a.location_kind AS a_location_kind,
             a.recurring AS a_recurring,
             a.max_runs AS a_max_runs,
@@ -842,6 +813,7 @@ export class AutomationRepo {
           JOIN automations a ON a.automation_id = r.automation_id
           WHERE r.trigger = 'manual'
             AND r.dispatch_status = 'claimed'
+            AND (r.outcome IS NULL OR r.outcome = 'running')
             AND a.running = 0
             AND (r.attempts = 0 OR r.updated_at <= @stale)
           ORDER BY r.created_at ASC`,
@@ -881,7 +853,6 @@ export class AutomationRepo {
             workspace_path: row["a_workspace_path"] as string,
             workspace_identity: (row["a_workspace_identity"] as string | null) ?? null,
             target_task_id: (row["a_target_task_id"] as string | null) ?? null,
-            bot_delivery_target: (row["a_bot_delivery_target"] as string | null) ?? null,
             location_kind: row["a_location_kind"] as string,
             recurring: row["a_recurring"] as number,
             max_runs: (row["a_max_runs"] as number | null) ?? null,
@@ -929,124 +900,94 @@ export class AutomationRepo {
   }
 
   /**
-   * 派发成功结算：展示总数与定时派发数各 +1、写 last_run_at、清重试态、复位 running；
-   * 循环任务回 active（nextRunAt 由调用方按实际派发时间重算传入）；
-   * 有限次任务达 max_runs 转 completed（enabled=0、next_run_at=NULL）。
+   * 调度器只结算仍处于 claimed 的运行。按同一事务内的当前定义判断生命周期；
+   * 否则 Host 派发期间用户已暂停，迟到的成功回执会把旧快照里的 active 写回去。
    */
-  async markDispatched(
-    automationId: string,
-    options: { dispatchedAt: number; nextRunAt: number | null },
-  ): Promise<void> {
+  async settleScheduledDispatch(params: {
+    runId: string;
+    automationId: string;
+    now: number;
+    nextRunAt: number | null;
+    sessionId?: string;
+    failure?: { kind: "transient" | "permanent"; error: string };
+  }): Promise<void> {
     await this.ensureReady();
-    const row = this.getRow(automationId);
-    if (!row) return; // 已删除，丢弃回写，避免复活
-    const runCount = row.run_count + 1;
-    const scheduledRunCount = row.scheduled_run_count + 1;
-    // 有限次任务（recurring=0）达上限即 completed。未显式设 max_runs 时按一次性任务处理（默认上限 1），
-    // 否则一次性 cron 会一直停在 active 并被 cron 反复触发，永不结束。这里必须使用独立的
-    // scheduled_run_count；run_count 还包含 manual run，只能用于 Card 累计展示。
-    const reachedMax = row.recurring === 0 && scheduledRunCount >= (row.max_runs ?? 1);
-    const reachedEnd = row.end_at !== null && (options.nextRunAt ?? Infinity) > row.end_at;
-    this.getDatabase()
-      .prepare(
-        `UPDATE automations
-        SET run_count = @run_count,
-            scheduled_run_count = @scheduled_run_count,
-            last_run_at = @dispatched_at,
-            dispatch_status = 'dispatched',
-            dispatch_attempts = 0,
-            retry_at = NULL,
-            last_error = NULL,
-            running = 0,
-            claimed_at = NULL,
-            lifecycle_status = @lifecycle_status,
-            enabled = @enabled,
-            next_run_at = @next_run_at,
-            updated_at = @now
-        WHERE automation_id = @id`,
-      )
-      .run({
-        id: automationId,
-        run_count: runCount,
-        scheduled_run_count: scheduledRunCount,
-        dispatched_at: options.dispatchedAt,
-        lifecycle_status: reachedMax || reachedEnd ? "completed" : "active",
-        enabled: reachedMax || reachedEnd ? 0 : 1,
-        next_run_at: reachedMax || reachedEnd ? null : options.nextRunAt,
-        now: options.dispatchedAt,
-      });
-  }
-
-  /**
-   * 派发失败：transient 累加 attempts 并按退避写 retry_at；达上限后循环任务放弃本轮跳下一个
-   * next_run_at（调用方传入），有限次任务转 failed。permanent 直接 failed 终态停用。
-   */
-  async markDispatchFailed(
-    automationId: string,
-    options: {
-      failedAt: number;
-      error: string;
-      kind: "transient" | "permanent";
-      /** transient 达上限后，循环任务的下一个正常 next_run_at（调用方重算）。 */
-      nextRunAt?: number | null;
-    },
-  ): Promise<void> {
-    await this.ensureReady();
-    const row = this.getRow(automationId);
-    if (!row) return;
     const db = this.getDatabase();
-    const now = options.failedAt;
-    if (options.kind === "permanent") {
-      db.prepare(
-        `UPDATE automations
-        SET dispatch_status = 'failed_to_dispatch', lifecycle_status = 'failed',
-            enabled = 0, running = 0, claimed_at = NULL,
-            last_error = @error, updated_at = @now
-        WHERE automation_id = @id`,
-      ).run({ id: automationId, error: options.error, now });
-      return;
-    }
-    const attempts = row.dispatch_attempts + 1;
-    if (attempts >= DISPATCH_MAX_ATTEMPTS) {
-      if (row.recurring === 1) {
-        // 循环任务：放弃本轮，跳下一个正常 next_run_at，清重试态回 idle。
-        db.prepare(
-          `UPDATE automations
-          SET dispatch_status = 'idle', dispatch_attempts = 0, retry_at = NULL,
-              running = 0, claimed_at = NULL, next_run_at = @next_run_at,
-              last_error = @error, updated_at = @now
-          WHERE automation_id = @id`,
-        ).run({
+    const { runId, automationId, now, failure } = params;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.getRow(automationId);
+      if (!row) {
+        db.exec("COMMIT");
+        return;
+      }
+      const result = db
+        .prepare(
+          `UPDATE automation_runs
+           SET dispatch_status = @status, session_id = COALESCE(@session_id, session_id),
+               error = COALESCE(@error, error), updated_at = @now
+           WHERE run_id = @run_id AND automation_id = @id AND workspace_key = @workspace_key
+             AND trigger = 'schedule' AND dispatch_status = 'claimed'`,
+        )
+        .run({
+          run_id: runId,
           id: automationId,
-          next_run_at: options.nextRunAt ?? null,
-          error: options.error,
+          workspace_key: row.workspace_key,
+          status: failure ? "failed_to_dispatch" : "dispatched",
+          session_id: params.sessionId ?? null,
+          error: failure?.error ?? null,
           now,
         });
-      } else {
-        db.prepare(
-          `UPDATE automations
-          SET dispatch_status = 'failed_to_dispatch', lifecycle_status = 'failed',
-              enabled = 0, running = 0, claimed_at = NULL,
-              last_error = @error, updated_at = @now
-          WHERE automation_id = @id`,
-        ).run({ id: automationId, error: options.error, now });
+      if (!result.changes) {
+        db.exec("COMMIT");
+        return;
       }
-      return;
+
+      // 只有被接纳的计划运行才消耗次数。手动运行仅计入展示总数。
+      const accepted = failure ? 0 : 1;
+      const count = row.scheduled_run_count + accepted;
+      const reachedMax = row.recurring === 0 && count >= (row.max_runs ?? 1);
+      const attempts = row.dispatch_attempts + 1;
+      const exhausted = attempts >= DISPATCH_MAX_ATTEMPTS;
+      const retry = failure?.kind === "transient" && !exhausted;
+      const skip = failure?.kind === "transient" && exhausted && row.recurring === 1;
+      const retryAt = retry ? computeRetryAt(now, attempts) : null;
+      const next = !failure || skip ? params.nextRunAt : row.next_run_at;
+      const reachedEnd =
+        row.end_at !== null && (now > row.end_at || (retryAt ?? next ?? Infinity) > row.end_at);
+      // 到限优先于暂停；未到限的暂停只记派发结果，不让瞬时重试或永久错误接管开关。
+      const completed = reachedMax || reachedEnd || row.lifecycle_status === "completed";
+      const failed = failure && !retry && !skip && row.lifecycle_status === "active";
+      const lifecycle = completed ? "completed" : failed ? "failed" : row.lifecycle_status;
+      // 认领超时后立即运行可能已经接管 running 锁，迟到的计划回执只释放计划认领。
+      db.prepare(
+        `UPDATE automations
+         SET run_count = run_count + @accepted, scheduled_run_count = @count,
+             last_run_at = CASE WHEN @accepted THEN @now ELSE last_run_at END,
+             dispatch_status = @status, dispatch_attempts = @attempts,
+             retry_at = @retry_at, last_error = @error,
+             running = CASE WHEN dispatch_status = 'claimed' THEN 0 ELSE running END,
+             claimed_at = CASE WHEN dispatch_status = 'claimed' THEN NULL ELSE claimed_at END,
+             lifecycle_status = @lifecycle, enabled = @enabled, next_run_at = @next, updated_at = @now
+         WHERE automation_id = @id`,
+      ).run({
+        id: automationId,
+        accepted,
+        count,
+        status: !failure ? "dispatched" : skip ? "idle" : "failed_to_dispatch",
+        attempts: retry && !completed ? attempts : 0,
+        retry_at: completed ? null : retryAt,
+        error: failure?.error ?? null,
+        lifecycle,
+        enabled: lifecycle === "active" ? 1 : 0,
+        next: completed ? null : next,
+        now,
+      });
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
     }
-    // 未达上限：写退避 retry_at，复位 running 等下轮重认领。
-    db.prepare(
-      `UPDATE automations
-      SET dispatch_status = 'failed_to_dispatch', dispatch_attempts = @attempts,
-          retry_at = @retry_at, running = 0, claimed_at = NULL,
-          last_error = @error, updated_at = @now
-      WHERE automation_id = @id`,
-    ).run({
-      id: automationId,
-      attempts,
-      retry_at: computeRetryAt(now, attempts),
-      error: options.error,
-      now,
-    });
   }
 
   /** 关机/退出时释放认领：清 running、保留 next_run_at，不记失败不推进。 */
@@ -1056,37 +997,43 @@ export class AutomationRepo {
       .prepare(
         `UPDATE automations
         SET running = 0, claimed_at = NULL, dispatch_status = 'idle', updated_at = @now
-        WHERE automation_id = @id AND running = 1`,
+        WHERE automation_id = @id AND running = 1 AND dispatch_status = 'claimed'`,
       )
       .run({ id: automationId, now: Date.now() });
   }
 
-  /** manual run 结束后只释放 single-flight 锁，不修改 automation 的调度状态。 */
-  async releaseManualClaim(automationId: string, workspaceKey: string): Promise<void> {
-    await this.ensureReady();
+  // 同一任务可反复立即运行。旧 Host 的续租或终态只能操作自己的 run，不能释放后继运行，
+  // 也不能动被定时调度重新认领的锁。rowid 用于区分同毫秒内写入的两次手动运行。
+  private updateManualClaim(runId: string, release: boolean, now: number): void {
     this.getDatabase()
       .prepare(
         `UPDATE automations
-        SET running = 0, claimed_at = NULL, updated_at = @now
-        WHERE automation_id = @id
-          AND workspace_key = @workspace_key
-          AND running = 1`,
+         SET running = @running, claimed_at = @claimed_at, updated_at = @now
+         WHERE running = 1 AND dispatch_status <> 'claimed'
+           AND automation_id = (
+             SELECT r.automation_id FROM automation_runs r
+             WHERE r.run_id = @run_id AND r.trigger = 'manual'
+               AND r.workspace_key = automations.workspace_key
+               AND NOT EXISTS (
+                 SELECT 1 FROM automation_runs newer
+                 WHERE newer.automation_id = r.automation_id AND newer.rowid > r.rowid
+                   AND newer.trigger = 'manual' AND newer.dispatch_status IN ('claimed', 'dispatched')
+                   AND (newer.outcome IS NULL OR newer.outcome = 'running')
+               )
+           )`,
       )
-      .run({ id: automationId, workspace_key: workspaceKey, now: Date.now() });
+      .run({ run_id: runId, running: release ? 0 : 1, claimed_at: release ? null : now, now });
   }
 
-  /** host 仍持有 queued/running manual run 时续租，避免长任务被 scheduler 当作僵尸认领回收。 */
-  async touchManualClaim(automationId: string, workspaceKey: string): Promise<void> {
+  async releaseManualClaim(runId: string): Promise<void> {
     await this.ensureReady();
-    this.getDatabase()
-      .prepare(
-        `UPDATE automations
-        SET claimed_at = @now, updated_at = @now
-        WHERE automation_id = @id
-          AND workspace_key = @workspace_key
-          AND running = 1`,
-      )
-      .run({ id: automationId, workspace_key: workspaceKey, now: Date.now() });
+    this.updateManualClaim(runId, true, Date.now());
+  }
+
+  /** host 持有 queued/running manual run 时续租，避免长任务被误回收。 */
+  async touchManualClaim(runId: string): Promise<void> {
+    await this.ensureReady();
+    this.updateManualClaim(runId, false, Date.now());
   }
 
   /**
@@ -1109,6 +1056,10 @@ export class AutomationRepo {
     const now = Date.now();
     db.exec("BEGIN IMMEDIATE");
     try {
+      if (!this.getRow(params.automationId, params.workspaceKey)) {
+        db.exec("COMMIT");
+        return;
+      }
       db.prepare(
         `INSERT INTO automation_runs (
           run_id, automation_id, workspace_key, scheduled_at, trigger,
@@ -1151,34 +1102,6 @@ export class AutomationRepo {
 
   // ---- 运行历史 automation_runs ----
 
-  /** 确保 run 历史存在。用于 host outcome 回写兜底，不增加 attempts，避免和 scheduler retry 计数互相污染。 */
-  async ensureRunClaimed(params: {
-    runId: string;
-    automationId: string;
-    workspaceKey: string;
-    scheduledAt: number | null;
-    trigger: ZCodeAutomationTrigger;
-  }): Promise<void> {
-    await this.ensureReady();
-    const now = Date.now();
-    this.getDatabase()
-      .prepare(
-        `INSERT INTO automation_runs (
-          run_id, automation_id, workspace_key, scheduled_at, trigger,
-          dispatch_status, attempts, created_at, updated_at
-        ) VALUES (@run_id, @automation_id, @workspace_key, @scheduled_at, @trigger, 'claimed', 0, @now, @now)
-        ON CONFLICT(run_id) DO NOTHING`,
-      )
-      .run({
-        run_id: params.runId,
-        automation_id: params.automationId,
-        workspace_key: params.workspaceKey,
-        scheduled_at: params.scheduledAt,
-        trigger: params.trigger,
-        now,
-      });
-  }
-
   /** 认领时 upsert 一行 run（run_id 冲突即命中本轮 retry，不新建）。 */
   async upsertRunClaimed(params: {
     runId: string;
@@ -1187,24 +1110,28 @@ export class AutomationRepo {
     scheduledAt: number | null;
     trigger: ZCodeAutomationTrigger;
     modelSelection?: ModelSelection;
-  }): Promise<void> {
+  }): Promise<ZCodeAutomationRun | null> {
     await this.ensureReady();
     const now = Date.now();
-    this.getDatabase()
+    // 认领与写台账之间可能已经删除任务；不能用旧快照凭空创建一条可重试的 run。
+    const row = this.getDatabase()
       .prepare(
         `INSERT INTO automation_runs (
           run_id, automation_id, workspace_key, scheduled_at, trigger,
           model_selection, dispatch_status, attempts, created_at, updated_at
-        ) VALUES (@run_id, @automation_id, @workspace_key, @scheduled_at, @trigger, @model_selection, 'claimed', 0, @now, @now)
+        ) SELECT @run_id, automation_id, workspace_key, @scheduled_at, @trigger, @model_selection, 'claimed', 0, @now, @now
+          FROM automations WHERE automation_id = @automation_id AND workspace_key = @workspace_key
+            AND running = 1 AND dispatch_status = 'claimed' AND next_run_at = @scheduled_at
         ON CONFLICT(run_id) DO UPDATE SET
           dispatch_status = 'claimed',
           model_selection = COALESCE(automation_runs.model_selection, excluded.model_selection),
           outcome = NULL,
           error = NULL,
           attempts = attempts + 1,
-          updated_at = excluded.updated_at`,
+          updated_at = excluded.updated_at
+        RETURNING *`,
       )
-      .run({
+      .get({
         run_id: params.runId,
         automation_id: params.automationId,
         workspace_key: params.workspaceKey,
@@ -1212,7 +1139,8 @@ export class AutomationRepo {
         trigger: params.trigger,
         model_selection: serializeAutomationModelSelection(params.modelSelection),
         now,
-      });
+      }) as AutomationRunRow | undefined;
+    return row ? rowToRun(row) : null;
   }
 
   /**
@@ -1239,149 +1167,83 @@ export class AutomationRepo {
     return fixed;
   }
 
-  /** 派发结果回写 run（dispatched 回填 session_id / failed_to_dispatch 记 error）。 */
-  async markRunDispatch(params: {
+  /**
+   * 直派和调度器恢复共用手动运行账本。仅首次接纳累计展示次数，不推进计划；
+   * 派发失败没有可等待的 turn，在同一事务内释放认领。终态可能比 ACK 早，不能抹掉其错误。
+   */
+  async settleManualDispatch(params: {
     runId: string;
-    dispatchStatus: ZCodeAutomationRunDispatchStatus;
-    sessionId?: string | null;
-    error?: string | null;
+    sessionId?: string;
+    failure?: string;
+    now: number;
   }): Promise<void> {
     await this.ensureReady();
-    this.getDatabase()
-      .prepare(
-        `UPDATE automation_runs
-        SET dispatch_status = @dispatch_status,
-            session_id = COALESCE(@session_id, session_id),
-            error = @error,
-            updated_at = @now
-        WHERE run_id = @run_id`,
-      )
-      .run({
-        run_id: params.runId,
-        dispatch_status: params.dispatchStatus,
-        session_id: params.sessionId ?? null,
-        error: params.error ?? null,
-        now: Date.now(),
-      });
-  }
-
-  /**
-   * manual run 首次派发成功结算：原子更新 run 台账与累计运行次数。
-   * 手动运行过去只更新 automation_runs，Card 的 runCount 因而只统计定时触发；
-   * 同一个 runId 还可能由 direct host、scheduler 崩溃恢复或迟到回报重复结算，所以必须以
-   * dispatch_status 首次进入 dispatched 作为幂等边界。manual 不推进 cron/maxRuns/lifecycle，
-   * 也不释放 single-flight claim，claim 仍由真实 turn 终态收口。
-   */
-  async markManualRunDispatched(params: {
-    runId: string;
-    sessionId?: string | null;
-    dispatchedAt: number;
-  }): Promise<boolean> {
-    await this.ensureReady();
     const db = this.getDatabase();
+    const { runId, failure, now } = params;
     db.exec("BEGIN IMMEDIATE");
     try {
       const run = db
         .prepare(
-          `SELECT automation_id, workspace_key, dispatch_status
-          FROM automation_runs
-          WHERE run_id = @run_id AND trigger = 'manual'`,
+          `UPDATE automation_runs
+           SET dispatch_status = @status, session_id = COALESCE(@session_id, session_id),
+               error = COALESCE(error, @failure), updated_at = @now
+           WHERE run_id = @run_id AND trigger = 'manual' AND dispatch_status = 'claimed'
+           RETURNING automation_id, workspace_key, outcome`,
         )
-        .get({ run_id: params.runId }) as
-        | Pick<AutomationRunRow, "automation_id" | "workspace_key" | "dispatch_status">
-        | undefined;
-      if (!run || run.dispatch_status === "dispatched") {
-        db.exec("COMMIT");
-        return false;
-      }
-
-      db.prepare(
-        `UPDATE automation_runs
-        SET dispatch_status = 'dispatched',
-            session_id = COALESCE(@session_id, session_id),
-            error = NULL,
-            updated_at = @now
-        WHERE run_id = @run_id AND trigger = 'manual' AND dispatch_status <> 'dispatched'`,
-      ).run({
-        run_id: params.runId,
-        session_id: params.sessionId ?? null,
-        now: params.dispatchedAt,
-      });
-      const automationUpdate = db
-        .prepare(
+        .get({
+          run_id: runId,
+          status: failure === undefined ? "dispatched" : "failed_to_dispatch",
+          session_id: params.sessionId ?? null,
+          failure: failure ?? null,
+          now,
+        }) as Pick<AutomationRunRow, "automation_id" | "workspace_key" | "outcome"> | undefined;
+      if (run && failure === undefined) {
+        db.prepare(
           `UPDATE automations
-          SET run_count = run_count + 1,
-              last_run_at = @dispatched_at,
-              updated_at = @now
-          WHERE automation_id = @automation_id AND workspace_key = @workspace_key`,
-        )
-        .run({
-          automation_id: run.automation_id,
-          workspace_key: run.workspace_key,
-          dispatched_at: params.dispatchedAt,
-          now: params.dispatchedAt,
-        });
+           SET run_count = run_count + 1, last_run_at = @now, updated_at = @now
+           WHERE automation_id = @id AND workspace_key = @workspace_key`,
+        ).run({ id: run.automation_id, workspace_key: run.workspace_key, now });
+      } else if (run && (run.outcome === null || run.outcome === "running")) {
+        this.updateManualClaim(runId, true, now);
+      }
       db.exec("COMMIT");
-      return automationUpdate.changes > 0;
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
     }
   }
 
-  /** session runtime 回写运行结果（running / succeeded / failed / stopped）。 */
+  /** 台账一定先于 Host 提交写入。迟到终态仅更新原 run，不补建已删除的历史。 */
   async markRunOutcome(
     runId: string,
     outcome: ZCodeAutomationRunOutcome,
     error?: string,
   ): Promise<void> {
     await this.ensureReady();
-    this.getDatabase()
-      .prepare(
-        `UPDATE automation_runs
-        SET outcome = CASE
-              WHEN @outcome = 'running' AND outcome IS NOT NULL AND outcome <> 'running' THEN outcome
-              ELSE @outcome
-            END,
-            error = CASE
-              WHEN @outcome = 'running' AND outcome IS NOT NULL AND outcome <> 'running' THEN error
-              ELSE COALESCE(@error, error)
-            END,
-            updated_at = @now
-        WHERE run_id = @run_id`,
-      )
-      .run({ run_id: runId, outcome, error: error ?? null, now: Date.now() });
-  }
-
-  /** 错过触发窗口：落一条 skipped run（session_id=null），不计 run_count。 */
-  async recordSkippedRun(params: {
-    runId: string;
-    automationId: string;
-    workspaceKey: string;
-    scheduledAt: number | null;
-    trigger: ZCodeAutomationTrigger;
-    reason: string;
-  }): Promise<void> {
-    await this.ensureReady();
+    const db = this.getDatabase();
     const now = Date.now();
-    this.getDatabase()
-      .prepare(
-        `INSERT INTO automation_runs (
-          run_id, automation_id, workspace_key, scheduled_at, trigger,
-          dispatch_status, error, attempts, created_at, updated_at
-        ) VALUES (@run_id, @automation_id, @workspace_key, @scheduled_at, @trigger, 'skipped', @reason, 0, @now, @now)
-        ON CONFLICT(run_id) DO UPDATE SET
-          dispatch_status = 'skipped', error = excluded.error, updated_at = excluded.updated_at`,
-      )
-      .run({
-        run_id: params.runId,
-        automation_id: params.automationId,
-        workspace_key: params.workspaceKey,
-        scheduled_at: params.scheduledAt,
-        trigger: params.trigger,
-        reason: params.reason,
-        now,
-      });
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const run = db
+        .prepare(
+          `UPDATE automation_runs
+           SET outcome = @outcome, error = COALESCE(@error, error), updated_at = @now
+           WHERE run_id = @run_id AND (outcome IS NULL OR outcome = 'running')
+           RETURNING trigger, dispatch_status`,
+        )
+        .get({ run_id: runId, outcome, error: error ?? null, now });
+      if (
+        run?.trigger === "manual" &&
+        run.dispatch_status !== "failed_to_dispatch" &&
+        outcome !== "running"
+      ) {
+        this.updateManualClaim(runId, true, now);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async listRuns(automationId: string, workspaceKey?: string): Promise<ZCodeAutomationRun[]> {

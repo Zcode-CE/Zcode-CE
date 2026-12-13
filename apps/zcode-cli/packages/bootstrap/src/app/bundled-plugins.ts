@@ -107,9 +107,6 @@ function seedBundledOfficialPlugins(input: {
   const source = resolveSeedSource();
   if (!source) return [];
 
-  // Catalog/cache 是内置插件的不可变产品资产；Runtime 是否加载由 discovery 的抑制态决定，
-  // 不能在 seed 阶段删除或过滤，否则卸载后详情页无法读取组件，也无法恢复。
-  writeOfficialMarketplace(input.storageRoot, source);
   const retryBudget = createOfficialPluginCacheRetryBudget();
   // 等锁超时降级后循环会继续；若每个插件独立重置 15s 等待预算，成组遗留的
   // 锁会让启动同步冻结 N×15s。全部插件共享同一截止时间：无争用的锁仍瞬时获取（mkdir
@@ -219,6 +216,7 @@ function seedBundledOfficialPlugins(input: {
       throw error;
     }
   }
+  writeOfficialMarketplace(input.storageRoot, source, failedSeeds);
   return failedSeeds;
 }
 
@@ -419,17 +417,22 @@ function readSeedFileBytes(
   );
 }
 
-function writeOfficialMarketplace(storageRoot: string, source: OfficialPluginSeedSource): void {
+function writeOfficialMarketplace(
+  storageRoot: string,
+  source: OfficialPluginSeedSource,
+  failedSeeds: readonly OfficialPluginDefinition[],
+): void {
   writeBundledOfficialMarketplacePartitionSync({
     manifest: {
       name: OFFICIAL_PLUGIN_MARKETPLACE,
-      plugins: source.plugins.map((plugin) => {
-        // 商店信息（listing）与描述随目录条目下发：键名与 CDN 目录 schema 一致，
-        // 由 adapter 的同一套 parseEntryStoreListing 解析，UI 才能给内置插件渲染
-        // 显示名/分类/作者/示例提示词。描述取自插件包内 plugin.json（单一事实源）。
+      plugins: source.plugins.flatMap((plugin) => {
+        const cachePath = officialPluginCacheRoot(storageRoot, plugin.definition);
+        // 适配器会从市场分片直接发现缓存。当前版本残缺时不发布条目，旧版回退由调用方单独选择。
+        if (failedSeeds.includes(plugin.definition) && !isSeedUsable(cachePath, plugin.definition))
+          return [];
         const description = readSeedPluginDescription(source, plugin);
         return {
-          cachePath: officialPluginCacheRoot(storageRoot, plugin.definition),
+          cachePath,
           ...(description ? { description } : {}),
           name: plugin.definition.name,
           source: source.kind,
@@ -467,7 +470,12 @@ function isSeedCurrent(targetRoot: string, plugin: OfficialPluginSeedPluginSourc
   if (!existsSync(markerPath)) return false;
   try {
     const marker = JSON.parse(readFileSync(markerPath, "utf8")) as ReturnType<typeof seedMarker>;
-    return marker.hash === plugin.hash && marker.pluginVersion === plugin.definition.version;
+    // marker 记录的是上次写入；用户清理部分文件后需要从完整源修复。
+    return (
+      marker.hash === plugin.hash &&
+      marker.pluginVersion === plugin.definition.version &&
+      isSeedUsable(targetRoot, plugin.definition)
+    );
   } catch {
     return false;
   }
@@ -483,13 +491,12 @@ function isSeedUsable(targetRoot: string, definition: OfficialPluginDefinition):
       readFileSync(join(targetRoot, ".zcode-plugin", "plugin.json"), "utf8"),
     ) as { name?: unknown };
     if (manifest.name !== definition.name) return false;
+    return (definition.requiredSeedPaths ?? []).every((requiredPath) =>
+      statSync(join(targetRoot, requiredPath), { throwIfNoEntry: false })?.isFile(),
+    );
   } catch {
     return false;
   }
-
-  return (definition.requiredSeedPaths ?? []).every((requiredPath) =>
-    existsSync(join(targetRoot, ...requiredPath.split("/"))),
-  );
 }
 
 function findUsableOfficialPluginFallback(
@@ -640,7 +647,6 @@ function officialPluginCacheRoot(
     definition.version,
   );
 }
-
 
 function shouldSkipDirectory(
   name: string,

@@ -10,6 +10,15 @@
 3. **匹配失败要降级而非放过**：上游的 `unsupported` 语义（解析失败/超出文法）在 guarded 下**不产生 userApprovalRule**，回到普通 yolo 放行路径——即「无法判定危险时不假装判定」。CE 复核后采纳该语义，**不**把 unsupported 变成 ask（会把大量普通命令变成确认噪声）。
 4. **UBSD/Windows 语义由 dialect 决定**：`matchDangerousCommand` 的第二参 `dialect` 取 `ExecutionShellSelection["dialect"]`（posix/cmd/git-bash/legacy-shell）；selection 缺席时用 `GUARDED_DEFAULT_DIALECT = "posix"`（上游注释：缺失是基础设施状态，不能静默退回 YOLO——与 `isRuntimeReadOnlyBashCommand` 一致）。
 5. **危险命令的两套机制各司其职**：CE 既有清单制（规则卫生：永不生成 `:*`、加严后撤销已落盘授权——`test/dangerousCommandPolicy.test.ts` 钉住）继续服务授权链路；上游 AST 匹配器**只**服务 guarded 逐次确认。两套机制的状态 owner 不同，互不写对方的状态。
+6. **前台 Memory 文件与普通文件同权**：`Write` / `Edit` 由 `PermissionService` 判定，默认 build 需审批，Plan 拒绝写入且不弹窗，`MEMORY.md`、其他 Markdown 和自定义记忆目录均不豁免。`PermissionRequest` hook 改写目标后，执行器重判新输入；若命中拒绝则停止，若仍需确认且目标位于记忆目录或命中项目询问规则，则结束原请求，用新请求 ID 展示新目标并等待用户答复，不再次运行 hook。后台提取与整理仍由 `evaluateMemoryAgentToolPolicy` 独立限制。
+
+### Bash 命令权限：`uniq` 的只读边界
+
+`uniq [输入 [输出]]` 的第二个操作数会创建或覆盖文件。CLI 的 Bash 只读策略按每个命令段判定，运行时能力和组合命令的授权匹配共用这一结论，不根据当前目录恰好匹配了几个文件来放行。
+
+- 允许标准输入或一个静态输入（含 `-`、`-- -c`、`'a*.txt'`、`a\*`）。`sort *.txt | uniq -c` 的通配符属于 `sort`，不影响 `uniq`。计数、去重等无值选项可组合；`-f`、`-s`、`-w` 及对应长选项需非负整数；`--all-repeated`、`--group` 的可选值须用 `=`，不吞掉下一个操作数。
+- `uniq - out`、`uniq in -c`、`uniq -- in out` 和 `uniq --group in out` 均不只读：首个操作数之后即使是选项也可能成为输出文件。未知选项、旧式 `+N` / `-N`、无效数字、未引用通配符、动态展开或文件写重定向也不能自动按只读执行。安全的环境赋值和 `command` 包装不改变这些限制。
+- `test/bashReadonlyUniq.test.ts` 验收：只读形式默认在 Build 和 Plan 放行；不能证明只读时，Build 默认询问，Plan 拒绝。只授权相邻命令不能跳过对该段的审批；用户明确授权的命令仍按 Build 规则执行，不能解除 Plan 限制。这不是新增的 guarded 危险命令规则。
 
 ## 2. 状态所有者
 
@@ -78,6 +87,7 @@ executeTurn → tool executor
 - `guarded-command.test.ts`：A1/A2/A4/A5/A6 的纯函数判定（直接断言 `matchDangerousCommand`，含上游 `guarded-deletion-oracle.mjs` 的判据表核心 case）。
 - `guarded-mode.test.ts`：A3/A7/A9 的权限语义（`PermissionService.checkPermission` + capability，断言 `approvalMode: "user-once"` 与 yolo 放行不被改变）。
 - 复用 CE 既有断言：`test/dangerousCommandPolicy.test.ts` 全绿（两套机制共存不冲突）。
+- `test/memoryFilePermission.test.ts`：前台记忆写入的 Plan 拒绝、build 审批与拒绝、批准后写入及 hook 改写目标后的重新确认。
 
 ## 7. 验证
 

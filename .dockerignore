@@ -29,4 +29,6 @@ packages/desktop/mock-cdn
 *.local
 .env
 .env.*
+/.zcode-docker/
+/tokens.txt
 package-lock.json

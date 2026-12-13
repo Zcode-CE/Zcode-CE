@@ -3,27 +3,11 @@
 // 注意：summary.sessionEnded 是「成功轮收口」语义（completedSuccess 即 true），不是删除；
 // session.removed 只会移除实时 detail，持久行删除仍由 tasks-index row/tombstone 决定。
 import type { TraceId, ZCodeProvider, ZCodeTaskMeta } from "@zcode/shared";
-import type { SessionSummary } from "@zcode/shared/zcode-protocol-v4";
+import { resolveSessionTaskStatus, type SessionSummary } from "@zcode/shared/zcode-protocol-v4";
 import {
   attachTaskListRowActivity,
   type TaskListMetaWithActivity,
 } from "@/v4/taskListRowActivity.js";
-
-/** phase → 侧栏持久化状态（running/completed/error）；draft 无结果状态。 */
-function phaseToStatus(phase: SessionSummary["phase"]): ZCodeTaskMeta["status"] {
-  switch (phase) {
-    case "running":
-    case "prewarming":
-      return "running";
-    case "completedSuccess":
-    case "completedInterrupted":
-      return "completed";
-    case "error":
-      return "error";
-    default:
-      return undefined; // draft
-  }
-}
 
 interface MapSessionSummaryOptions {
   workspacePath: string;
@@ -41,7 +25,7 @@ export function mapSessionSummaryToTaskMeta(
   options: MapSessionSummaryOptions,
 ): TaskListMetaWithActivity {
   const previous = options.previous;
-  const status = phaseToStatus(summary.phase);
+  const status = resolveSessionTaskStatus(summary);
   const summaryTitleIsCustom = summary.titleSource === "custom";
   // 旧 task-index 里已经存在 titleOverridden=true 的手动标题时，
   // sessions-index 冷启动 summary 可能仍是 first_input/generated 标题。只有 v4 session

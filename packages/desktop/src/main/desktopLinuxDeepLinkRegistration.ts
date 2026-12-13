@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { ZCODE_PRODUCT_FLAVOR } from "@zcode/shared";
 import { resolveLinuxDesktopFileNameForFlavor } from "../../scripts/desktop-product-identity.mjs";
 import { installLinuxAppImageDesktopIconBestEffort } from "./desktopLinuxAppImageIcon.js";
@@ -10,22 +10,9 @@ import {
   type LinuxDeepLinkRegistrationLogger,
 } from "./desktopLinuxXdg.js";
 
-// 桌面条目文件名必须与安装包身份一致。electron-builder 按 linux.executableName 命名这个文件：
-// app-builder-lib 的 fpm target 写 /usr/share/applications/<executableName>.desktop，AppImage target
-// 写 <productFilename>.desktop，而 productFilename 就是 sanitize 过的 executableName。
-// 这里曾经写死 "zcode.desktop"：fork 前产品身份就是 zcode，所以那时是对的；CE 改名成 zcode-ce 之后，
-// 这段代码会去操作官方 ZCode 的桌面条目，在同时装了官方版的机器上把 zcode:// 的默认 handler 让给
-// 官方版，用户点登录后由官方版接管回调。协议名仍是 zcode://（官网中转页回传的就是它），改的是文件名。
+// 协议共用 zcode://，桌面条目和图标必须与各自安装包的身份一致。
 const LINUX_DEEP_LINK_DESKTOP_FILE = resolveLinuxDesktopFileNameForFlavor(ZCODE_PRODUCT_FLAVOR);
 const LINUX_DEEP_LINK_MIME_TYPE = "x-scheme-handler/zcode";
-const LINUX_DESKTOP_ENTRY_DEFAULT_PRODUCT_NAME = "ZCode";
-// 归属标记：用于识别用户级桌面条目是否由本应用写入，只有带标记的条目才允许清理。
-// 标记跟随产品身份，与 electron-builder 按 description 写进系统级条目的 Comment 同源，
-// 这样运行时写的用户级条目与安装包写的系统级条目自我描述一致，也不会自称官方 ZCode。
-// 只在本应用身份名的文件路径上比对标记，因此不会误判或清理官方 ZCode 的 zcode.desktop。
-function resolveLinuxDesktopEntryOwnershipMarker(productName: string): string {
-  return `Comment=${productName} Desktop App`;
-}
 
 type LinuxDesktopEnv = {
   APPIMAGE?: string;
@@ -36,11 +23,12 @@ type LinuxDesktopEnv = {
 interface RegisterLinuxDeepLinkProtocolOptions {
   executablePath: string;
   homeDir: string;
-  productName?: string;
+  productName: string;
   iconSourcePath?: string;
   env?: LinuxDesktopEnv;
   argv?: string[];
   logger: LinuxDeepLinkRegistrationLogger;
+  registerElectronProtocolClient: () => void;
   runCommand?: LinuxDesktopCommandRunner;
   systemApplicationDirs?: string[];
   /** 桌面条目文件名（含 .desktop 后缀）。缺省按编译期产品身份取；显式传入只用于测试。 */
@@ -122,12 +110,11 @@ function formatDesktopExec(command: LinuxDeepLinkCommand): string {
 function createLinuxDeepLinkDesktopEntry(params: {
   executablePath: string;
   args?: string[];
-  productName?: string;
-  iconName?: string;
+  productName: string;
+  iconName: string;
   ownershipMarker: string;
 }): string {
-  const productName = params.productName ?? LINUX_DESKTOP_ENTRY_DEFAULT_PRODUCT_NAME;
-  const iconName = params.iconName ?? "zcode";
+  const { productName, iconName } = params;
   const command = {
     executablePath: params.executablePath,
     args: params.args ?? [],
@@ -189,55 +176,6 @@ function findSystemLevelDesktopEntryPath(
   return undefined;
 }
 
-function isOwnedDesktopEntry(path: string, ownershipMarker: string): boolean {
-  try {
-    const content = readFileSync(path, "utf8");
-    // 去掉 \r 与行首尾空白，兼容 CRLF 行尾或手工编辑器引入的额外空白，
-    // 避免可清理的遗留条目被误判为用户自定义条目而永久残留。
-    return content.split("\n").some((line) => line.replaceAll("\r", "").trim() === ownershipMarker);
-  } catch {
-    return false;
-  }
-}
-
-function removeOwnedUserDesktopEntry(
-  desktopFilePath: string,
-  ownershipMarker: string,
-  logger: LinuxDeepLinkRegistrationLogger,
-): void {
-  if (!existsSync(desktopFilePath)) {
-    return;
-  }
-  if (!isOwnedDesktopEntry(desktopFilePath, ownershipMarker)) {
-    logger.warn("[deep-link] Linux 用户级桌面条目非本应用写入，保留不清理", {
-      desktopFilePath,
-    });
-    return;
-  }
-  try {
-    rmSync(desktopFilePath);
-    logger.info("[deep-link] 已清理遗留的用户级桌面条目，恢复系统级条目", {
-      desktopFilePath,
-    });
-  } catch (error) {
-    logger.warn("[deep-link] 清理遗留用户级桌面条目失败", { desktopFilePath, error });
-  }
-}
-
-function resolveLinuxDeepLinkDesktopFilePath(dataDir: string, desktopFileName: string): string {
-  return join(dataDir, "applications", desktopFileName);
-}
-
-function writeFileIfChanged(path: string, content: string): boolean {
-  if (existsSync(path) && readFileSync(path, "utf8") === content) {
-    return false;
-  }
-
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, content, "utf8");
-  return true;
-}
-
 export function registerLinuxDeepLinkProtocol(options: RegisterLinuxDeepLinkProtocolOptions): void {
   const command = resolveLinuxDeepLinkCommand({
     env: options.env,
@@ -246,44 +184,55 @@ export function registerLinuxDeepLinkProtocol(options: RegisterLinuxDeepLinkProt
   });
   const dataDir = resolveLinuxUserDataDir({ env: options.env, homeDir: options.homeDir });
   const desktopFileName = options.desktopFileName ?? LINUX_DEEP_LINK_DESKTOP_FILE;
-  const desktopFilePath = resolveLinuxDeepLinkDesktopFilePath(dataDir, desktopFileName);
-  const applicationsDir = dirname(desktopFilePath);
-  const ownershipMarker = resolveLinuxDesktopEntryOwnershipMarker(
-    options.productName ?? LINUX_DESKTOP_ENTRY_DEFAULT_PRODUCT_NAME,
-  );
-  const desktopEntry = createLinuxDeepLinkDesktopEntry({
-    ...command,
-    productName: options.productName,
-    ownershipMarker,
-  });
+  const iconName = basename(desktopFileName, ".desktop");
+  const applicationsDir = join(dataDir, "applications");
+  const desktopFilePath = join(applicationsDir, desktopFileName);
+  const ownershipMarker = `Comment=${options.productName} Desktop App`;
   let protocolRegistered = false;
   const runCommand = options.runCommand ?? runXdgCommand;
 
-  // 用户级桌面条目在 XDG 解析中永远优先于系统级同名条目。rpm/deb 安装后，旧 AppImage 写入的
-  // 用户级条目会把 /usr/share/applications/<身份名>.desktop 持续遮蔽，快捷方式和 zcode:// deep link
-  // 一直指向旧 AppImage（文件还在时）或直接失效（文件被删后），只有手动跑一次新版才会被覆盖。
-  // 现在只要检测到系统级同 ID 条目：
-  // - 系统安装形态（rpm/deb）运行时：清掉本应用写入的遗留用户级条目，且不再写用户级；
-  // - AppImage 运行时：不再写用户级条目和用户级图标，避免旧 AppImage 再度遮蔽系统安装。
-  // 用户手写的自定义同名条目（无归属标记）不受影响，保留不清理。
-  // 同 ID 只按本应用身份名（zcode-ce / zcode-ce-preview）比对：官方 ZCode 的 zcode.desktop 是
-  // 另一个应用的文件，既不构成遮蔽也不会被清理，CE 也不再把自己的 handler 让给官方条目。
   const systemDesktopEntryPath = findSystemLevelDesktopEntryPath(
     options.systemApplicationDirs ?? resolveLinuxSystemApplicationDirs(options.env),
     desktopFileName,
   );
 
   try {
-    let changed = false;
-    if (systemDesktopEntryPath) {
-      options.logger.info("[deep-link] Linux 系统级 desktop entry 已存在", {
-        systemDesktopEntryPath,
+    // XDG 优先解析同名用户项。它既可能是自定义启动器，也可能链接到其他应用；
+    // 若先注册再判断归属，即使不写文件，也可能把登录回调交给错误的程序。
+    const userFile = lstatSync(desktopFilePath, { throwIfNoEntry: false });
+    const previousEntry = userFile?.isFile() ? readFileSync(desktopFilePath, "utf8") : undefined;
+    if (userFile && !previousEntry?.split("\n").some((line) => line.trim() === ownershipMarker)) {
+      options.logger.warn("[deep-link] Linux 同名用户级桌面条目无法确认归属，保留并跳过协议注册", {
         desktopFilePath,
       });
-      removeOwnedUserDesktopEntry(desktopFilePath, ownershipMarker, options.logger);
-    } else {
-      changed = writeFileIfChanged(desktopFilePath, desktopEntry);
+      return;
     }
+
+    let changed = false;
+    if (systemDesktopEntryPath) {
+      // 系统安装后，旧 AppImage 的自有用户项会持续遮蔽系统项，必须先清理再注册。
+      if (userFile) {
+        rmSync(desktopFilePath);
+        options.logger.info("[deep-link] 已清理遗留的用户级桌面条目，恢复系统级条目", {
+          desktopFilePath,
+        });
+      }
+    } else {
+      const desktopEntry = createLinuxDeepLinkDesktopEntry({
+        ...command,
+        productName: options.productName,
+        iconName,
+        ownershipMarker,
+      });
+      if (previousEntry !== desktopEntry) {
+        if (!userFile) {
+          mkdirSync(applicationsDir, { recursive: true });
+        }
+        writeFileSync(desktopFilePath, desktopEntry, { flag: userFile ? "w" : "wx" });
+        changed = true;
+      }
+    }
+    options.registerElectronProtocolClient();
     // AppImage 直跑不会像 deb 安装包一样稳定写入系统 desktop entry。
     // deep link 是 OAuth/支付/工作区打开的核心链路，必须先完成用户级协议处理器刷新；
     // 图标安装是可选增强，放到核心注册成功后独立降级，避免扩大登录回调失败域。
@@ -354,12 +303,14 @@ export function registerLinuxDeepLinkProtocol(options: RegisterLinuxDeepLinkProt
       args: command.args,
       error,
     });
+    return;
   }
 
   const iconInstallResult = systemDesktopEntryPath
     ? null
     : installLinuxAppImageDesktopIconBestEffort({
         dataDir,
+        iconName,
         env: options.env,
         iconSourcePath: options.iconSourcePath,
         logger: options.logger,

@@ -2,34 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 // 经 handlers 注册表入口导入（同 queueHeldResetWiring.test.ts 的 TDZ 规避理由）。
 import { NATIVE_HANDLERS } from "../src/zcode-protocol-v4/commands/handlers/index.js";
+import type { CommandEnvelope, CommandPayloadMap } from "@zcode/shared/zcode-protocol-v4";
+import type { ModelSelection, TraceContext, TurnInputIntentMetadata } from "@zcode/contracts";
+import type { SendInputOptions, SendInputResult, ZCodeApp } from "../src/app/types.js";
 import type {
-  CommandEnvelope,
-  CommandPayloadMap,
-} from "@zcode/shared/zcode-protocol-v4";
-import type { ModelSelection, TurnInputIntentMetadata } from "@zcode/contracts";
-import type {
-  SendInputOptions,
-  SendInputResult,
-  ZCodeApp,
-} from "../src/app/types.js";
-import type { TraceContext } from "@zcode/contracts";
-import type { V4CommandCoreHost, V4SessionRecordView } from "../src/zcode-protocol-v4/commands/types.js";
+  V4CommandCoreHost,
+  V4SessionRecordView,
+} from "../src/zcode-protocol-v4/commands/types.js";
 
-/**
- * X1「加速回合中编辑的消息可能丢失」编辑重发关键路径测试（技术清除三件之二）。
- *
- * 上游 1493 行 native harness 不整搬；这里只覆盖 X1 修复的四个判定点
- * （docs/development/173 实现记录）：
- * 1. 跨会话卡（taskId ≠ sessionId）不应用：旧凭据不能加速本次编辑重发；
- * 2. 过期卡退回会话常驻 Selection（禁止只删卡标记保留加速 provider）；
- * 3. 同会话有效卡 + 真指向加速 Provider：intent 写卡快照、换卡 Selection、带执行材料；
- * 4. admission 竞态（rewind 已提交、Core 仍收口旧 turn）→ 原子入队不丢消息。
- *
- * 运行：cd apps/zcode-cli/packages/bootstrap && node --import tsx --test test/x1-fork-edit-retry.test.ts
- * （本地直接跑需源码解析钩子；CI 上由 pnpm test 统一装。）
- */
-
-const editUserQuery = NATIVE_HANDLERS.editUserQuery;
+const { editUserQuery, retryTurn } = NATIVE_HANDLERS;
 
 const HIGHSPEED_PROVIDER = "account:zai-highspeed-card";
 const SESSION_MODEL: ModelSelection = { providerId: "glm", modelId: "glm-5" };
@@ -52,6 +33,14 @@ function makeEnvelope(payload: Partial<CommandPayloadMap["editUserQuery"]>): Com
   } as unknown as CommandEnvelope;
 }
 
+function retryEnvelope(): CommandEnvelope {
+  return {
+    ...makeEnvelope({}),
+    type: "retryTurn",
+    payload: { target: { rowId: 6, entityId: "assistant" } },
+  };
+}
+
 function makeCard(options: { taskId?: string; expiresAt?: number } = {}) {
   const now = Date.now();
   return {
@@ -69,7 +58,9 @@ function createHarness(options: {
   editTargetModelSelection?: ModelSelection;
   admissions: SendInputResult[];
   activeRuntimeTurn?: boolean;
+  kind?: "sendText" | "sendGoalCommand";
 }) {
+  const events: string[] = [];
   const sent: SentInput[] = [];
   const warns: string[] = [];
   const infos: string[] = [];
@@ -82,15 +73,30 @@ function createHarness(options: {
     transcriptMessageId: "m1",
     coveredByStableCompact: false,
     intent: {
-      kind: "sendText" as const,
+      kind: options.kind ?? "sendText",
+      sourceCommandId: "original",
       text: "original text",
       modelSelection: options.editTargetModelSelection,
     },
   };
 
+  const source = {
+    ok: true,
+    row: { rowId: 5, turnId: "t1" },
+    editTarget,
+    messageId: "assistant-message",
+    messageIds: ["m1"],
+  };
   const app = {
     sessionId: "s1",
+    listModels: () => {
+      events.push("catalog");
+      return [{ ref: SESSION_MODEL }];
+    },
+    setTarget: async ({ objective }: { objective: string }) => events.push(`goal:${objective}`),
+    continueActiveTarget: async () => events.push("continue"),
     sendInput: async (input: { text: string }, opts: SendInputOptions) => {
+      events.push(opts.requireQueue ? "queue" : "send");
       sent.push({
         text: input.text,
         intent: opts.intent,
@@ -108,10 +114,18 @@ function createHarness(options: {
       getActiveForegroundExecutionId: () =>
         activeTurnReleased ? undefined : "exec-running",
       stopActiveForegroundExecution: () => {
+        events.push("stop");
         activeTurnReleased = true;
         return { kind: "stopped" as const };
       },
-      rewindConversationToMessage: async () => ({ strategy: "active_chain" }),
+      previewWorkspaceFileRewind: async () => {
+        events.push("preview");
+        return { canApply: true, safeFiles: [{}], ignoredFiles: [], unsafeFiles: [] };
+      },
+      rewindConversationToMessage: async ({ targetMessageId }: { targetMessageId: string }) => {
+        events.push(`rewind:${targetMessageId}`);
+        return { strategy: "active_chain" };
+      },
       getSessionModelSelection: () => SESSION_MODEL,
     },
   } as unknown as ZCodeApp;
@@ -126,13 +140,10 @@ function createHarness(options: {
 
   const host = {
     getRecord: (sessionId: string) => (sessionId === "s1" ? record : undefined),
-    resolveRowActionTarget: () => ({
-      ok: true,
-      row: { rowId: 5, turnId: "t1" },
-      editTarget,
-      messageIds: ["m1"],
-    }),
-    ensureModelReady: async () => {},
+    resolveRowActionTarget: () => source,
+    ensureModelReady: async () => {
+      events.push("ready");
+    },
     afterLegacyStateMutation: async () => {},
     logger: {
       warn: (message: string) => warns.push(message),
@@ -151,7 +162,7 @@ function createHarness(options: {
     },
   } as unknown as V4CommandCoreHost;
 
-  return { host, record, sent, warns, infos };
+  return { host, record, sent, warns, infos, events, source, queuedExecutions };
 }
 
 const STARTED = {
@@ -249,6 +260,7 @@ test("X1-4 admission 竞态：rewind 已提交后 Core 拒 steer → 原子入�
   // 旧消息已截断而新文本随异常丢失。
   assert.equal(result?.disposition, "rewind");
   assert.equal(harness.sent.length, 2, "必须重试一次");
+  assert.deepEqual(harness.events, ["ready", "catalog", "stop", "rewind:m1", "send", "queue"]);
   assert.deepEqual(
     harness.sent.map((sent) => Boolean(sent.requireQueue)),
     [false, true],
@@ -273,4 +285,106 @@ test("X1-5 纯引用编辑放行：正文空但带 conversationQuotes 不被 emp
   );
   assert.equal(harness.sent[0]?.text, "");
   assert.deepEqual(harness.sent[0]?.intent?.conversationQuotes, [{ text: "引用上文" }]);
+});
+
+for (const action of ["editUserQuery", "retryTurn"] as const) {
+  const run = (host: V4CommandCoreHost, payload: Partial<CommandPayloadMap["editUserQuery"]> = {}) =>
+    action === "editUserQuery"
+      ? editUserQuery(host, makeEnvelope(payload))
+      : retryTurn(host, retryEnvelope());
+
+  test(`${action} 模型已下架：不抢占、不撤销文件、不切分支、不发送`, async () => {
+    const h = createHarness({
+      admissions: [STARTED],
+      activeRuntimeTurn: action === "editUserQuery",
+      editTargetModelSelection: { ...SESSION_MODEL, modelId: "removed" },
+    });
+    await assert.rejects(run(h.host, { workspaceMode: "rewind" }), {
+      reasonCode: "modelUnavailable",
+    });
+    assert.deepEqual(h.events, ["ready", "catalog"]);
+  });
+
+  test(`${action} 预检一次，按正确锚点切分支后仅投递一次并保留原始来源`, async () => {
+    const h = createHarness({ admissions: [STARTED], editTargetModelSelection: SESSION_MODEL });
+    await run(h.host);
+    const edit = action === "editUserQuery";
+    const rewind = edit ? "rewind:m1" : "rewind:assistant-message";
+    assert.deepEqual(h.events, ["ready", "catalog", rewind, "send"]);
+    assert.equal(h.sent[0]?.text, edit ? "edited text" : "original text");
+    assert.equal(h.sent[0]?.intent?.provenance?.sourceCommandId, "original");
+    assert.equal(h.sent[0]?.intent?.sourceCommandId, "cmd-edit-1");
+  });
+
+  test(`${action} 预检期间源变更：不能用迟到结果抢占或截断新分支`, async () => {
+    const h = createHarness({ admissions: [STARTED], activeRuntimeTurn: action === "editUserQuery" });
+    h.host.ensureModelReady = async () => {
+      if (action === "editUserQuery") h.source.editTarget.intent.sourceCommandId = "new-source";
+      else h.source.messageId = "new-reply";
+    };
+    await assert.rejects(run(h.host), {
+      reasonCode:
+        action === "editUserQuery" ? "guard.latestQueryEditOnly" : "guard.latestAssistantRetryOnly",
+    });
+    assert.deepEqual(h.events, ["catalog"]);
+  });
+}
+
+test("预检取消原样上抛，不能停止在跑的 turn 或触发撤销", async () => {
+  const h = createHarness({ admissions: [STARTED], activeRuntimeTurn: true });
+  h.host.ensureModelReady = async () => {
+    throw new DOMException("cancelled", "AbortError");
+  };
+  await assert.rejects(editUserQuery(h.host, makeEnvelope({ workspaceMode: "rewind" })), {
+    name: "AbortError",
+  });
+  assert.deepEqual(h.events, []);
+});
+
+test("组合撤销：写入时会话被替换，提交回调拒绝并交由文件事务补偿", async () => {
+  const h = createHarness({ admissions: [STARTED] });
+  h.record.app.runtime.applyWorkspaceFileRewind = async (options) => {
+    h.host.getRecord = () => ({ ...h.record });
+    await options!.commitAfterApply!();
+    assert.fail("已失去会话的提交回调必须拒绝");
+  };
+  await assert.rejects(editUserQuery(h.host, makeEnvelope({ workspaceMode: "rewind" })), {
+    reasonCode: "guard.latestQueryEditOnly",
+  });
+  assert.deepEqual(h.events, ["ready", "catalog", "preview"]);
+});
+
+test("模型通过预检后目标命令仍按目标续跑，不重复检查或发普通文本", async () => {
+  const h = createHarness({ kind: "sendGoalCommand", admissions: [] });
+  await retryTurn(h.host, retryEnvelope());
+  assert.deepEqual(h.events, [
+    "ready",
+    "catalog",
+    "rewind:assistant-message",
+    "goal:original text",
+    "continue",
+  ]);
+});
+
+test("非抢占竞态的拒绝不得重投队列", async () => {
+  const h = createHarness({ admissions: [{ ...REJECTED_STEER, reason: "input_too_large" }] });
+  await assert.rejects(editUserQuery(h.host, makeEnvelope({})), { reasonCode: "activePrompt" });
+  assert.deepEqual(h.events, ["ready", "catalog", "rewind:m1", "send"]);
+});
+
+test("带加速执行材料的编辑遇到抢占竞态：仅暂存凭据，提升前不重复检查", async () => {
+  const h = createHarness({ admissions: [REJECTED_STEER, QUEUED] });
+  const execution = { selectionScope: "execution" as const };
+  await editUserQuery(
+    h.host,
+    makeEnvelope({
+      highspeedMeta: makeCard(),
+      modelExecution: execution,
+      modelSelection: { providerId: HIGHSPEED_PROVIDER, modelId: "highspeed-x" },
+    }),
+  );
+  assert.deepEqual(h.events, ["rewind:m1", "send", "queue"]);
+  assert.deepEqual(h.queuedExecutions.get("cmd-edit-1"), execution);
+  assert.equal(h.sent[1]?.modelExecution, undefined);
+  assert.equal(h.sent[1]?.intent?.modelSelection?.providerId, HIGHSPEED_PROVIDER);
 });

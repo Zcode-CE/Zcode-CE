@@ -1,3 +1,4 @@
+// Modified by ZCode: 适配 CE 常驻连接恢复，回收迟到的连接并隔离已退役的句柄。
 /* eslint-disable max-lines -- 所有 transport 生命周期共享同一个 registry 状态机，必须原子演进。 */
 import {
   buildSshRemoteHostKey,
@@ -27,9 +28,11 @@ export interface WindowRemoteConnectionHandle<TServices, TCapabilities = never> 
   onDidClose?(listener: (event: WindowRemoteConnectionCloseEvent) => void): { dispose(): void };
 }
 
-interface WindowRemoteConnectionConnectRequest {
-  /** 本条连接的 logical session id：daemon re-attach 用它定位 registry entry。 */
-  remoteSessionId: string;
+export interface WindowRemoteConnectionConnectRequest {
+  /** SSH 物理连接可在首个会话退役后被其它会话复用；恢复时只向当前持有者换端口。 */
+  sessionIds: ReadonlySet<string>;
+  beginRecovery(): void;
+  finishRecovery(): void;
   target: RemoteTarget;
   remoteAssets: WindowRemoteAssetDirs;
   signal: AbortSignal;
@@ -69,6 +72,7 @@ interface ConnectionEntry<TServices, TCapabilities> {
   abortController: AbortController;
   sessions: Set<string>;
   ready: Promise<WindowRemoteConnectionHandle<TServices, TCapabilities>>;
+  recovery?: PromiseWithResolvers<void>;
   handle?: WindowRemoteConnectionHandle<TServices, TCapabilities>;
   closeSubscription?: { dispose(): void };
   disposePromise?: Promise<void>;
@@ -354,6 +358,8 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     clearIdleTimer(entry);
     entry.state = "closing";
     entry.abortController.abort();
+    entry.recovery?.resolve();
+    entry.recovery = undefined;
     entry.closeSubscription?.dispose();
     entry.closeSubscription = undefined;
     if (entriesByKey.get(entry.key) === entry) {
@@ -367,9 +373,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     entry: ConnectionEntry<TServices, TCapabilities>,
     event: WindowRemoteConnectionCloseEvent,
   ): void {
-    if (entry.disposed || entry.state === "closing") {
-      return;
-    }
+    if (entry.disposed || entry.state === "closing" || entry.state === "disconnected") return;
     entry.state = "disconnected";
     clearIdleTimer(entry);
     if (entriesByKey.get(entry.key) === entry) {
@@ -384,11 +388,12 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       session.sourceAvailability = "offline";
       options.onSessionClosed?.({ remoteSessionId, ...event });
     }
+    // 已离线的 entry 不再位于复用表；空闲缓存和换代失败的候选不能等到用户手动重连才释放。
+    if (entry.sessions.size === 0 || entry.recovery) void disposeEntry(entry);
   }
 
   function createEntry(params: {
     key: string;
-    remoteSessionId: string;
     target: RemoteTarget;
     remoteAssets: WindowRemoteAssetDirs;
   }): ConnectionEntry<TServices, TCapabilities> {
@@ -408,14 +413,28 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     };
     entry.ready = options
       .connect({
-        remoteSessionId: params.remoteSessionId,
+        sessionIds: entry.sessions,
+        // 同一条 SSH 连接可被新的逻辑会话复用。断线后既不能给它返回旧服务，也不能另起连接。
+        beginRecovery() {
+          entry.recovery ??= Promise.withResolvers<void>();
+          entry.state = "connecting";
+        },
+        finishRecovery() {
+          entry.recovery?.resolve();
+          entry.recovery = undefined;
+        },
         target: params.target,
         remoteAssets: params.remoteAssets,
         signal: abortController.signal,
       })
       .then(async (handle) => {
+        // disposeEntry 已在没有 handle 时完成；复用它的 Promise 不会释放迟到的 WSL/Docker 连接。
+        if (entry.disposed) {
+          await handle.dispose();
+          return handle;
+        }
         entry.handle = handle;
-        if (entry.disposed || entry.sessions.size === 0) {
+        if (entry.sessions.size === 0) {
           // 底层 SSH/WSL connector 可能无法中断认证或部署。
           // 最后一个 logical owner 取消后，迟到的成功结果必须立即释放，不能复活旧连接。
           await disposeEntry(entry);
@@ -423,7 +442,8 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         }
         entry.state = "online";
         entry.closeSubscription = handle.onDidClose?.((event) => {
-          handleConnectionClosed(entry, event);
+          // 解绑监听也无法撤回已排队的回调，必须和后续换代使用同一判据。
+          if (entry.handle === handle) handleConnectionClosed(entry, event);
         });
         for (const remoteSessionId of entry.sessions) {
           const session = sessionsById.get(remoteSessionId);
@@ -459,7 +479,6 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
 
   function resolveEntry(params: {
     key: string;
-    remoteSessionId: string;
     target: RemoteTarget;
     remoteAssets: WindowRemoteAssetDirs;
   }): ConnectionEntry<TServices, TCapabilities> {
@@ -494,7 +513,6 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     const key = buildConnectionKey(params.target, remoteSessionId);
     const entry = resolveEntry({
       key,
-      remoteSessionId,
       target: params.target,
       remoteAssets: params.remoteAssets,
     });
@@ -509,8 +527,8 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       ...(params.workspacePath ? { workspacePath: params.workspacePath } : {}),
       ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
       generation: 1,
-      state: entry.state === "online" ? "online" : "connecting",
-      sourceAvailability: entry.state === "online" ? "online" : "offline",
+      state: entry.state === "online" && !entry.recovery ? "online" : "connecting",
+      sourceAvailability: entry.state === "online" && !entry.recovery ? "online" : "offline",
       entry,
       workspaceReady: Promise.resolve(),
       workspaceReadyState: "pending",
@@ -530,9 +548,12 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     try {
       await Promise.race([entry.ready, cancellation]);
       await Promise.race([prepareWorkspaceRuntime(session), cancellation]);
+      while (entry.recovery) await Promise.race([entry.recovery.promise, cancellation]);
       if (session.cancelled || !sessionsById.has(remoteSessionId)) {
         throw new WindowRemoteConnectCancelledError();
       }
+      if (entry.state !== "online")
+        throw new WindowRemoteConnectionUnavailableError(remoteSessionId);
       session.state = "online";
       session.sourceAvailability = "online";
       return {
@@ -548,7 +569,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         entry.sessions.delete(remoteSessionId);
         session.state = "failed";
         session.sourceAvailability = "offline";
-        if (entry.sessions.size === 0 && entry.target.kind === "docker") {
+        if (
+          entry.sessions.size === 0 &&
+          (entry.target.kind === "docker" || entry.state !== "online")
+        ) {
           await disposeEntry(entry);
         }
       }
@@ -578,6 +602,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     void workspaceRelease?.catch(() => undefined);
     session.rejectCancellation(new WindowRemoteConnectCancelledError());
     if (session.entry.sessions.size === 0) {
+      if (session.entry.recovery) {
+        void disposeEntry(session.entry);
+        return;
+      }
       if (session.entry.target.kind === "ssh" && session.entry.state === "connecting") {
         // 最后一个 waiter 取消后，旧 entry 仍以 connecting 留在复用表；立即重连会
         // 继续等待已经 aborted 的 readiness，并沿用上一次凭据。先按对象身份退休旧 entry，
@@ -647,6 +675,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     }
     if (
       session.state !== "online" ||
+      session.entry.state !== "online" ||
       session.sourceAvailability !== "online" ||
       session.workspaceReadyState !== "ready" ||
       !session.entry.handle
@@ -683,7 +712,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       return false;
     }
     const entry = session.entry;
-    if (entry.disposed) {
+    if (entry.disposed || !entry.handle || entriesByKey.get(entry.key) !== entry) {
       void Promise.resolve(next.dispose()).catch(() => undefined);
       return false;
     }
@@ -693,15 +722,9 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     entry.handle = next;
     entry.ready = Promise.resolve(next);
     entry.state = "online";
-    session.state = "online";
-    session.sourceAvailability = "online";
-    if (next.onDidClose) {
-      entry.closeSubscription = next.onDidClose((event) => {
-        // 迟到的旧连接 close 不该影响已经换上的新连接。
-        if (entry.handle !== next) return;
-        handleConnectionClosed(entry, event);
-      });
-    }
+    entry.closeSubscription = next.onDidClose?.((event) => {
+      if (entry.handle === next) handleConnectionClosed(entry, event);
+    });
     if (previous && previous !== next) {
       void Promise.resolve(previous.dispose()).catch(() => undefined);
     }
@@ -725,7 +748,11 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     if (session.entry.sessions.size === 0) {
       if (session.entry.target.kind === "wsl" && session.entry.state === "online") {
         scheduleWslIdleDispose(session.entry, "last-logical-session-disposed");
-      } else if (session.entry.target.kind === "ssh" && session.entry.state === "online") {
+      } else if (
+        session.entry.target.kind === "ssh" &&
+        session.entry.state === "online" &&
+        !session.entry.recovery
+      ) {
         // 只迁移 SSH pool 的 owner：ready connection 继续保持 window-scoped cache，
         // logical session 清空不等于连接退出；真实窗口 Host shutdown 时统一释放。
         clearIdleTimer(session.entry);

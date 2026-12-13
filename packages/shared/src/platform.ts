@@ -539,11 +539,18 @@ export interface WebServiceStatusPayload {
   staleReason?: WebServiceStatusStaleReason;
 }
 
-/** `getWebServiceConnectionInfo` 的返回。**带令牌的链接只走这一条通道**（契约 §5）。 */
+/** 仅供面板展示。只在 connectionInfo 通道传递完整凭据，状态和失效通知不含链接。 */
 export interface WebServiceConnectionInfoPayload {
+  /** 不带查询串的地址，用于显示和选择。 */
   url: string;
+  /** 复制和二维码共用主进程生成的完整链接。 */
   linkWithToken: string;
+  /** 其余可选的本机私网地址。仅本机模式不提供。 */
+  alternatives?: { url: string; linkWithToken: string }[];
 }
+
+/** 面板主动断开 WebSocket；客户端等待手动重连，不等同于凭据失效。 */
+export const REMOTE_CONTROL_REVOKED_CLOSE_CODE = 4001;
 
 /** 连接角色（spec §6.4）：手机/浏览器面板是 terminal-client，桌面自身的 host attachment 是 trusted-host。 */
 export type RemoteControlConnectionRole = "terminal-client" | "trusted-host";
@@ -573,7 +580,7 @@ export interface RemoteControlConnection {
  * `getWebServiceConnections` 的返回（spec §6.4 的 200 响应）。
  *
  * `connections: []` 与 `null` 是两个不同的事实，不能混用：
- * - `{ connections: [], revision }` = 确定 0 台设备（UI 显示"等待连接"）；
+ * - `{ connections: [], revision }` = 确定没有活跃连接（UI 显示"等待连接"）；
  * - `null` = 不知道（服务没在跑 / 读失败 / 鉴权失败）。
  *
  * 若把空数组也返回成 `null`，UI 就无法区分"确实没人连"与"读不到"，
@@ -598,7 +605,7 @@ export interface RemoteControlRevokeResult {
   revoked: number;
 }
 
-/** `rotateWebServiceToken` 的返回：轮换完成时刻（epoch 毫秒）。旧令牌立即失效。 */
+/** 文件令牌轮换完成时刻（epoch 毫秒）。新鉴权使用重载后的集合，不影响已有连接。 */
 export interface RemoteControlRotateTokenResult {
   rotatedAt: number;
 }
@@ -846,17 +853,13 @@ export interface IPlatformService {
   /** 取带令牌的连接信息；`null` = 当前没有可派发的链接（此时 UI 不渲染二维码）。 */
   getWebServiceConnectionInfo?(): Promise<WebServiceConnectionInfoPayload | null>;
 
-  /** 订阅探活结论变化（入口据此回显，**不轮询**），返回 disposer。 */
+  /** 探活变化或断开、轮换成功后广播。即使状态相同也要重读清单和打开面板的链接。 */
   onWebServiceChanged?(handler: (status: WebServiceStatusPayload) => void): () => void;
 
   /**
    * 连接面（谁连着）三条可选方法（spec §6.4）。
    *
-   * 为什么可选（与上面五条同一判据，不是照抄）：这套能力描述的是"别的设备怎么连到
-   * 这台桌面"，只有桌面主进程才既持有服务端进程的 host/port 与令牌文件，又处在
-   * 渲染进程的可信侧。Web 客户端本身就是那个"别的设备"，让它去列/断开连接会构成
-   * 提权面（决策④：Web 面板只显示连接面，令牌轮换归桌面）。所以 Web 端不实现，
-   * UI 侧按"能力缺失 ⇒ 不渲染"处理。
+   * 只有桌面端提供管理面板和这组平台方法。HTTP 管理接口与工作台共用鉴权。
    *
    * 三个方法分档探测，不合成一档：UI 分别用它们门控各自的区块（设备清单 /
    * 断开按钮 / 轮换入口）。合成一档的话，任一方法缺失会让整个面板消失 ——
@@ -876,7 +879,7 @@ export interface IPlatformService {
     input: RemoteControlRevokeRequest,
   ): Promise<RemoteControlRevokeResult>;
 
-  /** 轮换服务端令牌（桌面专属，决策④）。轮换后所有已连设备立即失效。 */
+  /** 替换并重载整个令牌文件。不会断开已有连接。 */
   rotateWebServiceToken?(): Promise<RemoteControlRotateTokenResult>;
 
   /** 订阅当前窗口内远程连接过程日志，返回 disposer */
@@ -1027,8 +1030,8 @@ export interface IPlatformService {
   /** 同步当前窗口所有 tab 的 workspace 路径到 main 进程（用于跨窗口去重） */
   syncWindowTabs(paths: string[]): void;
 
-  /** 同步当前窗口的未读 task 数给宿主环境，用于 Dock / 任务栏徽标聚合 */
-  syncWindowUnreadCount(count: number): void;
+  /** 以本窗口的未读任务键替换旧快照，由宿主跨窗口去重。 */
+  syncWindowUnreadTasks(taskKeys: readonly string[]): void;
   /** 当前窗口 active task 变化；Main 只在该窗口前台时发布全局 PiP focus。 */
   syncActiveTaskSession(sessionId: string | null): void;
 
@@ -1306,6 +1309,8 @@ export interface IPlatformService {
    *  返回值直通 main 进程 handler 的 return（大多数命令无返回值；
    *  GetCuaOsSupport 返回 CuaOsSupport），因此放宽为 unknown。 */
   executeDesktopCommand(command: DesktopCommandId): Promise<unknown>;
+  /** 桌面主进程确认并重启。用户取消时不改动当前目录。 */
+  changeDataBaseDir?(baseDir: string): Promise<void>;
 
   /** 同步应用菜单语言，驱动 main 进程重建原生菜单 */
   setApplicationLocale(locale: Locale): Promise<void>;

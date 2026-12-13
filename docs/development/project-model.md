@@ -1,153 +1,97 @@
-# 项目模型：CE 现状与落地路线
+# 项目、工作区与会话归属
 
-> 状态：**路线 A 已落地（AppSettings 版）；B′ 主体已落地（投影 + 展示名 + 主根展示）；B0 未启动、C 明确不做。** 上游 3.16.2 引入
-> project-storage 后，X16 附加目录、多根项目（F1）、归档分组（F4）都以「项目」为状态所有者；
-> CE 没有这个实体，直接照搬会把一张新表连迁移、协议、UI 三层一起塞进来。本文记录当前现状、
-> 三条路线的取舍与 A 的验收/未覆盖清单。
+## 1. 三种标识
 
-## 1. CE 现状（按源码）
+| 标识     | 职责                                                                                                                     |
+| -------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 工作区键 | 使用去除首尾空白的 `workspaceIdentity`，为空时使用 `workspacePath`。同路径的不同远端不共用登记、配置、绑定、缓存或请求。 |
+| 工作目录 | `workspacePath` 用于文件、命令、Git 和展示。会话实际执行目录可能是受管工作树。                                           |
+| 所属项目 | CLI 会话库的 `ownerProjectPath` 决定列出、恢复和删除预检的范围，不随重命名或更换附加目录改变。                           |
 
-| 事实                                                                                               | 位置                                                                                                                  |
-| -------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| 身份键 = `workspaceIdentity?.trim() \|\| workspacePath`                                            | `packages/shared/src/workspace-registry.ts` 的 `resolveWorkspaceRegistryKey`                                          |
-| 可见工作区集合 = 服务端注册表（只读 RPC），跨客户端一致                                            | `packages/services/src/session/workspaceRegistry.ts` + `workspaceRegistryRepo.ts`（tasks DB 表 `workspace_registry`） |
-| 注册表条目字段：key/path/identity/firstSeen/lastActivity/sessionCount/activeSessionCount/sources   | `workspaceRegistryEntrySchema`                                                                                        |
-| 会话与任务按 `workspacePath`/`workspaceIdentity` 落库；窗口内一个 Local Host 服务多个 workspace    | `packages/services/src/session/*`、`packages/desktop/src/host/*`                                                      |
-| 迁移机制：tasks DB 的 0001–0005 分支登记在 `tasksDatabase/migrations.ts`，新增迁移必须登记并有测试 | `packages/services/src/session/tasksDatabase/`                                                                        |
-| CLI 已支持会话级 `additionalDirectories`（协议 5 处 schema + 环境 prompt + 技能/命令根 + 冷恢复）  | `bootstrap/src/app/additional-directories.ts`、`zcode-protocol-v4/cold-session-resume.ts`                             |
-| 附加目录的存放与下发：`AppSettings.workspaceAdditionalDirectories` + 新建会话注入                  | `packages/shared/src/workspaceAdditionalDirectories.ts`、`packages/ui/src/v4/SessionPane.tsx`（见 §3A）               |
-| 调度/机器人经 task adapter 解析附加目录                                                            | `resolveTaskAdditionalDirectories`：createTask 缺省时从宿主设置按 workspaceKey 解析；远端会话跳过                     |
+## 2. 工作区与分组
 
-结论：CE 已有「工作区注册表」这个近似的项目索引，但它**只是索引**（只读、无根集合、无归属编辑），
-不能承担上游 `VirtualProject` 的职责；而 `additionalDirectories` 的下发需要一个可编辑、可持久化的
-存放点。
+- `resolveWorkspaceProjectView` 从路径与设置读取主目录、附加目录和展示名。名称用于侧栏、文件树、
+  归档列表和命令中心；改名不改变身份、路径或文件系统。主目录不可访问时只展示历史，
+  恢复目录后可重新打开，不从附加目录自动选择替代路径。
+- `task_groups` 保存用户创建的本地任务组、颜色、成员和排序。归档视图按工作区临时分组，
+  折叠偏好保存在客户端，不新建或改写用户分组。见[分组、归档与恢复](workspace-registry.md#34-分组归档与恢复)。
+- 不建立跨 Host 项目库。跨 Host 转移和远端项目校验需要单独确定归属与迁移规则。
 
-### 1.1 CE 已有的分组/organization 能力（先盘点，避免造第四套概念）
+## 3. 附加目录
 
-| 能力                                      | 事实                                                                                                                   | 位置                                                                                                           | 与上游 Project 的关系                                                                         |
-| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| 工作区注册表                              | 只读索引：key/path/identity/活动时间/会话计数；无根集合、无名称覆盖                                                    | `session/workspaceRegistry*`                                                                                   | 对应「项目列表」，但不承载配置                                                                |
-| `task_groups` 系                          | 手动任务分组：`group_id/title/color`、成员（跨 workspace 的 task 集合）、视图排序；侧栏已有分组 UI（拖拽、颜色、折叠） | `tasksDatabase/schema-v1.ts`、`taskIndexRepo.ts`、`ui/src/workspace-grouped-tasks/*`、`useGroupedTaskView`     | 与上游 Project 的「任务归属」形似但语义不同：分组是用户自建的文件夹式集合，不是任务的项目归属 |
-| `recentProjects` / `lastWorkspaceSession` | 打开历史（最多 10 条），不承载根/名称                                                                                  | `AppSettings`                                                                                                  | 只是入口历史                                                                                  |
-| X16 附加目录                              | 每工作区的额外根（`AppSettings.workspaceAdditionalDirectories`）                                                       | `packages/shared/src/workspaceAdditionalDirectories.ts`、`services/src/zcode-agent/zcodeTaskServiceAdapter.ts` | 对应 `roots[1..]`（非主根）                                                                   |
+每个 Host 的 `AppSettings.workspaceAdditionalDirectories` 按工作区键保存绝对路径。去除首尾空白、空项和重复路径，每个工作区最多 256 项。旧设置缺少字段时不写空表。注册表由枚举维护，不存可编辑的目录配置。
 
-因此 CE 的「项目」信息分散在四处：主根 / 附加根 / 名称 / 分组。上游 `VirtualProject` 只是把这些
-字段放进一条记录；CE 没有一条记录，但**能力并非全缺**。这直接改变了路线选择（见 §3B′）。
+- 在设置的「工作区附加目录」中增删目录。支持多选的平台可一次添加多个目录。目录选择器只能选择本机路径，远端工作区只能移除已有条目。
+- 增删即保存。客户端只提交当前工作区键，服务端按键合并，空数组删除该键。两个客户端修改不同工作区不会互相覆盖。配置不跨宿主同步。
+- 草稿首发、预热与保存的工作流入口把目录传给 v4 `createSession`。调度器与机器人经任务适配器创建任务时，未指定目录则从宿主设置解析。CLI 用于环境说明与技能、命令和子代理发现；目录列表不授予额外权限。
+- 冷恢复由 `subscribeConversationV4` 按工作区键解析目录。桌面附着远端时由远端 Host 读取自己的设置，不下发本机目录。修改目录不改变运行中的会话；未提升的预热草稿换代后，旧会话的预传附件需重新添加。
 
-## 2. 上游 3.16.2 的项目模型（参考，不照搬）
+## 4. 会话索引校准
 
-- `ProjectStorageContract`：Host 库版本化迁移（`sqlite-migrations`，BEGIN IMMEDIATE 串行、touchedTables
-  备份、失败回滚）+ `ProjectRepositoryContract`。
-- `VirtualProject`：`id/hostId/name/nameOverridden/roots[{rootPath,position,isPrimary}]/position/pinned/deleted`。
-- `ProjectTask`：任务 + `projectId/hostId/pinned/archived`；`ProjectDirectories` 由
-  `resolveSessionDirectories(task)` 解析出 `workspacePath/workspaceIdentity/additionalDirectories/projectId`。
-- `archiveInactive`：按 CLI 最后活动时间自动归档，置顶与活跃任务除外。
-- 消费链：desktop host / scheduler / bots / services 都从项目记录取附加目录（X16 消费方的来源）。
+任务索引同步器按工作区身份接入 `sessions-index` 和 `workspace-config`。两路共享运行时可用性，各自持有订阅、序号、补帧和重试状态。一侧订阅失败或出现缺口，不撤销另一侧的有效订阅。被动列表与清理都只使用已有运行时。
 
-代价：新表 + 新迁移子系统 + 协议/服务/UI 全链；上游 71 个源文件、27 篇规格里相当一部分是这套模型
-的周边（source server、远端项目校验），与 CE 的自托管形态并不一一对应。
+```mermaid
+flowchart LR
+    A[当前代可用] --> B[会话摘要订阅]
+    A --> C[工作区配置订阅]
+    B --> D[按序更新任务索引]
+    C --> E[更新工作区配置投影]
+    F[该代失效] --> G[取消两路重试和补帧并丢弃旧回执]
+    G --> H[等待下一代可用]
+```
 
-## 3. 路线
+同一代重复可用通知不重建有效订阅。旧代的帧、订阅回执、补帧结果或失效通知不得修改新代的状态。关闭后不再重试，也不为退订启动进程。
 
-### A. AppSettings 存附加目录（已落地）
+每代进程的首帧都可能包含尚未激活的历史会话。用摘要补齐缺失行，保留已有的归档、置顶、删除和手动标题；不为补行读取活跃会话或恢复正文。进程换代前的运行中状态与换代后的空闲占位不构成一次任务完成。只有同代的实时变化和断档补帧才触发终态与队列就绪通知。
 
-`AppSettings.workspaceAdditionalDirectories`：键 = `workspaceKey`
-（`workspaceIdentity?.trim() || workspacePath`），值 = 已归一的绝对路径列表（每工作区 ≤256，
-去空白/去空串/去重）。**这就是附加目录的唯一存放点**：
+首次引导只判断本机索引中是否存在未删除的任务，不加载完整列表。任一工作区的归档任务也算；仅剩已删除记录不算。已记录的用户决定不随任务删除而失效。
 
-- 写入口：设置页「工作区附加目录」分区（`packages/ui/src/settings/WorkspaceAdditionalDirectoriesSection.tsx`）。
-  目录选择复用 `IPlatformService.selectDirectory`，不新增多选 IPC。增删即保存。
-- 读出口：`packages/ui/src/v4/SessionPane.tsx` 的草稿首发路径与草稿预热
-  （`v4/composer/useDraftSessionPrewarm.ts`）把该工作区的目录放进 v4 `createSession` 的
-  `additionalDirectories`；CLI 半边（`bootstrap/src/app/additional-directories.ts`）直接生效。
-- 不引入：项目实体、多根、改名、归档分组、任务归属迁移；**不改 `workspace_registry`**。
-- 生效时机：**新建会话**。CLI 只在创建/恢复期消费该字段，已运行的会话不重新读取 —— 设置页文案
-  与 §5 的未覆盖清单据此如实标注。
-- 为什么不是「注册表加一列」：注册表的行由**枚举 upsert** 维护（`sources` 只记来源），
-  它是「可见工作区集合」的索引。把可变配置放进去，要么被枚举写入覆盖，要么迫使枚举逻辑
-  携带配置 —— 二者都会让索引变成半个配置表，也让「配置变了工作区集合要不要变」这种问题
-  没有干净答案。AppSettings 归属**宿主**（`setting.json`），同一 Host 的所有客户端读到同一份，
-  跨 Host 不同步；而目录路径本来就是每台机器的事实，这个差异是合理的。
+桌面会话服务只登记已持久化的会话。草稿切换模型不写任务索引，提升后才开始同步。恢复会话时按快照中的当前模型能力重放思考强度；不支持的值不重放。关闭快照广播的预恢复只更新指定的模型，不用旧快照覆盖正在提交的输入。事件由 Agent 通道投递，会话服务只从快照补齐同一工作区、同一会话的重试状态。
 
-### B′. 组合既有能力（推荐，不建新表）
+```text
+CLI 终态事件 → 0023 已有的 session.last_outcome → 发布事件
+                        ↓ 只读
+首帧可见会话 → 冷摘要补缺行；快照外已有索引行 → sessionsIndex/reconcile（每批 ≤256）
+                        ↓ 订阅代际、水位与行版本仍有效
+Host 的 tasks-index → 只广播实际变更，不重放终态、未读或队列就绪
+```
 
-把四处现有事实读成一份「项目投影」，不新增 schema：
+- CLI 只在已持久化会话的 `TurnComplete`（成功、取消、明确错误）或 `TurnError` 记录
+  `completed`、`interrupted` 或 `error`。写失败向调用方报错；旧事件不得回退已更新的记录。
+  无终态、旧行空值和未知值都不补成功；普通元数据更新不得抹去终态。仅用于展示输入的
+  `controlOnly` 轮不改变上次执行结果，例如执行失败后设置目标，结果仍为失败。
+- 桌面连续流和手机可重放流共用这份持久事实。冷摘要和校准结果的 `lastOutcome` 均可缺省。
+  旧协议的 `phase` 没有“未知”值，冷列表仍用兼容的 `completedSuccess` 空闲占位，不隐藏历史会话；
+  **该占位不是结果**。冷摘要只补缺行，运行态以实时投影为准，只有明确结果才能写终态。
+  桌面 Controller 与侧栏共用判据：运行中显示实时状态，明确中断和成功投影为 `completed`，
+  失败为 `error`。空闲占位沿用索引中的明确结果，不沿用过期的 `running`。
+  标题变化、控制轮和冷恢复不能制造成功通知或未读。新执行的结果覆盖旧结果，即使阶段名未变。
+- 仅对当前工作区、CLI provider 和本批请求的 ID 校准。远端同时匹配所属项目和完整 identity。
+  旧 CLI 无能力、快照缺席、`exists:false` 或结果缺字段不构成删除或覆盖依据。
+  CLI 不从归档推断删除；Host 只接受明确 `deleted:true`，与分组引用清理原子提交。
+- 接受不早于索引行的 CLI 标题、创建/活动时间及可选结果；保留手动标题、置顶、归档、未读、
+  分组和其他本地元数据。查询期间有新帧、订阅换代或目标行被更新、删除，迟到结果不得覆盖。
+  重复校准不重复写入或广播。校准不创建会话或恢复运行实例，不修改项目归属。
 
-- **主根** = `workspacePath`（已是会话执行根）；**附加根** = `AppSettings.workspaceAdditionalDirectories`
-  （X16，已落地）；**名称** = 新增 `AppSettings.workspaceDisplayNames?`（仅展示名，不改身份/路径）；
-  **置顶/排序** = 客户端设置（与 `pinnedKeys` 同型）；**任务归组** = 既有 `task_groups`（F4 归档分组直接
-  复用这套表与侧栏 UI，不引第二套）。
-- 缺的只是「一份投影函数 + UI 读它」：`resolveWorkspaceProjectView(workspaceKey)` 聚合上述四处，供侧栏/
-  F1 目录编辑器读取。已接：设置页展示名输入 → 侧栏行标签（`WorkspaceSidebarItem` 的
-  `displayNameOverride`，可拖拽行与注册表行都传）、文件树请求的 `workspaceName`、归档平铺列表的
-  工作区标签、命令中心的工作区结果。**窗口标题不由前端控制**（main 的固定 `title`，全仓无动态
-  `setTitle`），因此不存在「标题读展示名」的接线；标签页等其它排列面按需再接。
-- F1 多文件夹：`selectDirectories`（多选）写回附加根列表 —— 不需要新表，也不需要项目实体。
-- 与上游差异：没有 `projectId`、没有 `hostId`、没有跨 Host 项目库；这些只在需要「任务跨 Host 迁移」或
-  「远端项目校验」时才需要（对应 C 的重开条件）。
+## 5. 验收边界
 
-### B0. 最小项目表（仅当需要任务归属/跨 Host 时）
+同一宿主的不同客户端应看到一致的工作区配置。重启保留设置，移除最后一个附加目录后不再下发它。仅改名、折叠分组或切换筛选时，工作目录、身份、权限、已接纳的输入和会话归属均不改变。跨 Host 转移不是修改配置或拖动任务的副作用。
 
-新建 `projects(id, host_id, name, pinned, position, created_at, updated_at)` +
-`project_roots(project_id, root_path, position, is_primary)` + `tasks.project_id`（可空）：
+## 6. 会话归属与删除预检
 
-- 支持上游式「任务归属项目」与跨 Host 项目库；代价是一次真正的 schema 设计 + 回填（未归类任务
-  `project_id = null` 的展示口径）+ 侧栏读取面改造；迁移只能选一套迁移器（不建议两套并存）。
-- **表名必须避开官方应用**：CE 与官方 ZCode 共用 `~/.zcode/v2/tasks-index.sqlite`（实测该库已含官方
-  写入的 `projects` / `project_roots` / `hosts` / `remote_project_entries` / `schema_migrations`）。
-  B0 若直接建 `projects`，会与官方应用的同名表冲突。用独立前缀（如 `ce_projects` / `ce_project_roots`）
-  或独立数据库文件，并在迁移里先探测同名表再决定拒绝启动还是跳过。
-- 与上游差异：不搬 `legacy-single-root` 投影、不搬远端项目校验、不搬 `task-facts`。
-- 重开条件：出现「任务需要跟着项目走（跨 Host/远端）」的真实诉求。
+```text
+新建或分叉 → CLI 首次持久化 → 会话库记录项目、工作区身份和执行目录
+查看列表 / 校准 / 恢复 → 核对身份、所属项目和执行目录 → 返回摘要或按原目录执行
+请求删除 → 核对同一归属与活动状态 → 通过后只执行请求对应的索引或运行实例操作
+```
 
-### C. 整块搬 project-storage（大，不建议默认做）
+### 6.1 项目、执行目录和旧会话
 
-按上游把 `ProjectStorageContract`、`sqlite-migrations`、`ProjectTree`、自动归档与消费方全搬。
-收益是与上游同构、后续 W4 直接接；代价是引入第二套迁移子系统与大量远端语义，且与 CE 的
-「窗口内 Host + 自托管」形态冲突，需要独立的安全/迁移评审。
+- CLI `--continue`、TUI 列表、协议列表和索引校准使用同一个归属判据。独立 CLI 以启动目录和进程身份为准。Host 按工作区启动常驻进程；自定义启动器或远端连接使用 Host 传入的业务路径和身份，不把启动器目录当作项目。显式请求必须与该绑定一致，缺省请求也不能用目标行自己的身份作为凭据。`workspaceKey` 必须与完整身份或本地路径相符。
+- 会话库的 `ownerProjectPath` 记录初始项目，`directory` 保留执行目录；命令中的 `cd` 不迁移项目。工作流、子代理、显式分叉沿用父项目和身份。旧会话分叉只给新行记录经核验的归属。
+- 受管目录只认当前设备数据根下 `.zcode/worktrees/<四位小写十六进制>/<源仓库名>` 中的 Git 工作树。核验真实位置、主仓库登记和双向 Git 链接；在子目录启动则对应源仓库的同一子目录。目录被搬走、冒名、链接失效或无法验证时，不把它当作源项目的执行目录。已记录归属的历史仍可列出，不能据此启动或删除。普通的 Git 工作树保持独立。
+- 桌面和手机可以共同等待同一会话就绪，但各自核验工作区，不能共用上一个请求的授权结果。恢复失败不保留半初始化实例。归档行仍可按 ID 打开，不因打开而解除归档。
 
-## 4. 推荐
+### 6.2 删除与关闭
 
-**A 已落地（AppSettings 版）；下一步做 B′（组合既有能力）；B0 仅在需要任务归属/跨 Host 时启动；不做 C。**
-
-- A 用最小代价让 X16 从「协议已支持但没人下发」变成真实可用（不新增表、不新增迁移、无协议
-  breaking），并验证「附加目录」这个产品点是否有人用（用量数据决定要不要继续投 B）。
-- B′ 用既有表/设置组合出「项目投影」，W4 的多文件夹（F1）、改名、归档分组（F4）都可在其上实现；
-  `task_groups` 已有的拖拽/颜色/折叠 UI 直接复用，**不要再造一套 project 分组**。
-- 若未来需要任务随项目跨 Host 迁移，再按 B0 建表；字段名仍对齐上游（`roots/isPrimary/pinned/archived`）。
-- C 的重开条件：决定跟进 Source Server / 远端项目体系（当前已裁定不跟进，见 backlog 有意不做）。
-
-## 5. A 的验收与非目标
-
-**已落地并验证的部分**：
-
-1. 设置页可为工作区增删附加目录；值落在 `setting.json` 的 `workspaceAdditionalDirectories`，
-   重启后仍在。旧配置没有该字段时解析结果也不出现该键（不伪造空表、不产生写放大）。
-2. 新建会话时把该工作区的目录放进 v4 `createSession` 的 `additionalDirectories`，CLI 用它填
-   Environment 段落与技能/命令/子代理根。
-3. 工作区身份、权限边界、文件执行根不变（`workspacePath/workspaceIdentity` 仍是唯一身份）。
-
-**已覆盖**：冷恢复 / 重启后重新打开历史会话由 `subscribeConversationV4` 按 workspaceKey
-从设置解析 `additionalDirectories` 并随订阅参数下发（`packages/services` 注入窄能力，
-`services/node.ts` 用 `settingService` 实现）；desktop-attached-remote 不注入 —— 远端 Host
-自己持有设置，本地路径对远端无意义。
-
-**另外两条消费方**：
-
-1. 中枢入口：`useSavedWorkflowLauncher` / `useSavedWorkflowPromote` 的 `createSession` 会带上该工作区的附加目录。
-   Automation 派生的会话仍由对应消费方决定。
-2. 已打开的草稿预热会话：目录变化会让预热会话按 owner key 换代（未提升的 draft 会话被回收重建），
-   已预传到旧会话的附件需要重新添加；已运行的会话不受影响。
-
-非目标（A 明确不做）：多根项目、项目改名、归档分组、任务归属迁移、远端项目校验、自动归档。
-
-远端工作区：设置页只允许**移除**已有条目、不允许添加 —— 目录选择器只返回本机路径，给远端工作区
-选出来的本机路径在远端没有意义。
-
-写入语义：设置页只提交被改的**单个工作区键**，服务端按 key 合并（空列表 = 删除该键），
-两个客户端同时编辑不同工作区不会互相覆盖；不再依赖整表读改写。
-
-## 6. 待决定
-
-1. 是否为 B 预留 `projectId` 字段（现在加列可避免二次迁移，但会引入未使用的概念）。
-2. 冷恢复在 desktop-attached-remote（远端 Host）下的下发方式：需要远端侧注入而不是本地设置。
+`sessionsIndex/reconcile` 只有在 `checkDeletion: true` 时才返回删除预检判断。身份或项目不符与不存在的结果相同；只有 `exists: true`、`deleted: false`、`canDelete: true` 一起出现才是肯定答复。预检不修复绑定，不激活会话，不提供删除授权租约。运行中的轮次、待处理交互、已接纳输入、后台工作、恢复和关闭中的实例都不能当作空闲。`session/close` 与 v4 `deleteSession` 在关闭实例前再次核验；未首发的草稿只在工作区和实例仍匹配且未提升时可按草稿丢弃。关闭不移除会话库记录。

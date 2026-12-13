@@ -12,6 +12,16 @@
     "license": "MIT"
   },
   {
+    "id": "shadcn Tailwind variants",
+    "source": "https://registry.npmjs.org/shadcn/-/shadcn-4.1.1.tgz",
+    "importRevision": "shadcn@4.1.1",
+    "provenance": "Unmodified package/dist/tailwind.css. The license is package/LICENSE.md.",
+    "file": "third-party/upstream/1564074e13439397221ffd522e2e504d56561994a23d371aa5e3ad43e4f5423f.txt",
+    "sha256": "1564074e13439397221ffd522e2e504d56561994a23d371aa5e3ad43e4f5423f",
+    "roots": ["packages/ui/src/shadcn-tailwind.css"],
+    "license": "MIT"
+  },
+  {
     "id": "ai-elements",
     "referenceRevision": "6a9d5b1822ffb10bba4bd97175f01edd7d8651cd",
     "source": "https://raw.githubusercontent.com/vercel/ai-elements/6a9d5b1822ffb10bba4bd97175f01edd7d8651cd/LICENSE",
@@ -224,7 +234,17 @@
       "packages/shared/src/zcode-protocol-v4/wire-codec.ts"
     ],
     "scope": "Upstream-derived IPC, serialization, buffer, lifecycle and event portions only. Local RPC extensions, transports and envelope measurement are ZCode adaptations; inclusion does not attribute all local code to Microsoft.",
-    "license": "MIT"
+    "license": "MIT",
+    "locallyModifiedFiles": [
+      "packages/rpc/src/proxy-channel.ts",
+      "packages/rpc/src/foundation.ts",
+      "packages/rpc/src/channelClient.ts",
+      "packages/rpc/src/channelServer.ts",
+      "packages/rpc/src/ipc.ts",
+      "packages/rpc/src/logging-middleware.ts",
+      "packages/rpc/examples/03-ipc-server-client.ts",
+      "packages/rpc/examples/04-remote-connection.ts"
+    ]
   },
   {
     "id": "Superpowers skill description adaptations",
@@ -242,23 +262,13 @@
     "license": "MIT"
   },
   {
-    "id": "React Best Practices skill",
-    "referenceRevision": "063bee94c3f4df8453406c830b0a7df0f2860278",
-    "source": "https://github.com/vercel-labs/agent-skills/tree/063bee94c3f4df8453406c830b0a7df0f2860278",
-    "importRevision": null,
-    "roots": [".agents/skills/react-best-practices"],
-    "license": "MIT",
-    "scope": "Vendored React/Next.js guidance and local adaptations; local README preserves Shu Ding / Vercel attribution.",
-    "reviewRequired": "Pinned upstream README and skill declare MIT, but a complete original copyright/license notice has not been obtained."
-  },
-  {
     "id": "DeepSeek Harness skill-office",
     "referenceRevision": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
     "source": "https://github.com/deepseek-ai/deepseek-harness (packages/skill/skill-office)",
     "file": "third-party/upstream/ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be.txt",
     "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
     "importRevision": null,
-    "provenance": "Copied from a local checkout of deepseek-harness; the original copy revision is not recorded in this workspace. The pinned license snapshot is the upstream MIT LICENSE. Files that are no longer byte-identical to upstream are listed in locallyModifiedFiles: the three skills/*/SKILL.md files are modified copies (the upstream load_workspace_dependencies / render_document / present tool references were replaced with system-Python and file-path equivalents) and the three scripts/check_office.py copies have diverged additively (bounded decompression; upstream baseline 13,217 bytes, sha256 d94afa67593a284751e0f2dc000877e836f885d39954a882033cf22a13278f66 at deepseek-harness 0.1.7-alpha.2). Per-file provenance, divergence records and the upstream follow-up procedure live in docs/development/office-plugins.md.",
+    "provenance": "Adapted from a local checkout of deepseek-harness; the original revision is unknown. The pinned snapshot is the upstream MIT LICENSE. The three skills use bundled Node libraries and file paths. The Python reference checkers include bounded decompression and input protection for report writes (upstream baseline: 13,217 bytes, sha256 d94afa67593a284751e0f2dc000877e836f885d39954a882033cf22a13278f66 at deepseek-harness 0.1.7-alpha.2). See docs/development/office-plugins.md for per-file provenance.",
     "roots": [
       "apps/zcode-cli/packages/documents-plugin",
       "apps/zcode-cli/packages/presentations-plugin",
@@ -299,9 +309,12 @@
     "file": "third-party/upstream/2c00c46a83a058accf6052dccccf2cd76df0dfd77ed8431f845e6b114c246031.txt",
     "sha256": "2c00c46a83a058accf6052dccccf2cd76df0dfd77ed8431f845e6b114c246031",
     "importRevision": null,
-    "provenance": "Copied from the official Linux distribution package /usr/lib/zcode/glm/packages/zcode-guide-plugin (zcode-bin 3.14.0-1, plugin version 0.2.0) in fix.3, then re-synced on 2026-09-23 (task 3143-1) to the official 3.14.3 distribution's copy of the same package (glm/packages/zcode-guide-plugin, plugin version 0.3.0; the source tree was extracted for comparison at /tmp/z3143/squashfs-root). All 8 redistributed files — including .zcode-plugin/plugin.json — are byte-identical to that 0.3.0 package (sha256 verified per file); the 9th upstream file is package.json, intentionally not redistributed. No node_modules. No local modifications.",
+    "provenance": "Official Linux 3.14.3 distribution, glm/packages/zcode-guide-plugin 0.3.0. The plugin manifest retains the MIT declaration. The upstream workspace package.json is excluded to avoid registering a new pnpm importer.",
     "roots": ["apps/zcode-cli/packages/zcode-guide-plugin"],
-    "scope": "Official zcode-guide plugin content version 0.3.0: 6 skill documents under skills/ (five diagnosing-* guides plus the configuration guide), README.md and .zcode-plugin/plugin.json. Verbatim copy, no local modifications. commands/workflow.md and skills/dynamic-workflows/* are no longer part of this plugin in 0.3.0 upstream either; /workflow is now a built-in command and dynamic-workflows ships in apps/zcode-cli/packages/bundled-skills (registered separately). The upstream package.json is intentionally not redistributed: apps/zcode-cli/packages/* is a pnpm workspace glob, so a copied manifest would register this directory as a workspace importer and break `pnpm install --frozen-lockfile`; the MIT declaration is retained in the copied .zcode-plugin/plugin.json.",
+    "scope": "Six skill documents, README.md and .zcode-plugin/plugin.json. The CE troubleshooting guide describes truncation of long skill descriptions by both scanners. Dynamic workflows are registered separately under bundled-skills.",
+    "locallyModifiedFiles": [
+      "apps/zcode-cli/packages/zcode-guide-plugin/skills/diagnosing-skills/SKILL.md"
+    ],
     "license": "MIT"
   },
   {
@@ -369,21 +382,54 @@
     "license": "MIT"
   },
   {
+    "id": "ZCode Agent process management (Z.ai)",
+    "referenceRevision": "872ad960de7ec172591f7e1952f7849229f94521",
+    "source": "https://raw.githubusercontent.com/zai-org/ZCode/872ad960de7ec172591f7e1952f7849229f94521/LICENSE",
+    "file": "third-party/upstream/606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b.txt",
+    "sha256": "606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b",
+    "importRevision": "872ad960de7ec172591f7e1952f7849229f94521",
+    "provenance": "Inherited from the common open-source ZCode base, packages/services/src/zcode-agent/zcodeAgentProcessManager.ts. CE separated command preparation and child process supervision from workspace lifecycle management.",
+    "roots": [
+      "packages/services/src/zcode-agent/zcodeAgentProcessManager.ts",
+      "packages/services/src/zcode-agent/zcodeAgentProcessCommand.ts",
+      "packages/services/src/zcode-agent/zcodeAgentProcessRuntime.ts"
+    ],
+    "scope": "Agent CLI startup, process ownership and shutdown.",
+    "license": "Apache-2.0",
+    "modifiedFiles": [
+      "packages/services/src/zcode-agent/zcodeAgentProcessManager.ts",
+      "packages/services/src/zcode-agent/zcodeAgentProcessCommand.ts",
+      "packages/services/src/zcode-agent/zcodeAgentProcessRuntime.ts"
+    ]
+  },
+  {
     "id": "ZCode Bot Channel (Z.ai)",
     "referenceRevision": "29628c9acdb81b703bbd4080c207a0e7ce5e276e",
     "source": "https://raw.githubusercontent.com/zai-org/ZCode/29628c9acdb81b703bbd4080c207a0e7ce5e276e/LICENSE",
     "file": "third-party/upstream/606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b.txt",
     "sha256": "606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b",
     "importRevision": "29628c9acdb81b703bbd4080c207a0e7ce5e276e",
-    "provenance": "Copied from the official open-source checkout zai-org/ZCode at revision 29628c9 (feat: update v3.14.3), which is the commit that introduced the Bot Channel block. The upstream repository declares license Apache-2.0 in package.json; the LICENSE snapshot pinned here is that repository's Apache-2.0 text (sha256 verified byte-for-byte). 21 of the 27 copied files are byte-identical to upstream; the remaining 6 are listed in modifiedFiles. Upstream records no per-file copyright header, so no upstream-supplied notice line exists to reproduce. Formatting note: the copied sources were additionally run through this repository's oxfmt (0.41.0) because pnpm fmt:check covers packages/services. Upstream does NOT keep this block oxfmt-clean (measured: 18 of 27 upstream files fail our oxfmt), so 19 files are no longer byte-identical to upstream for formatting reasons alone. That formatting-only set was verified by formatting a pristine upstream copy with the same formatter and comparing byte-for-byte: 23 files match the formatted upstream exactly, and only the 4 files in locallyModifiedFiles carry substantive local edits. All copied files were copied verbatim first; no semantic change was introduced by formatting.",
+    "provenance": "Bot Channel sources from zai-org/ZCode 29628c9 (v3.14.3), Apache-2.0. Upstream supplied no per-file copyright headers. CE reformatted the sources with oxfmt; modifiedFiles identifies substantive adaptations, including code reorganized from botsService.ts.",
     "roots": ["packages/services/src/bots", "packages/shared/src/bots.ts"],
-    "scope": "Bot Channel (IM bot) subsystem: packages/services/src/bots/** (27 files, 13830 lines at upstream) plus packages/shared/src/bots.ts (558 lines) — the shared schema/type contract for that subsystem. The Apache-2.0 basis covers these copied sources. The Feishu channel lazily imports @larksuiteoapi/node-sdk, which is a separately registered npm dependency (MIT), not part of this copy. Two files in this directory (attachmentPathGuard.ts, attachmentUrlGuard.ts) are ZCode-CE originals added for SSRF and path-traversal hardening, not upstream copies.",
+    "scope": "Bot service and shared types. CE adapts channel lifecycle, menu selection, formatting and delivery. The Feishu SDK is a separate MIT dependency. The attachment path and URL guards are CE originals.",
     "license": "Apache-2.0",
     "modifiedFiles": [
       "packages/services/src/bots/botsService.ts",
+      "packages/services/src/bots/botBindings.ts",
+      "packages/services/src/bots/botApprovals.ts",
+      "packages/services/src/bots/channelDelivery.ts",
+      "packages/services/src/bots/inboundAttachments.ts",
       "packages/services/src/bots/feishuChannelRuntime.ts",
       "packages/services/src/bots/providers/feishuProvider.ts",
-      "packages/services/src/bots/telegramChannelRuntime.ts"
+      "packages/services/src/bots/telegramChannelRuntime.ts",
+      "packages/services/src/bots/channelRuntime.ts",
+      "packages/services/src/bots/messages.ts",
+      "packages/services/src/bots/replyFormatter.ts",
+      "packages/services/src/bots/commandParser.ts",
+      "packages/services/src/bots/modelSelectionHelpers.ts",
+      "packages/services/src/bots/statusFormatting.ts",
+      "packages/services/src/bots/selectionPrompts.ts",
+      "packages/services/src/bots/elicitationChoices.ts"
     ]
   },
   {
@@ -393,14 +439,20 @@
     "file": "third-party/upstream/606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b.txt",
     "sha256": "606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b",
     "importRevision": "29628c9acdb81b703bbd4080c207a0e7ce5e276e",
-    "provenance": "Copied from the official open-source checkout zai-org/ZCode at revision 29628c9 (feat: update v3.14.3) — the Bot management dialog (BotsDialog) that consumes the Bot Channel subsystem copied under 'ZCode Bot Channel (Z.ai)'. Upstream declares license Apache-2.0 in package.json; the pinned LICENSE snapshot is the same file as the Bot Channel entry. Formatting note (same treatment as the Bot Channel copy precedent): the copied sources were run through this repository's oxfmt (0.41.0) because pnpm fmt:check covers packages/ui, and upstream does NOT keep these files oxfmt-clean. Measured against pristine upstream blobs (lead-verified 2026-10-03): the 6 PNG icons, channel-icons/index.ts and ProviderSettingsCard.tsx are byte-identical to upstream raw; the other 5 .tsx files (BotsDialog.tsx, botsUi.ts, BotSummaryCard.tsx, WorkspaceAccessCard.tsx, shared.tsx) differ from upstream raw only by oxfmt line-normalization (verified against oxfmt-formatted pristine upstream blobs) with zero semantic changes; hence no modifiedFiles entries. In addition, 259 'bots.*' message keys per locale (zh-CN / en-US) were appended verbatim from the same upstream revision into packages/ui/src/i18n/locales/{zh-CN,en-US}.ts; those two locale files are ZCode-CE files carrying CE content plus this appended block. The dialog is mounted from the remote-control panel host (packages/ui/src/RemoteControlPanelHost.tsx + WorkspaceSidebar.tsx) and reads IBotsService via the existing useServices hook — those wiring files are ZCode-CE originals, not upstream copies. The 6 PNG channel icons are IM provider brand logos redistributed as they appear in the upstream repository.",
+    "provenance": "Bot management dialog from zai-org/ZCode 29628c9 (v3.14.3), Apache-2.0. Sources formatted with oxfmt. CE adapts controls, QR registration and localized connection errors; the remote-control host wiring is CE code. The six channel icons are IM provider brand logos redistributed as supplied by upstream.",
     "roots": [
       "packages/ui/src/BotsDialog.tsx",
       "packages/ui/src/BotsDialog",
       "packages/ui/src/botsUi.ts",
       "packages/ui/src/assets/channel-icons"
     ],
-    "scope": "Bot management UI (BotsDialog + 4 subcomponents + botsUi.ts + 6 channel brand icons): create bots, configure channels (telegram/feishu/lark/weixin/webhook), QR binding, workspace authorization, reply granularity, enable/disable and delete. Plus the 259 'bots.*' i18n keys appended to both locale files. dingding/discord/wecom providers are placeholder-only (implemented: false), same as upstream.",
+    "scope": "Bot management dialog, settings cards, helpers and icons for channel registration, workspace access, reply options and bot management. CE adapts shared dialog controls and localized copy.",
+    "modifiedFiles": [
+      "packages/ui/src/BotsDialog.tsx",
+      "packages/ui/src/BotsDialog/shared.tsx",
+      "packages/ui/src/BotsDialog/ProviderSettingsCard.tsx",
+      "packages/ui/src/BotsDialog/FeishuConnectionError.tsx"
+    ],
     "license": "Apache-2.0"
   },
   {
@@ -438,14 +490,16 @@
     "importRevision": "aac4755666d09fdcd70272fcf063c077a639015f",
     "provenance": "Copied from the official open-source checkout zai-org/ZCode at revision aac47556 (tag v3.15.1, commit \"feat: update to v3.15.1\") as part of the 3.15.1-ce.1 upstream sync. Upstream declares license Apache-2.0 in package.json; the pinned LICENSE snapshot is byte-identical to the earlier ZCode entries (Apache-2.0 text unchanged since 29628c9, sha256 verified). Verified via the shared read-only worktree .local/91-upstream-checkout/zai-org-ZCode-3151 (detached @ aac47556); no re-download or re-extraction of any distribution package was performed.",
     "roots": ["packages/shared/src/zcode-protocol-v4"],
-    "scope": "The whole packages/shared/src/zcode-protocol-v4 directory as of the v3.15.1 sync: 31 pre-existing files replaced wholesale plus new files (create-session-config, workflow-command-rejections, workflow-runs-actor-session, workflow-runs-holes) and index. Content is the upstream v3.15.1 protocol drift: default-concurrency-D model (run-started records concurrencyCeiling; shared bucket may grow to 2D), ceiling vs limit two-bounds semantics, actor.model (F7 per-subagent model), actor sessionId semantics (X2), holes/extractions. 33 of the files carry the 'Modified by ZCode:' marker because comments containing markdown emphasis were de-emphasized per docs/development/copy-and-format.md §3 (copyFormatGuard ratchet); listed in modifiedFiles. packages/shared/src/zcode-protocol-v4/sessions-index.ts additionally received the upstream 3.16.2 (3c5b2276) sessionsIndexReconcile params/result schemas and V4 route constant; that addition is registered here because the file already belongs to this entry.",
+    "scope": "Protocol v4 from v3.15.1: session configuration, workflow concurrency, actor sessions and run history. CE normalizes comments, validates upload filenames explicitly and incorporates sessions index reconciliation from v3.16.2 (3c5b2276).",
     "license": "Apache-2.0",
     "modifiedFiles": [
       "packages/shared/src/zcode-protocol-v4/coalesce.ts",
       "packages/shared/src/zcode-protocol-v4/create-workflow-display.ts",
       "packages/shared/src/zcode-protocol-v4/delta.ts",
       "packages/shared/src/zcode-protocol-v4/index.ts",
+      "packages/shared/src/zcode-protocol-v4/rows.ts",
       "packages/shared/src/zcode-protocol-v4/sessions-index-workflow-activity.ts",
+      "packages/shared/src/zcode-protocol-v4/sessions-index.ts",
       "packages/shared/src/zcode-protocol-v4/snapshot.ts",
       "packages/shared/src/zcode-protocol-v4/toolDisplay.ts",
       "packages/shared/src/zcode-protocol-v4/transport.ts",
@@ -472,8 +526,7 @@
       "packages/shared/src/zcode-protocol-v4/workflow-runs-tables.ts",
       "packages/shared/src/zcode-protocol-v4/workflow-runs-unlisted.ts",
       "packages/shared/src/zcode-protocol-v4/workflow-runs.ts",
-      "packages/shared/src/zcode-protocol-v4/workflow-workspace.ts",
-      "packages/shared/src/zcode-protocol-v4/sessions-index.ts"
+      "packages/shared/src/zcode-protocol-v4/workflow-workspace.ts"
     ]
   },
   {
@@ -506,9 +559,10 @@
       "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/saved-workflows-run.ts",
       "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/workflow-settings-answer.ts"
     ],
-    "scope": "Closure files the v3.15.1 protocol drift references (X6 channel-mention strict schema, highspeed/subagent/runtime-config contracts, guarded-mode enum increments in 6 shared files, bootstrap single-file ports). All are upstream files at the same paths; the three modifiedFiles entries carry the 'Modified by ZCode:' marker (two de-emphasized per copy-and-format §3; zcode-agent-policy.ts surgically merged upstream legacyZCodeProviderSchema normalization helpers into the CE baseline while deliberately keeping zcodeAgentProviderSchema to avoid a +486-line validation.ts cascade). The guarded-mode enum files are byte-identical except the guarded enumeration line itself.",
+    "scope": "Shared channel-mention, highspeed, subagent, runtime-config and guarded-mode contracts and bootstrap ports. CE reuses the resolved reply text for validation, merges provider normalization into its agent schema and adapts port comments.",
     "license": "Apache-2.0",
     "modifiedFiles": [
+      "packages/shared/src/channel-mention.ts",
       "packages/shared/src/zcode-agent-policy.ts",
       "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/saved-workflows-run.ts",
       "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/workflow-settings-answer.ts"
@@ -561,7 +615,7 @@
       "apps/zcode-cli/packages/core/src/tool/executor/permission-input-adjustments.ts",
       "apps/zcode-cli/packages/core/src/tool/executor/permission-flow.ts"
     ],
-    "scope": "F6/F7 workflow run-settings adjustment chain: workflow-settings-adjustment.ts (200 lines) and permission-input-adjustments.ts are byte-identical upstream copies with file-header markers; permission-flow.ts is the CE file that absorbed the upstream permission-response/request validation shapes via surgical merge (upstream splits those into separate modules; CE keeps its own structure including prePlanMode / memory-file / dangerousCommandPolicy behavior). Upstream's workflow-script-models.ts (script model display) was not copied — CE has no consumer.",
+    "scope": "F6/F7 workflow run-settings adjustment chain: workflow-settings-adjustment.ts, permission-input-adjustments.ts and CE integration in permission-flow.ts. Foreground memory permission handling and the shared request path are covered by the 4.2 entry.",
     "license": "Apache-2.0",
     "modifiedFiles": [
       "apps/zcode-cli/packages/core/src/tool/handlers/workflow-settings-adjustment.ts",
@@ -731,22 +785,30 @@
     "roots": [
       "packages/services/src/zcode-agent/zcodeAgent.ts",
       "packages/services/src/zcode-agent/zcodeAgentService.ts",
+      "packages/services/src/zcode-agent/zcodeAgentNotifications.ts",
+      "packages/services/src/zcode-agent/zcodeAgentRuntimeHeadersLifecycle.ts",
+      "packages/services/src/zcode-agent/zcodeAgentSessionEvents.ts",
       "packages/services/src/zcode-agent/zcodeAgentPluginParams.ts",
       "packages/services/src/node.ts",
       "packages/services/src/accessor.ts",
       "packages/services/src/index.ts",
-      "packages/shared/src/node.ts"
+      "packages/shared/src/node.ts",
+      "packages/services/src/zcode-agent/zcodeAgentSessionParams.ts"
     ],
-    "scope": "Wiring of the gen-ui and plugin-ui services into the zcode-agent surface and the services composition root (tasks 13/15): 19 interface/implementation additions and 10 parameter families on the zcode-agent trio, plus gen-ui/plugin-ui assembly, registration, dispose and credential hooks in services/src/node.ts (node.ts also carries the A2 OAuth cleanup tolerance adopted from the closed-source 3.15.3 reference — recorded in （评估记录见私有工作区）), the four optional service-accessor fields, the services index export block and the shared genUiPaths export. All seven carry in-place Modified-by markers.",
+    "scope": "Integration of gen-ui and plugin-ui with the zcode-agent services, lifecycle and credential hooks in services/src/node.ts, optional service accessors, service exports and shared genUiPaths. CE tracks notifications, runtime headers, session events and session parameters extracted from zcodeAgentService.ts with that file.",
     "license": "Apache-2.0",
     "modifiedFiles": [
       "packages/services/src/zcode-agent/zcodeAgent.ts",
       "packages/services/src/zcode-agent/zcodeAgentService.ts",
+      "packages/services/src/zcode-agent/zcodeAgentNotifications.ts",
+      "packages/services/src/zcode-agent/zcodeAgentRuntimeHeadersLifecycle.ts",
+      "packages/services/src/zcode-agent/zcodeAgentSessionEvents.ts",
       "packages/services/src/zcode-agent/zcodeAgentPluginParams.ts",
       "packages/services/src/node.ts",
       "packages/services/src/accessor.ts",
       "packages/services/src/index.ts",
-      "packages/shared/src/node.ts"
+      "packages/shared/src/node.ts",
+      "packages/services/src/zcode-agent/zcodeAgentSessionParams.ts"
     ]
   },
   {
@@ -843,7 +905,6 @@
       "packages/ui/src/v4/highspeed",
       "packages/ui/src/assets/highspeed",
       "packages/ui/src/components/ui/floating-particles.tsx",
-      "packages/ui/src/global-notice/globalNoticeStore.ts",
       "packages/ui/src/v4/conversationTurnRenderUnits.ts",
       "packages/ui/src/v4/conversationTurnRenderUnitTypes.ts",
       "packages/ui/src/v4/ConversationFileSummaryPanel.tsx",
@@ -853,13 +914,16 @@
       "packages/ui/src/v4/conversationRowContext.ts",
       "packages/ui/src/v4/ConversationRowView.tsx"
     ],
-    "scope": "F2 GLM HighSpeed experience, client side only (card UI 17 files, v4/highspeed canvas 2, assets 6, plus upstream-only dependency files adopted verbatim: floating-particles, globalNoticeStore, v4 render units/panels/parser). The lottery/issuance/weighting is server-side and intentionally not copied. The second slice (ConversationTurnGroup) landed via hunk-level extraction: 18 pure-HighSpeed hunks + 9 generic + 3 mixed, separated at line level with topic/F6 fills excluded and CE's onFork kept; conversationTurnRenderUnitTypes carries the placeholder PluginUiRowPinResolver inline type (to be swapped back after F5), conversationRowContext had its F6-domain fields removed, and ConversationRowView adopted the compact-for-remote-control prop. All three carry 'Modified by ZCode:' markers; the other four v4 files in the roots list are upstream versions adopted wholesale (byte-identical). WorkflowNotificationToolRow and the locale keys are registered under 'ZCode UI adapted fragments v3.15.1'.",
+    "scope": "HighSpeed activation UI, assets and conversation rendering. CE adapts fork handling, timeline, row contexts and output footer layout. Share notices, share assets and server-side card issuance are excluded.",
     "license": "Apache-2.0",
     "modifiedFiles": [
-      "packages/ui/src/v4/conversationTurnRenderUnitTypes.ts",
+      "packages/ui/src/highspeed/highspeedOutputFooter.ts",
+      "packages/ui/src/highspeed/highspeedSend.ts",
+      "packages/ui/src/v4/ConversationRowView.tsx",
       "packages/ui/src/v4/ConversationTurnGroup.tsx",
       "packages/ui/src/v4/conversationRowContext.ts",
-      "packages/ui/src/v4/ConversationRowView.tsx"
+      "packages/ui/src/v4/conversationTurnRenderUnitTypes.ts",
+      "packages/ui/src/v4/conversationTurnRenderUnits.ts"
     ]
   },
   {
@@ -892,9 +956,12 @@
     "importRevision": "aac4755666d09fdcd70272fcf063c077a639015f",
     "provenance": "Copied from the official open-source checkout zai-org/ZCode at revision aac47556 (tag v3.15.1, commit \"feat: update to v3.15.1\") as part of the 3.15.1-ce.1 upstream sync. Upstream declares license Apache-2.0 in package.json; the pinned LICENSE snapshot is byte-identical to the earlier ZCode entries (Apache-2.0 text unchanged since 29628c9, sha256 verified). Verified via the shared read-only worktree .local/91-upstream-checkout/zai-org-ZCode-3151 (detached @ aac47556); no re-download or re-extraction of any distribution package was performed.",
     "roots": ["packages/ui/src/plugin-ui"],
-    "scope": "F5 UI plugin (MCP App) surface in the UI package: 64 files (root 9, adapters 21, app 21, components 5, domain 15, sidePane 1) — side panes, tool-call blocks, adapters, app tooling, domain models and the host primitives. Byte-identical to upstream except comment-style normalization applied under this repo's copyFormatGuard ratchet (logic-level unchanged, which is why no Modified-by markers are required). Upstream vitest tests were not copied (no vitest in packages/ui).",
+    "scope": "MCP App UI: side panes, tool-call blocks, adapters, app tooling, domain models and host primitives. CE adapts theme variables, file downloads and comments. Upstream vitest tests are excluded.",
     "license": "Apache-2.0",
-    "modifiedFiles": []
+    "modifiedFiles": [
+      "packages/ui/src/plugin-ui/domain/pluginUiDownloadFile.ts",
+      "packages/ui/src/plugin-ui/domain/pluginUiStyleVariables.ts"
+    ]
   },
   {
     "id": "ZCode gen-ui visualization chain v3.15.1 (Z.ai)",
@@ -922,9 +989,12 @@
       "packages/ui/src/store/embeddedBrowserPermissionStore.ts",
       "packages/ui/src/hooks/useBrowserSitePermissions.ts"
     ],
-    "scope": "F9 UI side of embedded-browser permission governance: permission prompts, capabilities, site-permissions page and settings entry, side-pane content, viewport surfaces (responsive/human/unified), resize handles, zoom, screenshot-surface and wheel-chain hooks — 20 files in packages/ui/src/browser-use plus the permission store and the site-permissions hook. Byte-identical to upstream. Integration entry points wait on the desktop-host F9 UI bridge; the files are inert (zero consumers) until then.",
+    "scope": "F9 embedded browser UI: permission prompts, site settings, viewport, zoom, screenshot, wheel and permission state. CE removes references to upstream-only specifications from comments.",
     "license": "Apache-2.0",
-    "modifiedFiles": []
+    "modifiedFiles": [
+      "packages/ui/src/browser-use/BrowserSiteSettingsEntry.tsx",
+      "packages/ui/src/browser-use/EmbeddedBrowserPermissionPrompts.tsx"
+    ]
   },
   {
     "id": "ZCode UI adapted fragments v3.15.1 (Z.ai)",
@@ -987,9 +1057,9 @@
       "packages/ui/src/lib/taskListMetaSync.ts",
       "packages/ui/src/store/taskQueryCacheStore.ts"
     ],
-    "scope": "F8 staging infrastructure kept inert after a rollback to zero-partial-integration: the group/topic broadcast effects and their lib/store dependencies. The six consumer files (BoundGroupsCard, PrivateDeliveryRetry and the four useBot* hooks) were rolled back from the first F8 slice to avoid half-integrated UI, then re-landed wired up in c5d5687f (byte-identical to upstream — verified against the aac47556 worktree), after the F8 service wave landed under the services entry. Files byte-identical to upstream; taskListMetaSync and taskQueryCacheStore carry upstream bug fixes. The two wiring host files (BotsDialog.tsx, BotsDialog/ProviderSettingsCard.tsx) are CE-side integration edits, registered only if they are found to contain verbatim upstream fragments.",
+    "scope": "Bot group and topic broadcast effects and their store dependencies. CE applies read acknowledgements to the matching unread revision in the shared task query cache.",
     "license": "Apache-2.0",
-    "modifiedFiles": []
+    "modifiedFiles": ["packages/ui/src/store/taskQueryCacheStore.ts"]
   },
   {
     "id": "ZCode workflow save-and-rerun chain v3.15.1 (Z.ai)",
@@ -1004,9 +1074,13 @@
       "packages/ui/src/hooks/useWorkflowRunSave.ts",
       "packages/ui/src/v4/savedWorkflowHubContext.tsx"
     ],
-    "scope": "F6 save-and-rerun UI chain (saved-workflow store, the useWorkflowRunSave hook and the savedWorkflowHubContext hub). Upstream versions kept; currently inert (the render host belongs to the deferred F6 render-layer discrimination round). The two backing IZCodeAgentService methods landed under 1f7d2b73. conversationRowSharing's row pool was intentionally not adopted (no consumer) — recorded in the upstream-sync ledger.",
+    "scope": "F6 save-and-rerun UI: saved-workflow store, useWorkflowRunSave and savedWorkflowHubContext. CE removes upstream-only specification references in comments.",
     "license": "Apache-2.0",
-    "modifiedFiles": []
+    "modifiedFiles": [
+      "packages/ui/src/hooks/useWorkflowRunSave.ts",
+      "packages/ui/src/store/workflowRunSavedStore.ts",
+      "packages/ui/src/v4/savedWorkflowHubContext.tsx"
+    ]
   },
   {
     "id": "ZCode bots group/topic service wave v3.15.1 (Z.ai)",
@@ -1043,10 +1117,27 @@
       "packages/services/src/bots/feishuChannelRuntime.ts",
       "packages/services/src/bots/providers/feishuProvider.ts",
       "packages/services/src/bots/botsService.ts",
+      "packages/services/src/bots/botBindings.ts",
+      "packages/services/src/bots/botApprovals.ts",
+      "packages/services/src/bots/channelDelivery.ts",
+      "packages/services/src/bots/inboundAttachments.ts",
       "packages/services/src/session/zcodeTaskService.ts",
-      "packages/services/src/zcode-agent/zcodeTaskServiceAdapter.ts"
+      "packages/services/src/zcode-agent/zcodeTaskServiceAdapter.ts",
+      "packages/services/src/zcode-agent/zcodeTaskReplay.ts",
+      "packages/services/src/zcode-agent/zcodeTaskReplayInteractions.ts",
+      "packages/services/src/zcode-agent/zcodeTaskReplaySnapshot.ts",
+      "packages/services/src/bots/commandParser.ts",
+      "packages/services/src/bots/modelSelectionHelpers.ts",
+      "packages/services/src/bots/statusFormatting.ts",
+      "packages/services/src/bots/selectionPrompts.ts",
+      "packages/services/src/bots/elicitationChoices.ts",
+      "packages/services/src/zcode-agent/zcodeTaskMessageProjection.ts",
+      "packages/services/src/zcode-agent/zcodeTaskTimelineProjection.ts",
+      "packages/services/src/zcode-agent/zcodeTaskStateProjection.ts",
+      "packages/services/src/zcode-agent/zcodeTaskUsageProjection.ts",
+      "packages/services/src/zcode-agent/zcodeTaskProjectionValues.ts"
     ],
-    "scope": "Task-17 F8 service wave (committed c104623a): 21 new modules byte-identical to upstream except the #src alias rewritten to relative paths — group/topic sessions, delivery throttle and queue cards, result delivery, topic continuation/history/attachment/preparation/resource, channel mention resolver, the reverse-reply entry, taskStreamHub, three Feishu provider modules (group messages / input reaction / member directory), provider types (contract surface + 6 methods) and three zcode-agent adapters (topic admission / runtime snapshot / attachment upload); six of them are upstream group/topic state machines. The eight CE-pre-existing files carry in-place Modified-by markers and received upstream-derived increments: bots.ts (IBotsService +10 group/topic methods), messages.ts (group/topic text family + 2 back-connected CE keys; removed commandNotSupportedInCe and its 5 stub cases), feishuChannelRuntime.ts (X7 three touchpoints), feishuProvider.ts (splitFeishuText export), zcodeTaskService.ts (+7 session methods), zcodeTaskServiceAdapter.ts (imports + botAgent + 7 implementations) and botsService.ts (whole-file upstream transplant + 5 CE hardening back-connects; the first-line declaration was added by cli-runtime in acb38772). Four more path-rewritten files (groupResultDelivery, channelReply, groupRuntimeSnapshot, groupAttachmentUpload — #src alias rewritten to relative paths, no other changes) carry the same first-line Modified-by declaration added in 5b9c20d2. CE-side coverage is test/botGroupTopic.test.ts (18 self-written assertions — upstream ships no bots unit tests) and spec （实现记录见私有工作区）.",
+    "scope": "Bot group and topic sessions, delivery, queue and attachment handling, Feishu integration and task service changes. CE adapts imports, channel behavior and user choices. Extracted selection, attachment, delivery, task projection and replay code is tracked with botsService.ts and zcodeTaskServiceAdapter.ts; this entry does not attribute all pre-existing code in those files to the upstream changes.",
     "license": "Apache-2.0",
     "modifiedFiles": [
       "packages/services/src/bots/groupResultDelivery.ts",
@@ -1059,8 +1150,25 @@
       "packages/services/src/bots/feishuChannelRuntime.ts",
       "packages/services/src/bots/providers/feishuProvider.ts",
       "packages/services/src/bots/botsService.ts",
+      "packages/services/src/bots/botBindings.ts",
+      "packages/services/src/bots/botApprovals.ts",
+      "packages/services/src/bots/channelDelivery.ts",
+      "packages/services/src/bots/inboundAttachments.ts",
       "packages/services/src/session/zcodeTaskService.ts",
-      "packages/services/src/zcode-agent/zcodeTaskServiceAdapter.ts"
+      "packages/services/src/zcode-agent/zcodeTaskServiceAdapter.ts",
+      "packages/services/src/zcode-agent/zcodeTaskReplay.ts",
+      "packages/services/src/zcode-agent/zcodeTaskReplayInteractions.ts",
+      "packages/services/src/zcode-agent/zcodeTaskReplaySnapshot.ts",
+      "packages/services/src/bots/commandParser.ts",
+      "packages/services/src/bots/modelSelectionHelpers.ts",
+      "packages/services/src/bots/statusFormatting.ts",
+      "packages/services/src/bots/selectionPrompts.ts",
+      "packages/services/src/bots/elicitationChoices.ts",
+      "packages/services/src/zcode-agent/zcodeTaskMessageProjection.ts",
+      "packages/services/src/zcode-agent/zcodeTaskTimelineProjection.ts",
+      "packages/services/src/zcode-agent/zcodeTaskStateProjection.ts",
+      "packages/services/src/zcode-agent/zcodeTaskUsageProjection.ts",
+      "packages/services/src/zcode-agent/zcodeTaskProjectionValues.ts"
     ]
   },
   {
@@ -1076,7 +1184,7 @@
       "packages/shared/src/request-security-edition/policy.ts",
       "packages/shared/src/request-security-edition/verification-policy.ts"
     ],
-    "scope": "Task-21: X10 zcodeSessionRestore restore-tolerance prerequisite — the request-security-edition contract (index re-exports, policy, and verification-policy carrying RequestVerificationProof). Byte-identical to upstream (verified against the aac47556 worktree, 3/8/47 lines exact match); consumed by packages/ui/src/request-security-edition/ (ui X10, landed 29c33ced). The 2-line re-export appended to shared/src/index.ts is the same upstream snippet splice, registered under the ZCode shared platform & channels entry (marked file).",
+    "scope": "Shared request security policy and verification types, including RequestVerificationProof. The shared index re-exports are registered under the ZCode shared platform and channels entry. CE model-request and plan-claim verification use their own runtime implementations.",
     "license": "Apache-2.0",
     "modifiedFiles": []
   },
@@ -1164,29 +1272,60 @@
       "packages/ui/src/v4/ConversationRowView.tsx",
       "packages/ui/src/v4/workflowRunCardJoin.ts"
     ],
-    "scope": "Task-22 F6 A-prime render layer (commits 5047446f + d447d008). Lead-verified: the spine trio and timeline files are fork-point snapshots (the only post-fork touches 9487ed83/2907feba were same-line transports of older upstream versions), so the correct treatment is adopting upstream 3.15.1 wholesale: timeline-model.ts adopted (holes/station/fill/unlisted), station-observation.ts and timeline-holes.ts byte-identical, 12 workflow-timeline render files + 4 app-shell render files (FillFrames/HoleParts/PaneSaveSlots/PhasePills) + the createWorkflowHoleInput renderer, the spine trio (workflowRunSpine / WorkflowRunSpineParts / WorkflowRunPhaseList) adopted wholesale with consumer reconciliation (workflowRunSettingsCeiling renamed to workflowRunDefaultConcurrency, clamp 2 to 1), plus shared unlistedByPhase/holes wiring. Measured against the aac47556 worktree: 12 files byte-identical; 41 files carry only this repo's copyFormatGuard comment de-emphasis (** pairs removed — comment style only, logic unchanged, as disclosed for the plugin-ui domain entry); 21 files carry CE-side comment rewrites plus small code-level reconciliations (stationRoster rename, ReactNode type, prop renames) — the 21 such files carry first-line Modified-by declarations (added in 506694f3) and are registered as modifiedFiles. The 41 comment-ratchet files stay root-only (disclosed in this scope, same standing as the plugin-ui domain entry). ConversationRowView.tsx is registered under the ZCode UI adapted fragments entry. webRemoteNavigationLayout was intentionally not touched (out of task scope).",
+    "scope": "F6 workflow timeline and run details: station, stream, hole and fill geometry, saved-run controls and tool inputs. CE integrates concurrency, labels, React types and existing session projections. Comment-only adaptations remove emphasis and references to specifications not shipped in CE.",
     "license": "Apache-2.0",
     "modifiedFiles": [
+      "packages/ui/src/ToolCallBlocks/renderers/createWorkflowHoleInput.ts",
+      "packages/ui/src/ToolCallBlocks/renderers/createWorkflowInput.ts",
       "packages/ui/src/app-shell/WorkflowActorSessionSidePane.tsx",
       "packages/ui/src/app-shell/WorkflowArtifactSidePane.tsx",
-      "packages/ui/src/app-shell/workflowRunPanel.ts",
+      "packages/ui/src/app-shell/WorkflowRunFillFrames.tsx",
+      "packages/ui/src/app-shell/WorkflowRunHoleParts.tsx",
+      "packages/ui/src/app-shell/WorkflowRunPaneSaveSlots.tsx",
+      "packages/ui/src/app-shell/WorkflowRunPhaseList.tsx",
       "packages/ui/src/app-shell/WorkflowRunPhasePills.tsx",
-      "packages/ui/src/app-shell/WorkflowRunSidePaneSections.tsx",
       "packages/ui/src/app-shell/WorkflowRunSidePane.tsx",
+      "packages/ui/src/app-shell/WorkflowRunSidePaneSections.tsx",
+      "packages/ui/src/app-shell/WorkspaceShellLayout.tsx",
+      "packages/ui/src/app-shell/workflowRunPanel.ts",
+      "packages/ui/src/app-shell/workflowRunSpine.ts",
       "packages/ui/src/app-shell/workflowRunThrottle.ts",
       "packages/ui/src/app-shell/workflowWorkspaceLogbook.ts",
       "packages/ui/src/app-shell/workflowWorkspaceTranscript.ts",
-      "packages/ui/src/app-shell/WorkspaceShellLayout.tsx",
-      "packages/ui/src/components/workflow-timeline/timeline-cache.ts",
-      "packages/ui/src/components/workflow-timeline/timeline-summary.ts",
+      "packages/ui/src/components/workflow-timeline/WorkflowAskSettingsLines.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowAskSettingsParts.tsx",
       "packages/ui/src/components/workflow-timeline/WorkflowCardChrome.tsx",
       "packages/ui/src/components/workflow-timeline/WorkflowCompletionCard.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowHoleParts.tsx",
       "packages/ui/src/components/workflow-timeline/WorkflowRunDigest.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowRunSaveControls.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowRunSettingsFields.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowSaveFields.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowSavePopover.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowStreamChevrons.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowTimeline.tsx",
       "packages/ui/src/components/workflow-timeline/WorkflowTimelineArcs.tsx",
+      "packages/ui/src/components/workflow-timeline/WorkflowTimelineFills.tsx",
       "packages/ui/src/components/workflow-timeline/WorkflowTimelineLedge.tsx",
       "packages/ui/src/components/workflow-timeline/WorkflowTimelineTracks.tsx",
-      "packages/ui/src/components/workflow-timeline/WorkflowTimeline.tsx",
-      "packages/ui/src/ToolCallBlocks/renderers/createWorkflowInput.ts"
+      "packages/ui/src/components/workflow-timeline/WorkflowTruncatedNotice.tsx",
+      "packages/ui/src/components/workflow-timeline/stage-lamps.ts",
+      "packages/ui/src/components/workflow-timeline/station-observation.ts",
+      "packages/ui/src/components/workflow-timeline/timeline-bands.ts",
+      "packages/ui/src/components/workflow-timeline/timeline-cache.ts",
+      "packages/ui/src/components/workflow-timeline/timeline-frames.ts",
+      "packages/ui/src/components/workflow-timeline/timeline-geometry.ts",
+      "packages/ui/src/components/workflow-timeline/timeline-holes.ts",
+      "packages/ui/src/components/workflow-timeline/timeline-model.ts",
+      "packages/ui/src/components/workflow-timeline/timeline-summary.ts",
+      "packages/ui/src/components/workflow-timeline/use-fill-growth.ts",
+      "packages/ui/src/components/workflow-timeline/useWorkflowSettingsModelChoices.ts",
+      "packages/ui/src/components/workflow-timeline/workflowAskSettings.ts",
+      "packages/ui/src/components/workflow-timeline/workflowRunSave.ts",
+      "packages/ui/src/components/workflow-timeline/workflowRunSettings.ts",
+      "packages/ui/src/lib/workflowToolNames.ts",
+      "packages/ui/src/v4/ConversationRowView.tsx",
+      "packages/ui/src/v4/workflowRunCardJoin.ts"
     ]
   },
   {
@@ -1215,7 +1354,15 @@
       "packages/ui/src/i18n/locales/en-US.ts"
     ],
     "scope": "F8 bot group/topic conversation surface: channel+sender source label, delivery receipts (confirm received / not received / resend), topic preparation projection and 'interrupted by a new group message' status. The group/topic service side and the Bot management UI were copied earlier (see the two ZCode Bot entries). Intentionally not copied: the topic-details dialog and its failed-preparation retry entry (no consumer UI yet; retryPreparation is exposed by the hook for later wiring), and ChannelMention content rendering.",
-    "license": "Apache-2.0"
+    "license": "Apache-2.0",
+    "modifiedFiles": [
+      "packages/ui/src/i18n/locales/en-US.ts",
+      "packages/ui/src/i18n/locales/zh-CN.ts",
+      "packages/ui/src/v4/ConversationRowView.tsx",
+      "packages/ui/src/v4/ConversationTimeline.tsx",
+      "packages/ui/src/v4/ConversationTurnGroup.tsx",
+      "packages/ui/src/v4/SessionPane.tsx"
+    ]
   },
   {
     "id": "ZCode tool search contract & core v3.16.2 (Z.ai)",
@@ -1487,6 +1634,135 @@
       "packages/desktop/src/main/desktopMainIpcPlatform.ts",
       "packages/desktop/src/main/desktopMainIpcRemote.ts",
       "packages/desktop/src/main/index.ts"
+    ]
+  },
+  {
+    "id": "ZCode 4.2.0 selected runtime, permission and desktop changes (Z.ai)",
+    "referenceRevision": "82a618d43999f50b22115cfba5d602ec2c6b9e8b",
+    "source": "https://raw.githubusercontent.com/zai-org/ZCode/82a618d43999f50b22115cfba5d602ec2c6b9e8b/LICENSE",
+    "file": "third-party/upstream/606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b.txt",
+    "sha256": "606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b",
+    "importRevision": "82a618d43999f50b22115cfba5d602ec2c6b9e8b",
+    "provenance": "Selected changes from the Apache-2.0 open-source repository zai-org/ZCode. Adapted to CE's permission, session, storage and transport boundaries. Memory permission tests adapt core/tests/runtime-memory-permission.test.ts. Request text normalization is extracted from runner.ts. Git filter policy is shared by CLI snapshots and services. Session index reconciliation adapts v4-bridge.ts and packages/services/src/task-facts/index.ts to CE's task index.",
+    "roots": [
+      "apps/zcode-cli/packages/core/src/tool/executor/permission-flow.ts",
+      "apps/zcode-cli/packages/core/src/tool/executor/permission-input-recheck.ts",
+      "apps/zcode-cli/packages/core/src/tool/executor/permission-request.ts",
+      "apps/zcode-cli/packages/core/src/tool/executor/permission-responder-race.ts",
+      "apps/zcode-cli/packages/core/test/memoryFilePermission.test.ts",
+      "apps/zcode-cli/packages/core/src/tool/handlers/bash-readonly-policy-argv.ts",
+      "apps/zcode-cli/packages/core/src/tool/handlers/bash-readonly-policy-flags-text.ts",
+      "apps/zcode-cli/packages/core/src/tool/handlers/bash-readonly-policy-simple-commands.ts",
+      "apps/zcode-cli/packages/core/src/tool/handlers/bash-semantics.ts",
+      "apps/zcode-cli/packages/core/test/bashReadonlyUniq.test.ts",
+      "apps/zcode-cli/packages/adapters/src/skills/index.ts",
+      "apps/zcode-cli/packages/adapters/src/config/schema.ts",
+      "apps/zcode-cli/packages/adapters/src/context/git-snapshot.ts",
+      "apps/zcode-cli/packages/adapters/src/context/git-snapshot-config.ts",
+      "apps/zcode-cli/packages/adapters/src/model/runner.ts",
+      "apps/zcode-cli/packages/adapters/src/model/request-text-normalization.ts",
+      "apps/zcode-cli/packages/adapters/src/model/opencode-session.ts",
+      "apps/zcode-cli/packages/adapters/test/modelRequestText.test.ts",
+      "apps/zcode-cli/packages/adapters/test/modelTestFixture.ts",
+      "apps/zcode-cli/packages/dynamic-workflow-runtime/src/protocol.ts",
+      "apps/zcode-cli/packages/dynamic-workflow-runtime/src/harness.ts",
+      "apps/zcode-cli/packages/dynamic-workflow-runtime/test/security.test.ts",
+      "packages/services/src/skills/skillsService.ts",
+      "packages/services/src/git/config.ts",
+      "packages/services/src/git/providers/gitCommandProvider.ts",
+      "packages/services/src/git/providers/gitEnvironmentProvider.ts",
+      "packages/services/src/git/repo/gitCliRepo.ts",
+      "packages/shared/src/gitReadPolicy.ts",
+      "packages/shared/src/skill-scan-policy.ts",
+      "packages/shared/src/node/atomicFileLock.ts",
+      "packages/server/src/remote/closeEvent.ts",
+      "packages/server/src/remote/ssh-backend.ts",
+      "packages/server/src/remote/wsl-backend.ts",
+      "packages/server/src/remote/docker-backend.ts",
+      "packages/desktop/src/host/windowRemoteConnectionRegistry.ts",
+      "packages/desktop/src/main/desktopRemoteSessions.ts",
+      "packages/ui/src/settings/mcpSettingsShared.ts",
+      "packages/ui/src/settings/McpServerForm.tsx",
+      "packages/ui/src/lib/assistantPreviewCards.ts",
+      "packages/ui/src/lib/chatAttachments.ts",
+      "packages/ui/src/v4/composer/useComposerAttachments.ts",
+      "apps/zcode-cli/packages/contracts/src/interfaces/session-store.port.ts",
+      "apps/zcode-cli/packages/contracts/src/events/session.events.ts",
+      "apps/zcode-cli/packages/core/src/runtime/methods/events.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/migrations/0027-session-owner-project-path.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/rows.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/codecs.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts",
+      "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts",
+      "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/sessions-index-reconcile.ts",
+      "packages/shared/src/zcode-protocol-v4/sessions-index.ts",
+      "packages/services/src/zcode-agent/reconcileTaskIndexDrift.ts",
+      "packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts",
+      "packages/services/src/zcode-agent/zcodeTaskIndexSessions.ts",
+      "packages/services/src/zcode-agent/zcodeTaskIndexTopic.ts",
+      "apps/zcode-cli/packages/adapters/src/skills/scan.ts"
+    ],
+    "scope": "Memory and command permissions, read-only Git operations, file locks, skill discovery and model requests, session outcomes, migration 0027 (project ownership) and index reconciliation, workflow protocol checks, remote session recovery and deployment result handling, MCP isolation, local link previews and composer attachments.",
+    "license": "Apache-2.0",
+    "modifiedFiles": [
+      "apps/zcode-cli/packages/core/src/tool/executor/permission-flow.ts",
+      "apps/zcode-cli/packages/core/src/tool/executor/permission-input-recheck.ts",
+      "apps/zcode-cli/packages/core/src/tool/executor/permission-request.ts",
+      "apps/zcode-cli/packages/core/src/tool/executor/permission-responder-race.ts",
+      "apps/zcode-cli/packages/core/test/memoryFilePermission.test.ts",
+      "apps/zcode-cli/packages/core/src/tool/handlers/bash-readonly-policy-argv.ts",
+      "apps/zcode-cli/packages/core/src/tool/handlers/bash-readonly-policy-flags-text.ts",
+      "apps/zcode-cli/packages/core/src/tool/handlers/bash-readonly-policy-simple-commands.ts",
+      "apps/zcode-cli/packages/core/src/tool/handlers/bash-semantics.ts",
+      "apps/zcode-cli/packages/core/test/bashReadonlyUniq.test.ts",
+      "apps/zcode-cli/packages/adapters/src/skills/index.ts",
+      "apps/zcode-cli/packages/adapters/src/config/schema.ts",
+      "apps/zcode-cli/packages/adapters/src/context/git-snapshot.ts",
+      "apps/zcode-cli/packages/adapters/src/context/git-snapshot-config.ts",
+      "apps/zcode-cli/packages/adapters/src/model/runner.ts",
+      "apps/zcode-cli/packages/adapters/src/model/request-text-normalization.ts",
+      "apps/zcode-cli/packages/adapters/src/model/opencode-session.ts",
+      "apps/zcode-cli/packages/adapters/test/modelRequestText.test.ts",
+      "apps/zcode-cli/packages/adapters/test/modelTestFixture.ts",
+      "apps/zcode-cli/packages/dynamic-workflow-runtime/src/protocol.ts",
+      "apps/zcode-cli/packages/dynamic-workflow-runtime/src/harness.ts",
+      "apps/zcode-cli/packages/dynamic-workflow-runtime/test/security.test.ts",
+      "packages/services/src/skills/skillsService.ts",
+      "packages/services/src/git/config.ts",
+      "packages/services/src/git/providers/gitCommandProvider.ts",
+      "packages/services/src/git/providers/gitEnvironmentProvider.ts",
+      "packages/services/src/git/repo/gitCliRepo.ts",
+      "packages/shared/src/gitReadPolicy.ts",
+      "packages/shared/src/skill-scan-policy.ts",
+      "packages/shared/src/node/atomicFileLock.ts",
+      "packages/server/src/remote/closeEvent.ts",
+      "packages/server/src/remote/ssh-backend.ts",
+      "packages/server/src/remote/wsl-backend.ts",
+      "packages/server/src/remote/docker-backend.ts",
+      "packages/desktop/src/host/windowRemoteConnectionRegistry.ts",
+      "packages/desktop/src/main/desktopRemoteSessions.ts",
+      "packages/ui/src/settings/mcpSettingsShared.ts",
+      "packages/ui/src/settings/McpServerForm.tsx",
+      "packages/ui/src/lib/assistantPreviewCards.ts",
+      "packages/ui/src/lib/chatAttachments.ts",
+      "packages/ui/src/v4/composer/useComposerAttachments.ts",
+      "apps/zcode-cli/packages/contracts/src/interfaces/session-store.port.ts",
+      "apps/zcode-cli/packages/contracts/src/events/session.events.ts",
+      "apps/zcode-cli/packages/core/src/runtime/methods/events.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/migrations/0027-session-owner-project-path.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/rows.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/codecs.ts",
+      "apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts",
+      "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts",
+      "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/sessions-index-reconcile.ts",
+      "packages/shared/src/zcode-protocol-v4/sessions-index.ts",
+      "packages/services/src/zcode-agent/reconcileTaskIndexDrift.ts",
+      "packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts",
+      "packages/services/src/zcode-agent/zcodeTaskIndexSessions.ts",
+      "packages/services/src/zcode-agent/zcodeTaskIndexTopic.ts",
+      "apps/zcode-cli/packages/adapters/src/skills/scan.ts"
     ]
   }
 ]

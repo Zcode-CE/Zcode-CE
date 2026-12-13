@@ -23,10 +23,6 @@ export const SERVER_HTTP_DEFINES = {
   __ZCODE_BUILTIN_PROVIDER_CONFIG_JSON__: JSON.stringify(zcodeBuiltinProviderConfigJson),
 };
 
-function createSharedDefines() {
-  return SERVER_HTTP_DEFINES;
-}
-
 export const SERVER_HTTP_EXTERNAL_DEPENDENCIES = [
   "ssh2",
   "node-pty",
@@ -54,6 +50,8 @@ export default defineConfig({
   },
   entry: { "entry-http": "src/entry-http.ts" },
   outDir: "dist",
+  // HTTP 只清理自己的输出；独立构建的移动端与 SSH 入口仍由 dist/remote 提供。
+  clean: ["!remote/**"],
   format: "esm",
   platform: "node",
   target: "node22",
@@ -70,7 +68,7 @@ export default defineConfig({
   // require("assert") / require("util") / require("url") 等动态 require，Node 的 ESM wrapper 下会直接报 Dynamic require not supported。
   // HTTP server 场景保留为外部依赖，交给 Node 原生加载；remote 单文件 bundle 仍由 build-remote.ts 负责内联。
   external: SERVER_HTTP_EXTERNAL_DEPENDENCIES,
-  define: createSharedDefines(),
+  define: SERVER_HTTP_DEFINES,
   // esbuild 不认识 tsconfig.json 里的 es2025，用专门的 tsconfig.build.json 消除 warning
   tsconfig: "tsconfig.build.json",
 });

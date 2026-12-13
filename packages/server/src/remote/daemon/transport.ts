@@ -30,6 +30,8 @@ export interface DaemonConnectOptions {
   /** daemon 侧关闭事件（区分连接断开 / daemon 消失），第二阶段状态机消费。 */
   onDidDaemonClose?: (event: DaemonCloseEvent) => void;
   signal?: AbortSignal;
+  /** 测试注入；首次探测与启动后的就绪检查使用同一来源。 */
+  probeDaemon?: typeof probeDaemonServer;
   /** 探测用的环境来源（测试注入）。 */
   env?: Record<string, string | undefined>;
   /** 探测用的 home（测试注入）；默认 `~` 交给远端 shell 展开。 */
@@ -54,11 +56,16 @@ export type DaemonConnectResult =
 const BACKEND_DISCONNECT_CODE = -1;
 const DAEMON_READY_POLL_INTERVAL_MS = 250;
 
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (!signal?.aborted) return;
-  const error = new Error("Remote daemon connect canceled");
-  error.name = "AbortError";
-  throw error;
+async function readStatus(backend: IRemoteBackend, options: DaemonConnectOptions) {
+  options.signal?.throwIfAborted();
+  const probe = options.probeDaemon ?? probeDaemonServer;
+  const result = await probe(backend, {
+    env: options.env,
+    homeDir: options.homeDir,
+    signal: options.signal,
+  });
+  options.signal?.throwIfAborted();
+  return result;
 }
 
 function toUnavailable(probe: DaemonProbeOutcome): DaemonConnectResult | null {
@@ -107,11 +114,7 @@ export async function connectDaemonRemote(
     };
   }
 
-  let probe = await probeDaemonServer(backend, {
-    env: options.env,
-    ...(options.homeDir ? { homeDir: options.homeDir } : {}),
-  });
-  throwIfAborted(options.signal);
+  let probe = await readStatus(backend, options);
   const unavailable = toUnavailable(probe);
   if (unavailable) return unavailable;
 
@@ -128,6 +131,7 @@ export async function connectDaemonRemote(
       bin: probe.bin,
       serverRoot: probe.serverRoot,
     });
+    options.signal?.throwIfAborted();
     if (!started.ok) {
       return {
         available: false,
@@ -136,7 +140,6 @@ export async function connectDaemonRemote(
         coreLogPath: probe.coreLogPath,
       };
     }
-    throwIfAborted(options.signal);
     // 端口每次启动都会变：起完必须重新 status，不能沿用启动前的快照。
     const ready = await waitForDaemonReady(backend, options);
     if (!ready) {
@@ -156,16 +159,21 @@ export async function connectDaemonRemote(
   const bin = readyProbe.bin;
   // HTTP 与 WS 两条路径都经同一个 Socket 兼容 shim：ssh2 forwardOut 返回的是 Channel（Duplex），
   // 缺 setTimeout/setNoDelay/ref/address 等 net.Socket 方法，Node http 与 ws 都会直接崩（真机 E2E 实测）。
-  const openChannel = async () =>
-    wrapDaemonChannelAsSocket(await openTcpipChannel({ host: daemon.host, port: daemon.port }), {
-      host: daemon.host,
-      port: daemon.port,
-    });
+  const openChannel = async () => {
+    const destination = { host: daemon.host, port: daemon.port };
+    const channel = await openTcpipChannel(destination);
+    if (options.signal?.aborted) {
+      channel.destroy();
+      options.signal.throwIfAborted();
+    }
+    return wrapDaemonChannelAsSocket(channel, destination);
+  };
 
   const admission = await checkDaemonAdmission({
     openChannel,
     expectedProtocolVersion: options.expectedProtocolVersion,
   });
+  options.signal?.throwIfAborted();
   if (!admission.admitted) {
     // 决策调整（Lead）：准入失败回退 stdio 而不是硬错 —— 远端装旧版 daemon 的用户
     // 本来用 stdio 是好的，硬错会把「可用」变成「不可用」（回归）。版本差异写进 reason，
@@ -173,19 +181,22 @@ export async function connectDaemonRemote(
     return { available: false, kind: "incompatible", reason: admission.reason };
   }
   log("admitted", { serverId: admission.serverId, port: daemon.port });
-  throwIfAborted(options.signal);
 
   const ticket = await requestDaemonHostCapabilityTicket({ openChannel });
+  options.signal?.throwIfAborted();
   if (!ticket.ok) {
     return { available: false, kind: "unusable", reason: ticket.reason };
   }
-  throwIfAborted(options.signal);
 
   const webSocket = await openDaemonHostWebSocket({
     openChannel,
     capability: ticket.ticket.capability,
   });
-  throwIfAborted(options.signal);
+  if (options.signal?.aborted) {
+    // 握手期间取消时，WS 已打开但尚未交给 registry，直接抛错会把它遗留在远端。
+    webSocket.terminate();
+    options.signal.throwIfAborted();
+  }
 
   const socket = wrapDaemonWebSocket(webSocket);
   const protocol = new SocketProtocol(socket);
@@ -272,11 +283,7 @@ async function waitForDaemonReady(
   const budgetMs = Math.max(options.startReadyTimeoutMs ?? 10_000, 0);
   const deadline = Date.now() + budgetMs;
   for (;;) {
-    throwIfAborted(options.signal);
-    const probe = await probeDaemonServer(backend, {
-      env: options.env,
-      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
-    });
+    const probe = await readStatus(backend, options);
     if (probe.kind === "ready") return probe;
     if (Date.now() >= deadline) return null;
     await new Promise((resolve) => setTimeout(resolve, DAEMON_READY_POLL_INTERVAL_MS));

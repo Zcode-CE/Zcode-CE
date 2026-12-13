@@ -72,8 +72,10 @@ test("可见集合必须覆盖「本次列出的全部行」，不能只有本�
     { workspacePath: "/proj/a", workspaceIdentity: undefined },
     { workspacePath: "/proj/b", workspaceIdentity: undefined },
     { workspacePath: "/srv/c", workspaceIdentity: "ssh://host/srv/c" },
+    { workspacePath: "/srv/c" },
+    { workspacePath: "/srv/c", workspaceIdentity: "other" },
   ];
-  const expanded = new Set(["/proj/b", "/srv/c"]);
+  const expanded = new Set(["/proj/b", "ssh://host/srv/c"]);
   const keys = resolveVisibleWorkspaceTaskKeys({
     enabled: true,
     expandedWorkspacePaths: expanded,

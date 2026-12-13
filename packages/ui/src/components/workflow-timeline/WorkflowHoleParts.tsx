@@ -1,3 +1,4 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import { PenIcon } from "lucide-react";
 import type { WorkflowRunState } from "@zcode/shared/zcode-protocol-v4";
 import { cn } from "@/components/lib/utils.js";
@@ -5,7 +6,7 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import type { TimelineHole } from "./timeline-holes.js";
 
 /**
- * 留白的小零件（docs/dynamic-workflow/presentation.md「Holes on the timeline」），卡、侧板与工具行共用：
+ * 留白的小零件，卡、侧板与工具行共用：
  * 无阶段补全后站名旁的笔标（它的头）、等待中的元数据词「等待补全」、表头与侧板的「{n} 处留白待补全」芯片。
  *
  * 留白的类型（`hole<T>` 的 T）不在任何界面上出现：它是编译器与主代理之间的契约，不是用户要读

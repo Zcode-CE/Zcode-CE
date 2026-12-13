@@ -48,7 +48,7 @@ import {
   TaskGroupColorDot,
   TaskGroupColorMark,
 } from "@/workspace-grouped-tasks/shared.js";
-import type { TaskGroupMenuItem } from "@/workspace-grouped-tasks/shared.js";
+import type { SelectGroupedTask, TaskGroupMenuItem } from "@/workspace-grouped-tasks/types.js";
 
 export function GroupItem({
   node,
@@ -90,7 +90,7 @@ export function GroupItem({
   activeTaskId: string | null;
   getTaskRemoteSessionId: (task: ZCodeTaskMeta) => string | undefined;
   getTaskWorkspaceLabel: (task: ZCodeTaskMeta) => string;
-  onSelectTask: (workspacePath: string, taskId: string, workspaceIdentity?: string) => void;
+  onSelectTask: SelectGroupedTask;
   onCloseTask: (task: ZCodeTaskMeta) => void;
   onOpenFileTree?: (task: ZCodeTaskMeta) => void;
   onCreateTask: () => void;

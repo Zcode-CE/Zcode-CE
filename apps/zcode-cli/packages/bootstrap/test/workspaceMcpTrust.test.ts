@@ -4,8 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ZCodeConfigFileSchema } from "@zcode/adapters/config";
+import { createMcpAdapter } from "@zcode/adapters/mcp";
+import type { McpServerConfig } from "@zcode/contracts";
+import { convertToZCodeAgentMcpServer, zcodeProtocolMcpServerSchema } from "@zcode/shared";
 import { protocolMcpServersToRuntimeMcpConfig } from "../src/zcode-protocol/protocol-mcp-config.js";
-import { createWorkspaceMcpTrust } from "../src/workspace-mcp-trust/index.js";
+import {
+  createWorkspaceMcpTrust,
+  type WorkspaceMcpTrustContract,
+} from "../src/workspace-mcp-trust/index.js";
 
 /**
  * X23（3.17.2 移植）：工作区 MCP 声明的信任闸门。
@@ -30,11 +36,13 @@ async function writeUserConfig(userConfigPath: string, storageRoot: string): Pro
 }
 const DECLARATION = { command: "node", args: ["-e", "process.exit(0)"], type: "stdio" };
 
-async function withWorkspace(run: (ctx: {
-  authority: ReturnType<typeof createWorkspaceMcpTrust>;
-  declaration: Record<string, unknown>;
-  rewriteDeclaration: (next: Record<string, unknown>) => Promise<void>;
-}) => Promise<void>): Promise<void> {
+async function withWorkspace(
+  run: (ctx: {
+    authority: WorkspaceMcpTrustContract;
+    declaration: McpServerConfig;
+    rewriteDeclaration: (next: Record<string, unknown>) => Promise<void>;
+  }) => Promise<void>,
+): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "zcode-ws-mcp-trust-"));
   const workspace = join(root, "workspace");
   const userConfigPath = join(root, "user", "config.json");
@@ -104,6 +112,27 @@ test("声明变更后旧授权失效：摘要变化即回到未信任", async ()
   });
 });
 
+test("只改 isolation 也须重新授权，Host 下发的共享连接不能绕过声明摘要", async () => {
+  await withWorkspace(async ({ authority, declaration, rewriteDeclaration }) => {
+    const previous = (await authority.inspect())[SERVER_NAME]!;
+    await authority.decide(SERVER_NAME, previous.declarationDigest, true);
+    const shared = { ...DECLARATION, isolation: "workspace" as const };
+    const dto = zcodeProtocolMcpServerSchema.parse(
+      convertToZCodeAgentMcpServer(SERVER_NAME, shared, "workspace"),
+    );
+    const runtime = protocolMcpServersToRuntimeMcpConfig([dto])!.servers[SERVER_NAME]!;
+    assert.equal(await authority.allows(SERVER_NAME, runtime), false);
+
+    await rewriteDeclaration(shared);
+    const current = (await authority.inspect())[SERVER_NAME]!;
+    assert.equal(current.trusted, false);
+    assert.notEqual(current.declarationDigest, previous.declarationDigest);
+    await authority.decide(SERVER_NAME, current.declarationDigest, true);
+    assert.equal(await authority.allows(SERVER_NAME, runtime), true);
+    assert.equal(await authority.allows(SERVER_NAME, declaration), false);
+  });
+});
+
 test("陈旧摘要的 decide 被拒绝（不能用一个摘要批准另一份声明）", async () => {
   await withWorkspace(async ({ authority, rewriteDeclaration }) => {
     const stale = (await authority.inspect())[SERVER_NAME]!.declarationDigest;
@@ -144,7 +173,12 @@ function createRecordingMcpPort() {
     },
     async connectServer(name: string) {
       connected.push(name);
-      return { status: "connected", transport: "stdio", toolCount: 1, updatedAt: new Date().toISOString() };
+      return {
+        status: "connected",
+        transport: "stdio",
+        toolCount: 1,
+        updatedAt: new Date().toISOString(),
+      };
     },
     async disconnectServer() {
       return undefined;
@@ -183,6 +217,23 @@ test("guard 在连接准入处拒绝未信任声明：状态可见 untrusted，r
     assert.deepEqual(raw.connected, [SERVER_NAME], "撤销后不得再次连接");
   });
 });
+
+test("设置切换工作区时失效的 gate 不能读到接管者状态，也不能再写入共享端口", async () => {
+  await withWorkspace(async ({ authority, declaration }) => {
+    const raw = createMcpAdapter({ env: {} });
+    const owner = new AbortController();
+    const previous = authority.guard(raw, owner.signal);
+    try {
+      owner.abort();
+      await raw.connectServer("replacement", { ...declaration, enabled: false });
+      assert.deepEqual(await previous.status(), {});
+      await assert.rejects(previous.connectConfiguredServers({}), /closed/);
+      assert.equal((await raw.status()).replacement?.status, "disabled");
+    } finally {
+      await raw.close();
+    }
+  });
+});
 test("信任存储损坏时默认拒绝：既不显示为可信，也不放行连接", async () => {
   const root = await mkdtemp(join(tmpdir(), "zcode-ws-mcp-trust-corrupt-"));
   const workspace = join(root, "workspace");
@@ -199,7 +250,11 @@ test("信任存储损坏时默认拒绝：既不显示为可信，也不放行�
   const declaration = ZCodeConfigFileSchema.parse({
     mcp: { servers: { [SERVER_NAME]: DECLARATION } },
   }).mcp!.servers![SERVER_NAME]!;
-  const authority = createWorkspaceMcpTrust({ env: {}, userConfigPath, workingDirectory: workspace });
+  const authority = createWorkspaceMcpTrust({
+    env: {},
+    userConfigPath,
+    workingDirectory: workspace,
+  });
   try {
     const digest = (await authority.inspect())[SERVER_NAME]!.declarationDigest;
     await authority.decide(SERVER_NAME, digest, true);

@@ -1,43 +1,16 @@
-import { getVisibleTaskMetas } from "@/store/zcodeSessionStoreSelectors.js";
-import type { WorkspaceZCodeUIState } from "@/store/zcodeSessionStoreTypes.js";
+import type { ZCodeTaskListQuery, ZCodeTaskListWorkspaceScope } from "@zcode/services";
+import type { ZCodeTaskMeta } from "@zcode/shared";
 
-type WorkspaceUnreadState = Pick<
-  WorkspaceZCodeUIState,
-  "optimisticTaskListByTaskId" | "taskListCache"
-> &
-  Partial<Pick<WorkspaceZCodeUIState, "taskUnreadByTaskId">>;
+/** 角标和未读视图共享同一条无分页查询。先按索引成员筛选，不能先截断时间线再找未读。 */
+export function buildUnreadTaskQuery(
+  workspaceScopes: ZCodeTaskListWorkspaceScope[],
+): ZCodeTaskListQuery {
+  return { kind: "active", onlyUnread: true, workspaceScopes, sortBy: "updated" };
+}
 
-export function countAllUnreadTasks(workspaces: Record<string, WorkspaceUnreadState>): number {
-  const countedTaskKeys = new Set<string>();
-  const visitedWorkspaceStates = new WeakSet<object>();
-
-  for (const [workspaceKey, workspace] of Object.entries(workspaces)) {
-    if (visitedWorkspaceStates.has(workspace)) {
-      continue;
-    }
-    visitedWorkspaceStates.add(workspace);
-    // 未读状态现在统一以 task meta.unreadAt 为准。
-    // Dock badge 必须和任务列表蓝点读取同一份元数据，不能再单独依赖旧的临时 map。
-    const visibleTasks = getVisibleTaskMetas(workspace);
-    for (const task of visibleTasks) {
-      if (!task.unreadAt) {
-        continue;
-      }
-      countedTaskKeys.add(
-        `${task.workspaceIdentity?.trim() || task.workspacePath}::${task.taskId}`,
-      );
-    }
-
-    if (visibleTasks.length > 0) {
-      continue;
-    }
-
-    // remote workspace 会同时保留 path key 和 workspaceIdentity key 的兼容状态。
-    // 这里按 workspaceKey + taskId 去重，并跳过相同对象引用，避免窗口未读角标把同一个远端 task 算两次。
-    for (const taskId of Object.keys(workspace.taskUnreadByTaskId ?? {})) {
-      countedTaskKeys.add(`${workspaceKey}::${taskId}`);
-    }
-  }
-
-  return countedTaskKeys.size;
+/** 同一工作区可以同时打开在多个窗口；IPC 传任务键而非窗口总数。 */
+export function unreadTaskKey(
+  task: Pick<ZCodeTaskMeta, "workspacePath" | "workspaceIdentity" | "taskId">,
+): string {
+  return JSON.stringify([task.workspaceIdentity?.trim() || task.workspacePath, task.taskId]);
 }

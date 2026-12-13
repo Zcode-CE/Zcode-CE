@@ -1,5 +1,5 @@
 /* eslint-disable max-lines -- Root workspace action hook 集中编排项目、远程和 conversation 入口；合并期保持动作边界完整，后续按领域拆分。 */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   DesktopCommandIds,
   type AppSettings,
@@ -8,14 +8,19 @@ import {
   type UserInfo,
   type ZCodeTaskClientMode,
 } from "@zcode/shared";
-import type { IServiceAccessor } from "@zcode/services";
+import type { IServiceAccessor, WorkspaceRef } from "@zcode/services";
+import { toast } from "@/components/ui/toast.js";
 import type { CreateTaskRequest } from "@/app-shell/types.js";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
 import { resolveLogoutProviderFamilyDomain } from "@/lib/providerFamilyDomainSettings.js";
 import { isRendererReloadNavigation } from "@/lib/rendererNavigation.js";
 import { parseWslUncWorkspacePath } from "@/lib/wslUncWorkspace.js";
 import { logger } from "@/logger.js";
-import { openFolderFromWorkspaceEntry } from "@/root/openWorkspaceFolderEntry.js";
+import {
+  observeLocalWorkspaceAvailability,
+  openFolderFromWorkspaceEntry,
+  resolveLocalWorkspaceAvailability,
+} from "@/root/openWorkspaceFolderEntry.js";
 import { useConversationWorkspaceActions } from "@/root/useConversationWorkspaceActions.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { isWorkspaceReadOnly, type TabStore, type TabStoreState } from "@/store/tabStore.js";
@@ -110,6 +115,10 @@ export function useRootWorkspaceActions({
 }) {
   const [workspaceActionError, setWorkspaceActionError] = useState<string | null>(null);
   const requestConfirmation = useConfirmDialog();
+  useEffect(
+    () => observeLocalWorkspaceAvailability(tabStoreApi, services.fileService.stat),
+    [services.fileService, tabStoreApi],
+  );
   const {
     handleSelectConversationWorkspace,
     handleResolveConversationWorkspace,
@@ -148,13 +157,14 @@ export function useRootWorkspaceActions({
 
   const startDraftInWorkspace = useCallback(
     (workspacePath: string, workspaceIdentity?: string) => {
+      if (isWorkspaceReadOnly(tabStoreApi.getState(), workspacePath, workspaceIdentity)) return;
       if (workbenchGroupClientMode === "desktop-continuous") {
         useWorkbenchGroupStore.getState().deactivateActiveGroup();
         usePaneLayoutStore.getState().resetToPrimaryPane();
       }
       useZCodeSessionStore.getState().startDraft(workspacePath, undefined, workspaceIdentity);
     },
-    [workbenchGroupClientMode],
+    [tabStoreApi, workbenchGroupClientMode],
   );
 
   const startNewTaskFromActiveWorkspace = useCallback(
@@ -346,8 +356,35 @@ export function useRootWorkspaceActions({
     userId,
   ]);
 
+  // 不能监听 tab 集合推断用户意图：重启、自动恢复和显式重开同一标签都会写它。
+  const handleExplicitWorkspaceOpened = useCallback(
+    async (ref: WorkspaceRef) => {
+      try {
+        await services.workspaceMaintenanceService?.restoreWorkspaceToList(ref);
+      } catch (error) {
+        logger.warn("[Root] 恢复工作区列表显示失败", { error });
+        toast(intl.formatMessage({ id: "settings.workspaceManagement.actionFailed" }));
+      }
+    },
+    [intl, services.workspaceMaintenanceService],
+  );
+  const handleRemoteWorkspaceActivated = useCallback(
+    (target: { workspacePath: string; workspaceIdentity: string }) => {
+      // 只处理用户选中的远端；自动附着的其它 SSH 目录不会触发激活回调。
+      startDraftInWorkspace(target.workspacePath, target.workspaceIdentity);
+      void handleExplicitWorkspaceOpened(target);
+    },
+    [handleExplicitWorkspaceOpened, startDraftInWorkspace],
+  );
+  const openRequest = useRef(0);
+  useEffect(() => {
+    return () => {
+      openRequest.current++;
+    };
+  }, [services]);
   const handleSelectProject = useCallback(
     async (path: string) => {
+      const request = ++openRequest.current;
       logger.info("[Root] handleSelectProject called with path:", path);
       try {
         const wslUncWorkspace = parseWslUncWorkspacePath(path);
@@ -363,6 +400,7 @@ export function useRootWorkspaceActions({
             confirmLabel: intl.formatMessage({ id: "workspace.wslUncPrompt.openWsl" }),
             cancelLabel: intl.formatMessage({ id: "workspace.wslUncPrompt.continuePath" }),
           });
+          if (request !== openRequest.current) return;
           if (shouldOpenWslConnection) {
             logger.info("[Root] 用户选择通过 WSL 远程连接打开 UNC 工作区", {
               distro: wslUncWorkspace.distro,
@@ -376,19 +414,37 @@ export function useRootWorkspaceActions({
           }
         }
 
-        // 桌面端：检查是否已有其他窗口打开了该目录，如果是则激活该窗口对应 tab
+        const availability = await resolveLocalWorkspaceAvailability(
+          services.fileService.stat,
+          path,
+        );
+        // 目录探测可能晚于下一次选择或 Host 换代，旧结果不能把已隐藏的标签重新激活。
+        if (request !== openRequest.current) return;
         const result = await platform.activateOrSetWorkspace(path);
+        if (request !== openRequest.current) return;
         if (result.activated) {
+          if (availability === "available") {
+            await handleExplicitWorkspaceOpened({ workspacePath: path });
+          }
           logger.info("[Root] 目录已在其他窗口打开，已激活该窗口对应 tab，跳过重复打开");
           return;
         }
 
-        // 新增 tab（如果已在本窗口打开则激活它）
-        addTab(path);
+        // 重新选择原目录是用户明确的重试；只刷新这个本机 tab，不改路径、草稿或其他身份。
+        const wasReadOnly = isWorkspaceReadOnly(tabStoreApi.getState(), path);
+        addTab(path, { viewOnly: false, availability });
+        if (availability === "unavailable-local-directory") {
+          setWorkspaceActionError(
+            intl.formatMessage({ id: "workspaceSidebar.unavailableLocalDirectory" }),
+          );
+          return;
+        }
         // 打开 workspace 是 workspace-only 意图，不是“继续上次会话”。
         // 即使命中已存在 tab，也必须清掉该 workspace 的 activeTaskId 并回到单 pane 草稿。
-        startDraftInWorkspace(path);
+        if (!wasReadOnly) startDraftInWorkspace(path);
         setWorkspaceActionError(null);
+        await handleExplicitWorkspaceOpened({ workspacePath: path });
+        if (request !== openRequest.current) return;
 
         // 更新最近项目列表
         if (supportsSettings) {
@@ -412,13 +468,16 @@ export function useRootWorkspaceActions({
     },
     [
       addTab,
+      handleExplicitWorkspaceOpened,
       intl,
       onOpenRemoteConnection,
       platform,
       requestConfirmation,
+      services.fileService,
       services.settingService,
       startDraftInWorkspace,
       supportsSettings,
+      tabStoreApi,
     ],
   );
 
@@ -431,8 +490,6 @@ export function useRootWorkspaceActions({
       logger.info("[Root] 当前模式不支持打开其他工作区，已忽略请求");
       return;
     }
-    setWorkspaceActionError(null);
-
     if (preferDirectoryBrowser) {
       void openFolderFromWorkspaceEntry({
         preferDirectoryBrowser,
@@ -451,49 +508,6 @@ export function useRootWorkspaceActions({
     if (!supportsSettings) {
       void handleEnsureConversationWorkspace().catch((error) => {
         logger.error("[Root] 创建对话 workspace 失败", { error });
-      });
-      return;
-    }
-
-    void openFolderFromWorkspaceEntry({
-      selectDirectory: () => platform.selectDirectory(),
-      onSelectProject: (path) => {
-        void handleSelectProject(path);
-      },
-    });
-  }, [
-    allowOpenWorkspace,
-    handleEnsureConversationWorkspace,
-    handleSelectProject,
-    openDirectoryBrowser,
-    platform,
-    preferDirectoryBrowser,
-    supportsSettings,
-  ]);
-
-  const handleOpenFolderFromWorkspaceMenu = useCallback(() => {
-    if (!allowOpenWorkspace) {
-      logger.info("[Root] 当前模式不支持从空态菜单打开文件夹，已忽略请求");
-      return;
-    }
-
-    // 空态 workspace 菜单的 Open folder 需要复用根级打开工作区动作。
-    // 因此这里调用同一个入口函数，只把 Root 里的 selectDirectory 与项目选择回调注入进去。
-    if (preferDirectoryBrowser) {
-      void openFolderFromWorkspaceEntry({
-        preferDirectoryBrowser,
-        openDirectoryBrowser,
-        selectDirectory: () => platform.selectDirectory(),
-        onSelectProject: (path) => {
-          void handleSelectProject(path);
-        },
-      });
-      return;
-    }
-
-    if (!supportsSettings) {
-      void handleEnsureConversationWorkspace().catch((error) => {
-        logger.error("[Root] 从空态菜单创建对话 workspace 失败", { error });
       });
       return;
     }
@@ -557,12 +571,13 @@ export function useRootWorkspaceActions({
     startNewTaskFromActiveWorkspace,
     handleLogout,
     handleSelectProject,
+    handleExplicitWorkspaceOpened,
+    handleRemoteWorkspaceActivated,
     handleSelectConversationWorkspace,
     handleResolveConversationWorkspace,
-    handleEnsureConversationWorkspace,
     handleCreateConversationTask,
     handleOpenWorkspace,
-    handleOpenFolderFromWorkspaceMenu,
+    handleOpenFolderFromWorkspaceMenu: handleOpenWorkspace,
     handleCreateScratchWorkspace,
     handleCreateTask,
     handleBackFromSettings,

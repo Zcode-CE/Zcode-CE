@@ -1,4 +1,5 @@
 // ============================================================
+// Modified by ZCode: 对齐 zai-org/ZCode 82a618d4，在普通生成和压缩共用的历史投影入口修复出站文本。
 // Vercel AI SDK model runner
 // ============================================================
 
@@ -35,6 +36,7 @@ import { DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_MS } from "./stream-idle-timeout.js";
 import { runGenerateText } from "./runner-generate.js";
 import { runStreamText } from "./runner-stream.js";
 import { normalizeReasoningHistory } from "./reasoning-history-normalization.js";
+import { toWellFormedModelRequest } from "./request-text-normalization.js";
 import {
   defaultRuntime,
   type AiSdkModelRuntime,
@@ -300,7 +302,7 @@ export class AiSdkModelAdapter {
     resolved: ResolvedAiSdkModel,
     resolveModel: () => ResolvedAiSdkModel,
   ): Promise<ModelTextResult> {
-    const projectedRequest = projectRequestHistory(request, resolved);
+    const projectedRequest = projectRequestHistory(request, resolved, this.logger);
     return runGenerateText({
       debugDir: this.debugDir,
       env: this.env,
@@ -320,7 +322,7 @@ export class AiSdkModelAdapter {
     resolved: ResolvedAiSdkModel,
     resolveModel: () => ResolvedAiSdkModel,
   ): AsyncGenerator<ModelStreamEvent> {
-    const projectedRequest = projectRequestHistory(request, resolved);
+    const projectedRequest = projectRequestHistory(request, resolved, this.logger);
     yield* runStreamText({
       debugDir: this.debugDir,
       env: this.env,
@@ -365,9 +367,11 @@ function assertSameBoundModel(
 }
 
 function projectRequestHistory(
-  request: AiSdkModelTextRequest,
+  input: AiSdkModelTextRequest,
   resolved: ResolvedAiSdkModel,
+  logger?: Logger,
 ): AiSdkModelTextRequest {
+  const request = toWellFormedModelRequest(input, logger);
   if (resolved.providerKind !== "anthropic") return request;
 
   // 结构归一化过去位于每次物理请求都会经过的 serializer，签名修复重试

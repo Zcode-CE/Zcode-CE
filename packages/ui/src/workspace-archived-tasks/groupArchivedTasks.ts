@@ -29,3 +29,18 @@ export function groupArchivedTasksByWorkspace<T>(
   }
   return groups;
 }
+
+/** 先按完整索引分组再分页，否则同一工作区占满首屏时其它组的入口会消失。 */
+export function getArchivedTaskPage<T>(
+  group: ArchivedTaskWorkspaceGroup<T>,
+  expandedKeys: ReadonlySet<string>,
+  limit: number,
+) {
+  const collapsed = !expandedKeys.has(group.key);
+  const hasMore = !collapsed && group.items.length > limit;
+  return {
+    collapsed,
+    hasMore,
+    items: collapsed ? [] : hasMore ? group.items.slice(0, limit) : group.items,
+  };
+}

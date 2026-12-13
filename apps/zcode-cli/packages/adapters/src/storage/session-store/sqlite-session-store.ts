@@ -30,6 +30,7 @@ import type {
   PartId,
   PermissionRuleset,
   ProjectId,
+  SessionDeletionState,
   SessionEntryInfo,
   SessionEntryType,
   ScriptWorkflowActivityRecord,
@@ -59,6 +60,7 @@ import type {
   UpdateSessionInput,
   UpdateScriptWorkflowRunInput,
   UsageStorePort,
+  WorkspaceId,
 } from "@zcode/contracts";
 // 端口留在领域包 @zcode/dynamic-workflow，这里只做类型引用：adapters 运行时不依赖它。
 import type { JournalStorePort } from "@zcode/dynamic-workflow";
@@ -97,6 +99,7 @@ import * as localSettingsRepository from "./repositories/local-settings.js";
 import * as messageRepository from "./repositories/messages.js";
 import * as scriptWorkflowActivityRepository from "./repositories/script-workflow-activities.js";
 import * as scriptWorkflowRunRepository from "./repositories/script-workflow-runs.js";
+import { getSessionDeletionState } from "./repositories/session-deletion-state.js";
 import * as sessionEntryRepository from "./repositories/session-entries.js";
 import * as sessionInputRepository from "./repositories/session-inputs.js";
 import * as sessionRepository from "./repositories/sessions.js";
@@ -363,7 +366,7 @@ export class SqliteSessionStore
         return child;
       }
 
-      const child = sessionRepository.createSession(this.db, input);
+      const child = sessionRepository.createSession(this.db, input, "fork");
       const now = Date.now();
       sessionEntryRepository.saveSessionEntry(this.db, {
         id: entryId,
@@ -420,7 +423,7 @@ export class SqliteSessionStore
       }
 
       assertForkBundleChildLocal(bundle);
-      const persistedChild = sessionRepository.createSession(this.db, child);
+      const persistedChild = sessionRepository.createSession(this.db, child, "fork");
       this.maybeThrowForkCommitFault("afterChild");
       for (const message of bundle.messages) {
         const messageSource = bundle.copySources?.messages[message.info.id];
@@ -595,6 +598,20 @@ export class SqliteSessionStore
 
   async listSessions(input: ListSessionsInput = {}): Promise<SessionInfo[]> {
     return sessionRepository.listSessions(this.db, input);
+  }
+
+  async getSessionDeletionState(
+    sessionID: SessionId,
+    options?: { skipActivity?: boolean },
+  ): Promise<SessionDeletionState | null> {
+    return getSessionDeletionState(this.db, sessionID, options);
+  }
+
+  async listLegacySessionDirectories(
+    workspaceID: WorkspaceId | null | undefined,
+    ownerProjectPath?: string,
+  ): Promise<string[]> {
+    return sessionRepository.listLegacySessionDirectories(this.db, workspaceID, ownerProjectPath);
   }
 
   async claimLegacySessionWorkspace(input: ClaimLegacySessionWorkspaceInput): Promise<number> {

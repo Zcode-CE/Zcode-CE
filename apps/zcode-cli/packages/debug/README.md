@@ -1,6 +1,6 @@
 # debug
 
-Development-only trace and context viewer for ZCode.
+Development-only trace and context viewer for ZCode. Install the workspace with dev dependencies; the viewer and capture proxy are not part of the production CLI or desktop packages.
 
 Run from the repository root:
 

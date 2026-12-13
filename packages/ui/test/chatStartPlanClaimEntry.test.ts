@@ -170,7 +170,7 @@ test("卡片渲染面护栏：领取卡片不得出现任何具体活动展示�
   for (const token of ["Weekend", "Trust Build", "周末", "信任构建"]) {
     assert.ok(
       !CARD_SOURCE.includes(token),
-      `ManualClaimPlanCard 源码不得出现展示名 \"${token}\"（识别与展示须名称无关）`,
+      `ManualClaimPlanCard 源码不得出现展示名 "${token}"（识别与展示须名称无关）`,
     );
   }
   // 展示名是数据：卡片必须原样渲染 plan.name。

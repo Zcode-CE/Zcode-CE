@@ -239,30 +239,13 @@ export function createWorkspaceSlice(set: SetFn) {
           state,
           workspacePath,
           (current) => {
-            const { [id ?? ""]: _ignoredUnreadTask, ...restTaskUnreadByTaskId } =
-              current.taskUnreadByTaskId;
-            const optimisticTask = id ? current.optimisticTaskListByTaskId[id] : undefined;
-            const nextOptimisticTaskListByTaskId =
-              id && typeof optimisticTask?.unreadAt === "number"
-                ? {
-                    ...current.optimisticTaskListByTaskId,
-                    [id]: {
-                      ...optimisticTask,
-                      // 右键标记未读会把 unreadAt 同时写进 optimistic task；
-                      // 之前重复打开当前 task 只清旧 unread map，列表合并又从 optimistic task
-                      // 把蓝点写回来。打开 task 时必须在同一个 workspace 事务里清掉这份投影。
-                      unreadAt: undefined,
-                    },
-                  }
-                : current.optimisticTaskListByTaskId;
+            // 选择任务不等于持久化已读；只有携带 unreadAt 的读事务可以清除相应版本。
             const activeTaskId = id;
             const activeTaskConfig = activeTaskId
               ? resolveActiveTaskConfigOptionsOnSwitch(current, activeTaskId)
               : null;
             const nextState = {
               ...current,
-              taskUnreadByTaskId: restTaskUnreadByTaskId,
-              optimisticTaskListByTaskId: nextOptimisticTaskListByTaskId,
               activeTaskId: id,
               // grouped 的 New task 草稿行只是当前草稿态锚点。
               // 一旦用户选中真实 task，就代表离开这个临时实体，必须立刻清掉，避免侧栏留下不可操作的假行。
@@ -971,82 +954,7 @@ export function createWorkspaceSlice(set: SetFn) {
           (current) => ({
             ...current,
             taskListCache: tasks,
-            // unread 的真实来源已经统一收敛到 task meta.unreadAt。
-            // 这里不再把列表缓存重建成另一份“未读真相源”，避免 cache 刷新和局部 optimistic 更新互相打架。
-            taskUnreadByTaskId: current.taskUnreadByTaskId,
           }),
-          workspaceIdentity,
-        ),
-      );
-    },
-
-    setTaskUnreadIndicator: (
-      workspacePath: string,
-      taskId: string,
-      hasUnread: boolean,
-      workspaceIdentity?: string,
-    ) => {
-      set((state) =>
-        updateWorkspaceState(
-          state,
-          workspacePath,
-          (current) => {
-            const optimisticTaskMeta = current.optimisticTaskListByTaskId[taskId];
-            const cachedTaskMeta = current.taskListCache?.find((task) => task.taskId === taskId);
-            const baseTaskMeta = optimisticTaskMeta ?? cachedTaskMeta;
-            const currentHasUnread = current.taskUnreadByTaskId[taskId] === true;
-            const currentUnreadAt = optimisticTaskMeta?.unreadAt ?? cachedTaskMeta?.unreadAt;
-
-            if (hasUnread) {
-              const nextUnreadAt = baseTaskMeta?.unreadAt ?? Date.now();
-              if (currentHasUnread && currentUnreadAt === nextUnreadAt) {
-                return current;
-              }
-
-              const nextOptimisticTaskListByTaskId = baseTaskMeta
-                ? {
-                    ...current.optimisticTaskListByTaskId,
-                    [taskId]: {
-                      ...baseTaskMeta,
-                      unreadAt: nextUnreadAt,
-                    },
-                  }
-                : current.optimisticTaskListByTaskId;
-
-              return {
-                ...current,
-                optimisticTaskListByTaskId: nextOptimisticTaskListByTaskId,
-                taskUnreadByTaskId: {
-                  ...current.taskUnreadByTaskId,
-                  [taskId]: true,
-                },
-              };
-            }
-
-            if (!currentHasUnread && currentUnreadAt === undefined) {
-              // 权限确认后本地响应和 stream 响应都会清一次未读。
-              // 已经是已读时直接复用 workspace state，避免任务列表和 ChatView 被无意义刷新。
-              return current;
-            }
-
-            const { [taskId]: _removedTaskUnread, ...restTaskUnreadByTaskId } =
-              current.taskUnreadByTaskId;
-            const nextOptimisticTaskListByTaskId = baseTaskMeta
-              ? {
-                  ...current.optimisticTaskListByTaskId,
-                  [taskId]: {
-                    ...baseTaskMeta,
-                    unreadAt: undefined,
-                  },
-                }
-              : current.optimisticTaskListByTaskId;
-
-            return {
-              ...current,
-              optimisticTaskListByTaskId: nextOptimisticTaskListByTaskId,
-              taskUnreadByTaskId: restTaskUnreadByTaskId,
-            };
-          },
           workspaceIdentity,
         ),
       );

@@ -1,111 +1,58 @@
-import {
-  type CollaborationMode,
-  type PermissionBrokerRequest,
-  type PermissionBrokerResult,
-  type PermissionRuleset,
-  type TraceContext,
-} from "@zcode/contracts";
-
-import type { PermissionDecisionResult, PermissionContext } from "../../permission/service.js";
-import type { ExecutableToolCall, ToolEntry } from "../types.js";
-import { applyMemoryFilePermission, targetsMemoryFile } from "./memory-file-permission.js";
+// Modified by ZCode: 初始输入和 hook 改写共用判权逻辑，Memory 路径只能触发重问，不能放行。
+import type { CollaborationMode, PermissionRuleset } from "@zcode/contracts";
+import { resolveContainedMemoryFilePath } from "../../memory/memory-file-path.js";
+import type { ToolEntry } from "../types.js";
 import {
   resolveRuntimePermissionCapability,
   resolveRuntimePermissionContext,
 } from "./permission-capability.js";
-import { buildDefaultPermissionUpdates } from "./permission-suggestions.js";
 import type { ToolExecutorDeps } from "./types.js";
 
-interface PermissionHookInputRecheckResult {
-  brokerResult?: PermissionBrokerResult;
-  permissionDecision?: PermissionDecisionResult;
-}
-
-export async function recheckPermissionHookModifiedInput(input: {
-  deps: ToolExecutorDeps;
-  entry: ToolEntry;
-  mode: CollaborationMode;
-  modifiedInput: unknown;
-  projectRules: PermissionRuleset | null;
-  requestId: string;
-  signal?: AbortSignal;
-  toolCall: ExecutableToolCall;
-  traceContext: TraceContext;
-}): Promise<PermissionHookInputRecheckResult> {
-  const runtimePermissionContext = resolveRuntimePermissionContext(input.deps);
-  const permissionContext: PermissionContext = {
-    input: input.modifiedInput,
-    mode: input.mode,
-    prePlanMode: input.deps.sessionModePort?.getPrePlanMode(),
-    planEnabled: input.deps.sessionModePort?.isPlanEnabled?.(),
-    riskLevel: input.entry.metadata.riskLevel,
-    toolName: input.toolCall.name,
-    // 与首次判定同源：hook 改过 input 之后，草稿免确认仍要按同一个工作目录复核。
-    workingDirectory: input.deps.getWorkingDirectory(),
-  };
-  const rulePolicy = input.entry.resolvePermissionRulePolicy?.(
-    input.modifiedInput,
-    runtimePermissionContext,
-  );
-  let decision = input.deps.permissionService.checkPermission(
-    permissionContext,
-    resolveRuntimePermissionCapability(input.entry, input.modifiedInput, runtimePermissionContext),
-    input.projectRules,
+export function checkToolPermission(
+  deps: ToolExecutorDeps,
+  entry: ToolEntry,
+  toolName: string,
+  mode: CollaborationMode,
+  input: unknown,
+  projectRules: PermissionRuleset | null,
+) {
+  const context = resolveRuntimePermissionContext(deps);
+  const rulePolicy = entry.resolvePermissionRulePolicy?.(input, context);
+  const decision = deps.permissionService.checkPermission(
+    {
+      toolName,
+      input,
+      riskLevel: entry.metadata.riskLevel,
+      mode,
+      prePlanMode: deps.sessionModePort?.getPrePlanMode(),
+      planEnabled: deps.sessionModePort?.isPlanEnabled?.(),
+      // 工作流草稿的相对路径与执行器的工作目录一致。
+      workingDirectory: context.workingDirectory,
+    },
+    resolveRuntimePermissionCapability(entry, input, context),
+    projectRules,
     rulePolicy,
   );
-  decision = applyMemoryFilePermission({
-    decision,
-    executionInput: input.modifiedInput,
-    memoryRoot: input.deps.getMemoryRoot?.(),
-    toolName: input.toolCall.name,
-    workingDirectory: input.deps.getWorkingDirectory(),
-    workspaceRoot: input.deps.getWorkspaceRoot(),
-  });
+  return { decision, rulePolicy };
+}
 
-  if (decision.decision === "deny") {
-    return {
-      brokerResult: { decision: "deny", reason: decision.reason },
-      permissionDecision: decision,
-    };
-  }
-  if (
-    decision.decision !== "ask" ||
-    (decision.ruleId !== "rule.project.ask" &&
-      !targetsMemoryFile({
-        executionInput: input.modifiedInput,
-        memoryRoot: input.deps.getMemoryRoot?.(),
-        toolName: input.toolCall.name,
-        workingDirectory: input.deps.getWorkingDirectory(),
-        workspaceRoot: input.deps.getWorkspaceRoot(),
-      }))
-  ) {
-    return {};
-  }
-
-  const suggestedPermissionUpdates =
-    rulePolicy?.suggestedPermissionUpdates ??
-    buildDefaultPermissionUpdates(input.toolCall.name, input.modifiedInput);
-  const brokerResult = await input.deps.permissionBroker.requestPermission(
-    {
-      input: input.modifiedInput,
-      mode: input.mode,
-      reason: decision.reason ?? `Tool ${input.toolCall.name} requires approval`,
-      requestId: input.requestId,
-      requestedAt: new Date(),
-      riskLevel: decision.riskLevel,
-      ruleId: decision.ruleId,
-      sessionId: input.deps.sessionId,
-      sideEffectScope: decision.sideEffectScope,
-      suggestedPermissionUpdates,
-      toolCallId: input.toolCall.id as PermissionBrokerRequest["toolCallId"],
-      toolName: input.toolCall.name,
-      traceId: input.traceContext.traceId,
-      turnId: input.traceContext.turnId ?? input.deps.turnId,
-    },
-    {
-      signal: input.signal,
-      timeoutMs: input.deps.permissionTimeoutMs,
-    },
+// 这里检查整个记忆目录，不能限于后台提取与整理允许写入的 Markdown 子集。
+export function targetsMemoryFile(
+  deps: ToolExecutorDeps,
+  toolName: string,
+  input: unknown,
+): boolean {
+  if (toolName !== "Write" && toolName !== "Edit") return false;
+  const rootDir = deps.getMemoryRoot?.();
+  if (!rootDir || !input || typeof input !== "object" || !("file_path" in input)) return false;
+  const filePath = input.file_path;
+  if (typeof filePath !== "string" || !filePath) return false;
+  return (
+    resolveContainedMemoryFilePath({
+      filePath,
+      rootDir,
+      workingDirectory: deps.getWorkingDirectory(),
+      workspaceRoot: deps.getWorkspaceRoot(),
+    }) !== undefined
   );
-  return { brokerResult, permissionDecision: decision };
 }

@@ -59,6 +59,28 @@ test("不传 scope 时不写该键：旧调用方行为不变", () => {
   assert.equal(zcodeProtocolMcpServerSchema.safeParse(server).success, true);
 });
 
+test("隔离值不决定声明归属；文件中的非法值不下发，协议直接拒绝非法值", () => {
+  for (const transport of [{ command: "node" }, { type: "sse", url: "https://example.test/sse" }]) {
+    const config = { ...transport, scope: "user", source: { kind: "user" } };
+    const dto = convertToZCodeAgentMcpServer(
+      "demo",
+      { ...config, isolation: "session" },
+      "workspace",
+    );
+    const parsed = zcodeProtocolMcpServerSchema.parse(dto);
+    assert.equal(parsed.scope, "workspace");
+    assert.equal(parsed.isolation, "session");
+    const invalid = { ...config, isolation: "global" } as unknown as McpServerConfig;
+    const filtered = convertToZCodeAgentMcpServer("demo", invalid, "workspace");
+    assert.ok(filtered);
+    assert.equal("isolation" in filtered, false);
+    assert.equal(
+      zcodeProtocolMcpServerSchema.safeParse({ ...filtered, isolation: "global" }).success,
+      false,
+    );
+  }
+});
+
 test("cwd 非字符串时不下发（避免把非法值塞进 strict schema）", () => {
   const server = convertToZCodeAgentMcpServer(
     "demo",

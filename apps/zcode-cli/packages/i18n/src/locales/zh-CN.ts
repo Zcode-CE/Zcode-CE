@@ -3,6 +3,28 @@ import type { ZCodeCopy } from "../types.js";
 export const zhCN: ZCodeCopy = {
   locale: "zh-CN",
   cli: {
+    credentials: {
+      status: {
+        absent: "凭据文件不存在。",
+        healthy: "凭据均可读取。",
+        corrupt: "无法解析文件。恢复将清空当前凭据并重建空库。",
+        damaged: "部分凭据无法读取。请先尝试找回原密钥或恢复备份。",
+        "missing-key": "密钥缺失。请先尝试找回原密钥；重置不能解密丢失的数据。",
+      },
+      counts: (entries, unreadable, accounts) =>
+        `共 ${entries} 项，无法读取 ${unreadable} 项，账号连接相关 ${accounts} 项。`,
+      recover: "将先备份再移除无法读取的条目。受影响的连接需要重新登录或配置。",
+      clearAccounts: "将移除全部账号连接身份与 API 密钥，包括可用的连接。保留 OAuth 登录。",
+      prompt: (challenge) =>
+        `请退出共用此目录的所有 ZCode 应用和服务。输入 ${challenge} 继续，直接回车取消：`,
+      terminal: "需要交互式终端，未做更改。",
+      cancelled: "已取消，未做更改。",
+      unchanged: "无需更改。",
+      saved: (path) => `已保存。请妥善保管备份：${path}`,
+      blocked: "无法验证凭据。请检查文件权限、系统凭据库、原密钥和文件格式后重试。",
+      changed: "凭据已变化，请重新运行 zcode credentials inspect。",
+      failed: "维护失败。请检查剩余空间、文件权限和备份目录，再运行 zcode credentials inspect。",
+    },
     errors: {
       localeUnsupported: (value) =>
         `不支持的 --locale 值：${value}。支持的语言：en-US、zh-CN、auto。`,
@@ -17,6 +39,7 @@ export const zhCN: ZCodeCopy = {
 命令:
   app-server 运行 ZCode Protocol stdio app server
   commands   列出自定义 slash commands（\`commands list\`）
+  credentials inspect|recover|clear-accounts  离线检查或修复本机凭据
   doctor     检查运行时和打包假设
   login [zai|bigmodel]  通过浏览器授权登录
   logout     删除共享的 Z.AI 登录凭据

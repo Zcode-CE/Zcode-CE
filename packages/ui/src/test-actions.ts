@@ -24,7 +24,7 @@ export interface TestActions extends TaskListE2EActions {
   getLocale: () => "zh-CN" | "en-US";
   /** 设置当前语言，仅供跨语言展示 E2E */
   setLocale: (locale: "zh-CN" | "en-US") => void;
-  /** 注入聊天展示用的 mock 消息 */
+  /** 记录测试消息的数量，不替换会话投影或渲染正文。 */
   setChatMessages: (messages: ChatMessage[]) => void;
   /** 获取当前 mock 消息数量 */
   getChatMessageCount: () => number;

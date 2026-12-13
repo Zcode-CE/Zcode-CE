@@ -1,6 +1,7 @@
 /* eslint-disable max-lines -- subagent runtime wiring 集中衔接 child runtime、tool pool、权限、MCP 与 activity watchdog，拆分需单独迁移。 */
 import { RESPOND_TO_COORDINATOR_TOOL_NAME } from "@zcode/contracts";
-import type { SubagentRunOptions } from "@zcode/contracts";
+import type { SubagentRunOptions, WorkspaceId } from "@zcode/contracts";
+import { sessionProject } from "../helpers/session-ownership.js";
 import { resolveExecutionState } from "@zcode/shared";
 import {
   defaultScheduler,
@@ -252,6 +253,11 @@ export function createDefaultSubagentPort(
           modelSelection: cloneModelSelection(childSelection),
           modelContextBudgetStrategy: this.config.modelContextBudgetStrategy,
           workingDirectory: request.workingDirectory,
+          ownerProjectPath: sessionProject(this),
+          workspaceIdentity:
+            this.config.workspaceIdentity ??
+            (this.config.memory?.workspaceIdentity?.trim() as WorkspaceId | undefined),
+          verifySessionDirectory: this.config.verifySessionDirectory,
           // 执行模型只由 child Active Model 投影进 Context；envInfo 不保存第二份模型事实。
           envInfo: childRuntimeEnvInfo,
           // Explore 子运行时之前没有继承主会话的流式配置，Protocol 桌面端虽已默认

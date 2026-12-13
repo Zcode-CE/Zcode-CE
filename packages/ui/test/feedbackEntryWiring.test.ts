@@ -220,6 +220,33 @@ test("凭据绝不进入设置页预览 —— 手输描述与诊断列表同样
   }
 });
 
+test("错误摘要中的身份和用户目录不会进入外部链接，普通网址和错误码仍可读", () => {
+  const errorSummary = [
+    "EACCES deviceMid=fixture-mid-92 username=fixture-name-92",
+    String.raw`open C:\Users\Fixture Person\private-folder\log`,
+    "contact fixture-mail-92@example.invalid /home/fixture-home-92/project",
+    JSON.stringify({ user_id: 912345678, hostname: "fixture-host-92", status: 403 }),
+    "https://docs.example.invalid/home/help",
+  ].join("\n");
+  for (const pref of [
+    preference(),
+    preference({ channel: "custom", customUrlTemplate: "https://issues.example.invalid/new" }),
+  ]) {
+    const link = buildUrl(pref, { errorSummary });
+    assert.ok(link);
+    const params = new URL(link).searchParams;
+    for (const key of ["title", "body"]) {
+      const field = params.get(key);
+      assert.ok(field);
+      assert.ok(field.includes("EACCES"));
+      assert.doesNotMatch(field, /fixture|private-folder|912345678|Person/i);
+    }
+    const body = params.get("body")!;
+    assert.match(body, /403/);
+    assert.ok(body.includes("https://docs.example.invalid/home/help"));
+  }
+});
+
 test("脱敏是幂等的：已脱敏文本再脱敏一次内容不变", () => {
   // 入口侧部分 draft 构造器（errorFeedbackDraft / taskFeedbackDraft）已经脱敏过一次，
   // 编排层收口后会再脱敏一次。若脱敏不幂等，就会出现双重转义或 [REDACTED] 套娃。

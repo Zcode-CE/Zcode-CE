@@ -6,15 +6,13 @@ import { ensureWebServiceDir } from "./state.js";
 /**
  * 令牌文件的所有者（契约 §2/§6）。
  *
- * **这是唯一被服务端接受的传递方式**：`ZCODE_SERVER_AUTH_TOKENS_FILE` 指向本文件
- * （`packages/server/src/entry-http.ts:68`）；明文 env `ZCODE_SERVER_AUTH_TOKEN` **禁用** ——
- * 它会出现在 `/proc/<pid>/environ`，同机任何用户都能读。
+ * 桌面通过 `ZCODE_SERVER_AUTH_TOKENS_FILE` 指向本文件，不把生成的令牌写入环境变量。
+ * 若另行设置了 `ZCODE_SERVER_AUTH_TOKEN`，HTTP 入口也会接受它，文件轮换不影响该来源。
  *
  * 文件格式由 `packages/server/src/authToken.ts` 定义：每行 `<token>` 或 `<token> <标签>`，
  * `#` 开头与空行忽略。这里写的是**裸令牌一行**（标签留空：标签会进服务端日志，我们没有需要标的设备）。
  *
- * 权限 0600、目录 0700；文件**跨重启复用**（契约 §3 规则 4，轮换在本切片延后）。
- * `ensure` 只在文件不存在时生成 —— 覆盖会让已扫码连接的设备立刻失效。
+ * 权限 0600、目录 0700；跨重启复用。启动时确保有令牌，面板只读取，轮换由 HTTP 服务执行。
  */
 
 export const WEB_SERVICE_TOKEN_BYTES = 32;

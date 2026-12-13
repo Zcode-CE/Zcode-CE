@@ -5,6 +5,7 @@ import {
   SKILL_FILE_NAME,
   shouldWalkSkillDirectoryEntry,
 } from "@zcode/shared";
+import { resolveSkillPath } from "@zcode/shared/skill-path-policy";
 
 // 扫描策略来自 @zcode/shared，供桌面端（本包）与 agent 端（@zcode/adapters）共享，
 // 避免两端对“该进入哪些目录”产生分歧。这里转出，保持既有导入路径不变。
@@ -16,6 +17,9 @@ export {
 } from "@zcode/shared";
 
 interface WalkSkillMarkdownOptions {
+  boundary?: string;
+  /** 设置与 CLI 只展示根自身和直接子项；同步与插件仍沿用原有的递归遍历。 */
+  directOnly?: boolean;
   /** readdir / stat 失败时回调；不传则静默跳过该目录，调用方按需收集诊断。 */
   onError?: (path: string, error: unknown) => void;
 }
@@ -46,12 +50,14 @@ export async function* walkSkillMarkdownPaths(
 
     let entries;
     try {
-      entries = await readdir(dir, { withFileTypes: true });
+      const scanPath = options.boundary ? await resolveSkillPath(dir, options.boundary) : dir;
+      entries = await readdir(scanPath, { withFileTypes: true });
     } catch (error) {
       options.onError?.(dir, error);
       continue;
     }
 
+    const atLimit = depth >= (options.directOnly ? 1 : MAX_SKILL_SCAN_DEPTH);
     let hasSkillFile = false;
     const childDirectories: string[] = [];
     const childSymlinks: string[] = [];
@@ -61,7 +67,7 @@ export async function* walkSkillMarkdownPaths(
         hasSkillFile = true;
         continue;
       }
-      if (!shouldWalkSkillDirectoryEntry(entry.name)) {
+      if (atLimit || !shouldWalkSkillDirectoryEntry(entry.name)) {
         continue;
       }
       const entryPath = join(dir, entry.name);
@@ -76,7 +82,7 @@ export async function* walkSkillMarkdownPaths(
       yield join(dir, SKILL_FILE_NAME);
     }
 
-    if (depth >= MAX_SKILL_SCAN_DEPTH) {
+    if (atLimit) {
       continue;
     }
 

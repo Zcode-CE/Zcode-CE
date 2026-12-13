@@ -34,8 +34,8 @@ import {
 import { shouldRefetchTaskListMembershipForWorkspaceEvent } from "@/lib/taskListRefreshPolicy.js";
 import { syncTaskUnreadFromStatusWorkspaceEvent } from "@/lib/taskStatusUnreadSync.js";
 import type { ZCodeTaskMeta } from "@zcode/shared";
-import { fetchTaskListMembershipSetsForEndpointsCached } from "@/lib/taskListMembershipSets.js";
-import { buildTaskListResult } from "@/v4/buildTaskListResultFromSessions.js";
+import { fetchWorkspaceTaskRows } from "@/lib/taskListMembershipSets.js";
+import { buildWorkspaceTaskGroups } from "@/v4/buildTaskListResultFromSessions.js";
 import {
   bumpTaskListMembershipVersionForWorkspaceEvent,
   useTaskListMembershipVersion,
@@ -65,15 +65,6 @@ interface WorkspaceTaskListEndpointShard {
   configs: WorkspaceTaskListQueryConfig[];
 }
 
-interface WorkspaceTaskListGroupResult {
-  workspacePath: string;
-  workspaceIdentity?: string;
-  items: ZCodeTaskMeta[];
-  total: number;
-  hasMore: boolean;
-  unreadTaskKeys: string[];
-}
-
 interface WorkspaceTaskListRefreshFlight {
   requestId: number;
   signature: string;
@@ -94,68 +85,6 @@ function updateBlockingLoadingState(
     return current;
   }
   return Object.fromEntries(uniqueKeys.map((workspaceKey) => [workspaceKey, true]));
-}
-
-// workspace 分组结果以 tasks-index task rows 为持久行，sessions-index 只补 activity/detail。
-// remote shard 使用自己的 endpoint task service，返回与旧协议同形的 group map。
-async function buildWorkspaceGroupsFromSessions(params: {
-  service: IServiceAccessor["zcodeTaskService"];
-  scopes: Array<{ workspacePath: string; workspaceIdentity?: string }>;
-  sessions: ZCodeTaskMeta[];
-  sortBy: "created" | "updated";
-  /** 差量更新：membership 只随 membershipVersion 变化，按版本缓存避免每次内容帧都重拉。 */
-  membershipCacheKey: string;
-}): Promise<Map<string, WorkspaceTaskListGroupResult>> {
-  const {
-    taskIndexItems,
-    pinnedIds,
-    archivedIds,
-    deletedIds,
-    unreadAtByTaskId,
-    terminalStatusByTaskId,
-    titleOverrideByTaskId,
-    cronAutomationIdByTaskId,
-  } = await fetchTaskListMembershipSetsForEndpointsCached({
-    cacheKey: params.membershipCacheKey,
-    endpoints: [{ service: params.service, scopes: params.scopes }],
-  });
-  const map = new Map<string, WorkspaceTaskListGroupResult>();
-  for (const scope of params.scopes) {
-    const scopeKey = buildTaskWorkspaceKey(scope.workspacePath, scope.workspaceIdentity);
-    const scopeSessions = params.sessions.filter(
-      (task) => buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity) === scopeKey,
-    );
-    const scopeTaskIndexItems = taskIndexItems.filter(
-      (task) => buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity) === scopeKey,
-    );
-    // "workspace" 视图规则 = !pinned && !archived，与 "timeline" 同（matchesTaskMembership）。
-    const result = buildTaskListResult({
-      taskIndexItems: scopeTaskIndexItems,
-      sessions: scopeSessions,
-      kind: "timeline",
-      pinnedIds,
-      archivedIds,
-      deletedIds,
-      unreadAtByTaskId,
-      terminalStatusByTaskId,
-      titleOverrideByTaskId,
-      cronAutomationIdByTaskId,
-      sortBy: params.sortBy,
-    });
-    map.set(scopeKey, {
-      workspacePath: scope.workspacePath,
-      ...(scope.workspaceIdentity ? { workspaceIdentity: scope.workspaceIdentity } : {}),
-      items: result.items,
-      total: result.total,
-      hasMore: false,
-      // workspace task 会先分页再进入 query cache；若只检查可见 items，
-      // 收起行会漏掉分页窗口之外的未读。这里在完整 regular-task 结果上先固化成员 key。
-      unreadTaskKeys: result.items
-        .filter((task) => typeof task.unreadAt === "number")
-        .map((task) => buildTaskEntityKey(task)),
-    });
-  }
-  return map;
 }
 
 /**
@@ -528,33 +457,34 @@ export function useWorkspaceTaskLists(params: {
 
             // 本机和 remote shard 都以各自 endpoint 的 tasks-index 行为集合，
             // 再用同 endpoint/workspace 的 sessions-index activity/detail enrich。
-            const groupByWorkspaceKey = await buildWorkspaceGroupsFromSessions({
+            const rows = await fetchWorkspaceTaskRows({
               service: shard.services.zcodeTaskService,
               scopes: shardConfigs.map((config) => config.scope),
-              sessions: sessionsForRequest,
-              sortBy: params.sortBy,
-              membershipCacheKey: `${membershipVersion}::workspace::${shard.shardKey}::${shardConfigs
-                .map((config) => `${config.workspaceKey}@${taskListVersionSignature}`)
-                .join("|")}`,
+              cacheKey: JSON.stringify([
+                membershipVersion,
+                shard.shardKey,
+                taskListVersionSignature,
+                shardConfigs.map((config) => config.workspaceKey),
+              ]),
             });
-
+            const groups = buildWorkspaceTaskGroups(rows, sessionsForRequest, params.sortBy);
             return shardConfigs.map((config) => {
-              const group = groupByWorkspaceKey.get(config.workspaceKey) ?? {
-                workspacePath: config.scope.workspacePath,
-                workspaceIdentity: config.scope.workspaceIdentity,
-                items: [],
-                total: 0,
-                hasMore: false,
-                unreadTaskKeys: [],
-              };
-              const visibleItems = group.items.slice(0, config.visibleLimit);
+              const items = groups.get(config.workspaceKey) ?? [];
+              const visibleItems =
+                items.length > config.visibleLimit ? items.slice(0, config.visibleLimit) : items;
+              // 收起分组仍要计入分页窗口以外的未读。
+              const unreadTaskKeys: string[] = [];
+              for (const task of items) {
+                if (typeof task.unreadAt === "number")
+                  unreadTaskKeys.push(buildTaskEntityKey(task));
+              }
               return {
                 queryKey: config.queryKey,
                 descriptor: config.descriptor,
                 items: visibleItems,
-                total: group.total,
-                hasMore: group.total > visibleItems.length,
-                unreadTaskKeys: group.unreadTaskKeys,
+                total: items.length,
+                hasMore: items.length > visibleItems.length,
+                unreadTaskKeys,
                 expectedInvalidationVersion: expectedInvalidationVersionByQueryKey.get(
                   config.queryKey,
                 ),

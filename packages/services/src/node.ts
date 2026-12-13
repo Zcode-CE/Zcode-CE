@@ -13,6 +13,7 @@ import {
   buildLocalMediaPreviewUrl,
   isProviderProvisioningAccountCredentialKey,
   resolveWorkspaceAdditionalDirectories as resolveWorkspaceAdditionalDirectoriesSetting,
+  WORKSPACE_REGISTRY_CHANGED_BROADCAST_CHANNEL,
   type ProviderProvisioningTrigger,
 } from "@zcode/shared";
 
@@ -74,10 +75,12 @@ export {
   getFeedbackAttachmentDir,
   getFeedbackLogArchiveDir,
   getGitCheckpointIndexRootDir,
-  copyDataDirectory,
   validateDataBaseDirTarget,
-  ZCODE_WINDOWS_APP_INSTALL_DIR_ENV,
 } from "./paths.js";
+export {
+  prepareDataDirectoryMaintenance,
+  type DataDirectoryAction,
+} from "./setting/dataDirectoryMaintenance.js";
 export { createGitService } from "./git/gitService.js";
 export { GitCommitMessageGenerator } from "./git/gitCommitMessageGenerator.js";
 export { createGitCheckpointService } from "./git/gitCheckpointService.js";
@@ -87,6 +90,7 @@ export { createTerminalService } from "./terminal/terminalService.js";
 export {
   createSettingService,
   createSettingServiceWithMigrations,
+  getSettingsFile,
 } from "./setting/settingService.js";
 export { createCredentialService } from "./credential/credentialService.js";
 export { createBroadcastService } from "./broadcast/broadcastService.js";
@@ -563,7 +567,6 @@ import {
   zcodeAccountAccessSchema,
   zcodeProviderAccountAccessSchema,
   ZCODE_VERSION,
-  ZCODE_ENV,
   buildRuntimeZCodeApiUrl,
 } from "@zcode/shared";
 
@@ -1520,49 +1523,16 @@ export function createLocalServices(options: {
     resolveZCodeEndpointOrigin: resolveCurrentZCodeEndpointOrigin,
   });
   const systemService = createSystemService();
-  // onboarding 完成记录：userId 由登录态补全（apikey/未登录为 null）。
-  //
-  // hasExistingLocalTask 用 ref 延迟求值：taskIndexRepo 在下方才创建（它持有
-  // tasks-index.sqlite 的连接句柄，必须在 sqliteReposToClose 里统一登记关闭，
-  // 不能为了这里提前 new 一个未登记的句柄——Windows 上会撞 EBUSY）。
-  // 与上面 zcodeJwtLogoutHandlerRef 是同一个套路：装配期只注册闭包，运行时才解引用。
-  const hasExistingLocalTaskRef: { current: (() => Promise<boolean>) | null } = { current: null };
-  const onboardingRecordService = createOnboardingRecordService({
-    loadUserId: async () => (await oauthCredentialRepo.loadActiveUserProfile())?.id ?? null,
-    // 不传 workspacePath 即全量查询，与官方 hasExistingLocalTask 同义（「本机已有任务」）。
-    hasExistingLocalTask: async () => (await hasExistingLocalTaskRef.current?.()) ?? false,
-  });
-  let handleOAuthProviderLogout: ReturnType<typeof createOAuthProviderLogoutHandler> | null = null;
-  // 独立日志域：损坏 OAuth 会话清理后派生 provider 刷新失败的可观测入口（A2 容错）。
-  const oauthCredentialRecoveryLogger = createServiceLogger("oauth-credential-recovery");
-  const oauthCredentialRepo = new OAuthCredentialRepo(credentialService, {
-    onCorruptOAuthSessionCleared: async (providers) => {
-      // telemetry 之外的后台路径可能先读到损坏 OAuth 凭据。
-      // 这类恢复也必须等价于 logout，复用同一 handler 清理派生模型 provider key。
-      await Promise.all(
-        providers.map((provider) => handleOAuthProviderLogout?.(provider) ?? Promise.resolve()),
-      ).catch((error) => {
-        // Modified by ZCode: 容错对齐上游 3.15.3（闭源修复 A2）。原写法在任一派生 provider
-        // 刷新失败时整体 reject；回调本身又挂在清理流程上，会把「清理损坏 OAuth 会话」一起拽失败，
-        // 用户面表现为连接套餐失败、必须重新登录。现把派生刷新的失败收敛到独立日志域，
-        // 清理照常完成；repo 层的 try/catch 兜底仍在（两层语义不同：repo 层保证清理不被阻断，
-        // 回调层留下可定位的失败日志）。不加重试：派生凭据随下次账号同步自然重建。
-        oauthCredentialRecoveryLogger.warn(
-          "refresh derived providers after corrupt OAuth cleanup failed",
-          { error },
-        );
-      });
-    },
-  });
+  const oauthCredentialRepo = new OAuthCredentialRepo(credentialService);
   const accountProviderApiKeyRemoteClient = new AccountProviderApiClient(apiClient);
   const accountProviderApiKeyResolver = new AccountProviderApiKeyResolver(
     accountProviderApiKeyRemoteClient.fetchRemoteData.bind(accountProviderApiKeyRemoteClient),
   );
   const accountProviderCredentialService = createAccountProviderCredentialService({
     credentialStore: accountProviderCredentialStore,
-    async loadOAuthAccessToken(family) {
+    loadOAuthAccessToken(family) {
       const oauthProviderId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
-      return (await oauthCredentialRepo.loadTokenSet(oauthProviderId))?.accessToken ?? null;
+      return oauthCredentialRepo.loadAccessToken(oauthProviderId);
     },
     resolveProviderApiKey: (family, accessToken) =>
       accountProviderApiKeyResolver.resolveProviderApiKey(
@@ -1743,7 +1713,7 @@ export function createLocalServices(options: {
       accountProviderConfigSource.dispose();
     },
   });
-  handleOAuthProviderLogout = createOAuthProviderLogoutHandler({
+  const handleOAuthProviderLogout = createOAuthProviderLogoutHandler({
     accountProviderCredentialStore,
     refreshAccountProviders: (reason: string) => accountProviderConfigSource.refresh(reason),
   });
@@ -1811,11 +1781,6 @@ export function createLocalServices(options: {
   const subagentsService = createSubagentsService({
     isDesktopRuntime: true,
   });
-  const commandsService = createCommandsService({ isDesktopRuntime: true });
-  const hooksService = createHooksService({
-    grantWorkspaceHookTrust: (params) => zcodeAgentService.grantWorkspaceHookTrust(params),
-  });
-  const memoryService = createMemoryService();
   // 只要当前进程已经装配 Provider Runtime，就由该 Environment 自己的 Selection View
   // 决定执行就绪状态。Desktop-attached remote 也读取远端自己的 Config/Account Facts。
   const modelSelectionReadinessSource = providerRuntime.modelSelection;
@@ -2426,14 +2391,12 @@ export function createLocalServices(options: {
   // Helper health probe 短暂超时不应在 Computer Use turn 中途回收 Agent。resolver 会把 restart
   // 推迟到下一个 request/turn 边界；若 broker 确实已失效，当前 turn 会自然失败并由下一次请求恢复。
   hasActiveTurnRef = () => zcodeAgentService.hasActiveCuaOperationTurn();
-  // desktop-continuous UI 直接订阅 zcodeSessionService，绕开 ZCode task adapter 的
-  // mapServiceEvent 路径，导致 task_complete 永远不会写回 sqlite，侧边栏 spinner 不停。
-  // 在 services 层装配一个共享的 taskIndexRepo + syncer，session 任意入口都会唤醒
-  // shadow 订阅，把 runtime 终态收敛进 sqlite。
+  // 会话服务与任务适配器共享索引；每个工作区只建立一组 v4 摄入订阅。
   const taskIndexRepo = new TaskIndexRepo();
-  // 接线 onboarding 的「老用户」判定（上面 hasExistingLocalTaskRef 的落点）。
-  // 用 listTaskMetas 而非 countTasks：不传 workspacePath 即全量，与官方 hasExistingLocalTask 同义。
-  hasExistingLocalTaskRef.current = async () => (await taskIndexRepo.listTaskMetas({})).length > 0;
+  const onboardingRecordService = createOnboardingRecordService({
+    loadUserId: async () => (await oauthCredentialRepo.loadActiveUserProfile())?.id ?? null,
+    hasExistingLocalTask: () => taskIndexRepo.hasExistingTask(),
+  });
   const zcodeTaskIndexSyncer = createZCodeTaskIndexSyncer({
     agentService: zcodeAgentService,
     taskIndexRepo,
@@ -2662,9 +2625,14 @@ export function createLocalServices(options: {
             read: () => settingService.get(),
             update: (patch) => settingService.update(patch),
           }),
+          registryChanged() {
+            void broadcastService
+              .send({ channel: WORKSPACE_REGISTRY_CHANGED_BROADCAST_CHANNEL, payload: {} })
+              .catch((error) => maintenanceLogger.warn("工作区列表刷新通知失败", { error }));
+          },
           audit: {
             record: async (entry) => {
-              // 本地审计：只进服务日志，不上报（spec §5）。
+              // 本地审计：只进服务日志，不上报。
               maintenanceLogger.info("workspace maintenance", entry);
             },
           },
@@ -2678,6 +2646,7 @@ export function createLocalServices(options: {
       // 已登记该句柄，这里不新开 sqlite 连接，也不新增第二个写者。
       createWorkspaceRegistryService({
         listEntries: () => taskIndexRepo.listWorkspaceRegistryEntries(),
+        readHiddenKeys: async () => (await settingService.get()).hiddenWorkspaceKeys,
       }),
     )
     .register(

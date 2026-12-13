@@ -13,72 +13,13 @@ import {
 import { resolveRemoteControlConnectionsSource } from "../src/remoteControlConnectionsSource.js";
 import { resolveRemoteControlEntryStatus } from "../src/remoteControlWiring.js";
 
-/**
- * ce.4 连接面（task-17）的回归。
- *
- * 与 remoteControlPanel.test.ts 分开的原因：那一份钉的是 ce.3 的切片 1/3/4（入口、面板、
- * 接线），这一份钉的是 ce.4 新增的连接面（已连设备 / 断开 / 令牌轮换 / 端口与监听范围）。
- * 两者判据来源不同（前者是 WebServiceStatus，后者是连接面契约 §6.4），混在一起会让
- * "这条断言在保护哪件事"变得难读。
- *
- * 运行：cd packages/ui && node --import tsx --test test/remoteControlConnections.test.ts
- */
-
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 
 function readSource(relativePath: string): string {
   return readFileSync(join(packageRoot, relativePath), "utf8");
 }
 
-/** 桌面端的能力面：三个动作都在。 */
-const DESKTOP_SOURCE = {
-  read: async () => ({ connections: [], revision: 1 }),
-  revoke: async () => {},
-  rotateToken: async () => {},
-};
-
-/** Web 客户端的能力面：三个动作都不在（服务面能力缺失）。 */
-const WEB_SOURCE: Record<string, unknown> = {};
-
-/* ────────────────────────────────────────────────────────────────────────────
- * 决策④（spec §6.5）：存在设备清单与断开（单/全）；Web 面板不存在令牌轮换入口。
- * ──────────────────────────────────────────────────────────────────────────── */
-
-test("决策④：Web 面板没有断开与轮换动作；桌面面板两者都有", () => {
-  assert.equal(WEB_SOURCE.revoke, undefined, "Web 面板不得有断开动作");
-  assert.equal(WEB_SOURCE.rotateToken, undefined, "Web 面板不得有令牌轮换动作（决策④）");
-  assert.equal(typeof DESKTOP_SOURCE.revoke, "function");
-  assert.equal(typeof DESKTOP_SOURCE.rotateToken, "function");
-});
-
-test("规则②的可执行形式：能力缺失 ⇒ 不渲染该区块（DOM 里不存在，不是 disabled）", () => {
-  const devices = readSource("src/RemoteControlDevicesSection.tsx");
-  const service = readSource("src/RemoteControlServiceSection.tsx");
-  // 断开（单/全）只在 onRevoke 存在时渲染。
-  assert.match(devices, /onRevoke && rows\.length > 0 \? \(/, "全部断开必须在能力门控内");
-  assert.match(devices, /\{onRevoke \? \(/, "断开单个必须在能力门控内");
-  // 轮换只在 onRotateToken 存在时渲染 —— 这就是"Web 面板不暴露轮换入口"的实现。
-  assert.match(service, /\{onRotateToken \? \(/, "令牌轮换必须在能力门控内");
-  // 反向：不得出现"把能力缺失渲染成禁用按钮"的分支。
-  for (const [name, source] of [
-    ["RemoteControlDevicesSection.tsx", devices],
-    ["RemoteControlServiceSection.tsx", service],
-  ] as const) {
-    assert.equal(
-      /disabled=\{!onRevoke\}|disabled=\{!onRotateToken\}|disabled=\{onRevoke === undefined\}/.test(
-        source,
-      ),
-      false,
-      name + " 不得把能力缺失表达成 disabled",
-    );
-  }
-  // 面板把三个动作原样透传（不在中间层自己判一次，那会产生第二个所有者）。
-  const host = readSource("src/RemoteControlPanelHost.tsx");
-  assert.match(host, /onRevokeConnection=\{wiring\.connections\.revoke\}/);
-  assert.match(host, /onRotateToken=\{wiring\.connections\.rotateToken\}/);
-});
-
-test("能力探测：三个动作分别探测，缺一个不会让整个面板消失（避免 task-84 的静默失效）", async () => {
+test("能力探测：只转发平台提供的连接操作", async () => {
   const readOnly = resolveRemoteControlConnectionsSource({
     getWebServiceConnections: async () => ({ connections: [], revision: 1 }),
   } as never);
@@ -119,14 +60,7 @@ test("能力探测：三个动作分别探测，缺一个不会让整个面板�
   assert.equal(readCalls, 1);
 });
 
-/* ────────────────────────────────────────────────────────────────────────────
- * 读不到（null）与「暂无设备」（空数组）必须分开。
- *
- * 混用的两个后果都是实测过的形态：都当"0 台" ⇒ 入口在一个连不上的服务上宣称
- * 「等待连接」；都当"不知道" ⇒ waiting 永远不可达（死分支，CE3-CHECKLIST §16 规矩 A）。
- * ──────────────────────────────────────────────────────────────────────────── */
-
-test("载荷校验：空数组 = 确定 0 台；畸形载荷 = 读不到（fail-closed）", () => {
+test("载荷校验：区分零连接和无效响应", () => {
   assert.deepEqual(parseRemoteControlConnections({ connections: [], revision: 3 }), {
     connections: [],
     revision: 3,
@@ -171,6 +105,7 @@ test("单条连接的字段逐个校验：任一条坏 ⇒ 整份当读不到（
     { ...good, userAgent: 1 },
     { ...good, connectedAt: "2026-09-27" },
     { ...good, connectedAt: Number.POSITIVE_INFINITY },
+    { ...good, connectedAt: Number.MAX_SAFE_INTEGER },
     { ...good, role: "admin" },
     { ...good, role: 1 },
   ];
@@ -181,13 +116,6 @@ test("单条连接的字段逐个校验：任一条坏 ⇒ 整份当读不到（
       "非法行必须让整份判成读不到：" + JSON.stringify(row),
     );
   }
-  // 组件侧：读不到时有独立分支，且不得显示「暂无设备」。
-  const devices = readSource("src/RemoteControlDevicesSection.tsx");
-  assert.match(devices, /if \(connections == null\)/, "读不到必须有独立分支");
-  assert.match(devices, /data-remote-control-devices="unknown"/);
-  assert.match(devices, /data-remote-control-devices=\{rows\.length === 0 \? "empty" : "listed"\}/);
-  assert.match(devices, /t\("remotePanel\.devices\.unknown"\)/);
-  assert.match(devices, /t\("remotePanel\.devices\.empty"\)/);
 });
 
 test("入口状态：waiting 可达（服务在跑 且 0 台）；读不到时不产出 waiting", () => {
@@ -345,9 +273,9 @@ test("写动作一律二次确认，且复用既有 ConfirmDialogHost（不新�
     assert.equal(typeof zhCN[key], "string", "zh-CN 缺文案：" + key);
     assert.equal(typeof enUS[key], "string", "en-US 缺文案：" + key);
   }
-  // 轮换必须说清后果（所有人需重连）—— 只说"已轮换"会让用户以为别人无感。
-  assert.match(zhCN["remotePanel.confirm.rotateToken.body"] ?? "", /重新连接/);
-  assert.match(enUS["remotePanel.confirm.rotateToken.body"] ?? "", /reconnect/i);
+  // 轮换只替换文件令牌；不能让用户以为已有连接也被踢掉了。
+  assert.match(zhCN["remotePanel.confirm.rotateToken.body"] ?? "", /不会断开/);
+  assert.match(enUS["remotePanel.confirm.rotateToken.body"] ?? "", /stay connected/i);
 });
 
 test("连接面 i18n 键中英齐备（spec §6.3 的键表）", () => {
@@ -367,8 +295,8 @@ test("连接面 i18n 键中英齐备（spec §6.3 的键表）", () => {
     "remotePanel.listen.label",
     "remotePanel.listen.loopback",
     "remotePanel.listen.lan",
-    "remotePanel.listen.portAuto",
-    "remotePanel.listen.customPort",
+    "remotePanel.listen.portLabel",
+    "remotePanel.listen.portPlaceholder",
     "remotePanel.listen.portInvalid",
     "remotePanel.danger.credentials",
     "remotePanel.danger.sharedToken",

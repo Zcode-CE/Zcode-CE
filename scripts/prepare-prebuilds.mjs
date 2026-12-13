@@ -24,6 +24,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { resolveRemoteNativeSearchPrebuiltPlan } from "./remote-native-search-tools-config.mjs";
+import { documentPluginAssets } from "../apps/zcode-cli/packages/bootstrap/src/app/document-plugin-assets.ts";
 import { prepareNativeSearchTools } from "./prepare-native-search-tools.mjs";
 import { stageNodeNotices, stageThirdPartyNotices } from "./third-party-notices.mjs";
 import {
@@ -92,19 +93,6 @@ const browserUseRequiredRuntimePaths = [
   "skills/control-browser/SKILL.md",
   "skills/web-gui-tester/SKILL.md",
 ];
-// Office 三个插件：纯资源包，没有构建产物，所以 requiresRuntime 为 false，
-// 且**不设** runtimeBuildScript —— 设了会让 buildRemoteOfficialPluginRuntimes() 去跑
-// 一个不存在的构建脚本。它们此前完全没进这份清单，远端 shared-host 预构建产出的
-// glm 组件里因此没有 office 插件，远端用户同样拿不到 Office 能力。
-// 权威归属见 bootstrap/official-plugin-definitions.ts。
-const remoteOfficePluginPackages = [
-  { name: "documents", skill: "docx" },
-  { name: "presentations", skill: "pptx" },
-  { name: "spreadsheets", skill: "xlsx" },
-];
-// 纯内容型官方插件（commands/skills，无 MCP、无编译产物）：与桌面 staging 清单
-// （packages/desktop/scripts/prepare-agent-node-bundle.mjs 的 contentPluginPackages）和
-// bootstrap/official-plugin-definitions.ts 的同名 requiredSeedPaths 三处同源。
 const remoteContentPluginPackages = [
   {
     name: "zcode-guide",
@@ -143,33 +131,6 @@ const remoteContentPluginPackages = [
     ],
   },
 ];
-// pdf 插件：内容（技能/生成器/校验器）+ 单独的 Node 载荷（pdfkit/fontkit 自包含 bundle）。
-// 载荷由 stageRemotePdfNodePayloads() 在 stageRemoteOfficialPlugins() **之后**落盘，
-// 所以这里的 requiredSeedPaths 只钉源码树里就存在的资产；载荷路径钉在
-// remotePdfPluginRequiredPaths（下面那份完整性清单）里，用于拒绝复用缺载荷的旧 release。
-const remotePdfPluginPackages = [
-  {
-    name: "pdf",
-    requiredSeedPaths: ["agents/visual-judge.md", "scripts/pdf-build.mjs", "skills/pdf/SKILL.md"],
-  },
-];
-const remotePdfPluginRequiredPaths = [
-  "packages/pdf-plugin/.zcode-plugin/plugin.json",
-  "packages/pdf-plugin/agents/visual-judge.md",
-  "packages/pdf-plugin/scripts/pdf-build.mjs",
-  "packages/pdf-plugin/scripts/check_pdf.mjs",
-  "packages/pdf-plugin/scripts/pdf-fonts.mjs",
-  "packages/pdf-plugin/skills/pdf/SKILL.md",
-];
-// pdf 的 Node 载荷路径：**不在源码树里**（由 esbuild 现场产出），因此不能参与
-// stageRemoteOfficialPlugins() 的源码侧校验 —— 那一步早于 stageRemotePdfNodePayloads()，
-// 必然报 missing staged remote official plugin seed asset（task-9 真跑抓到的顺序矛盾）。
-// 它们只参与"旧 release 是否可复用"的完整性判据：那时文件已在 release 目录里，
-// 缺载荷的旧 release 会被正确判为不可复用，而不是继续产出"插件在、能力不在"的远端资源。
-const remotePdfNodePayloadPaths = [
-  "packages/pdf-plugin/scripts/pdf-node/pdfkit.cjs",
-  "packages/pdf-plugin/scripts/pdf-node/fontkit.cjs",
-];
 const remoteOfficialPluginPackages = [
   // 44b25ed46c「remove bundled plugins except browser use and cua」删掉了其余
   // 内置插件源码，但漏改这份清单，bootstrap:with-remote 在 staging 第一个 manifest 就抛
@@ -197,22 +158,13 @@ const remoteOfficialPluginPackages = [
     stagedPath: "packages/node-repl-host",
   },
 
-  ...remoteOfficePluginPackages.map(({ name }) => ({
-    packageName: `@zcode/${name}-plugin`,
-    relativePath: `apps/zcode-cli/packages/${name}-plugin`,
-    requiresRuntime: false,
-    stagedPath: `packages/${name}-plugin`,
-  })),
-
-  ...remoteContentPluginPackages.map(({ name, requiredSeedPaths }) => ({
-    packageName: `@zcode/${name}-plugin`,
-    relativePath: `apps/zcode-cli/packages/${name}-plugin`,
-    requiresRuntime: false,
-    requiredSeedPaths,
-    stagedPath: `packages/${name}-plugin`,
-  })),
-
-  ...remotePdfPluginPackages.map(({ name, requiredSeedPaths }) => ({
+  ...[
+    ...remoteContentPluginPackages,
+    ...documentPluginAssets.map(({ name, sourcePaths }) => ({
+      name,
+      requiredSeedPaths: sourcePaths,
+    })),
+  ].map(({ name, requiredSeedPaths }) => ({
     packageName: `@zcode/${name}-plugin`,
     relativePath: `apps/zcode-cli/packages/${name}-plugin`,
     requiresRuntime: false,
@@ -264,8 +216,6 @@ async function stageRemotePdfNodePayloads(glmDir) {
   const bytes = staged.reduce((sum, item) => sum + item.bytes, 0);
   for (const item of staged) {
     // 与桌面链同款存在性护栏；两层校验（构建期 + seed 后）的理由见 office 那处注释。
-    // 这里是**载荷路径的唯一校验点**：源码侧清单（stageRemoteOfficialPlugins）不能校验它们，
-    // 因为此刻文件才刚被写出来（见 remotePdfNodePayloadPaths 的注释）。
     if (!existsSync(item.target)) {
       throw new Error(`[prepare-prebuilds] missing staged pdf node bundle: ${item.target}`);
     }
@@ -323,25 +273,13 @@ function shouldCopyOfficialPluginAsset(sourcePath) {
 const remoteOfficialPluginRequiredPaths = [
   "packages/browser-use-plugin/.zcode-plugin/plugin.json",
   "packages/node-repl-host/.zcode-plugin/plugin.json",
-  // office 插件同样必须出现在可复用组件的完整性清单里：只校验 browser-use/node-repl-host
-  // 的话，一个缺少 office 目录的旧 release 会被判为「可复用」，于是继续产出没有 Office 能力的
-  // 远端资源包 —— 正是本次 V-2 的失效模式。plugin.json 之外再钉住真正的能力资产
-  // （skill 正文与 check_office.py），避免 stage 出只有 manifest 的空壳插件。
-  ...remoteOfficePluginPackages.flatMap(({ name, skill }) => [
-    `packages/${name}-plugin/.zcode-plugin/plugin.json`,
-    `packages/${name}-plugin/skills/${skill}/SKILL.md`,
-    `packages/${name}-plugin/scripts/check_office.py`,
-  ]),
-  // 纯内容型插件同理：只校验 manifest 会把缺正文的空壳目录判为可复用，
-  // 于是继续产出「插件在、能力不在」的远端资源（V-2 同型失效）。
-  ...remoteContentPluginPackages.flatMap(({ name, requiredSeedPaths }) => [
-    `packages/${name}-plugin/.zcode-plugin/plugin.json`,
-    ...requiredSeedPaths.map((relativePath) => `packages/${name}-plugin/${relativePath}`),
-  ]),
-  // pdf：除了内容资产，**必须**把 scripts/pdf-node/*.cjs 也钉住 —— 只有 manifest 与正文的旧
-  // release 会被判为"可复用"，继续产出"插件在、能力不在"的远端资源（V-2 同型失效）。
-  ...remotePdfPluginRequiredPaths,
-  ...remotePdfNodePayloadPaths,
+  // 复用已打包的组件时，除源文件外还要确认生成库存在。
+  ...[...remoteContentPluginPackages, ...documentPluginAssets].flatMap(
+    ({ name, requiredSeedPaths }) => [
+      `packages/${name}-plugin/.zcode-plugin/plugin.json`,
+      ...requiredSeedPaths.map((file) => `packages/${name}-plugin/${file}`),
+    ],
+  ),
   // 内置技能包（不是插件，所以没有 plugin.json 那条）：这两行同时是 glm 组件的文件清单
   // 与「上一个 release 的组件是否可复用」的判据。
   "packages/bundled-skills/README.md",
@@ -673,14 +611,13 @@ function stageRemoteOfficialPlugins(glmDir) {
         filter: shouldCopyOfficialPluginAsset,
       });
     }
-    for (const relativePath of remoteOfficialPluginRequiredPaths) {
-      if (!relativePath.startsWith(`${plugin.stagedPath}/`)) continue;
-      // pdf 的 Node 载荷（scripts/pdf-node/*.cjs）由 stageRemotePdfNodePayloads() 在本函数**之后**
-      // 现场产出，源码树里不存在 —— 在这里校验必然报 missing。它在本步骤之后的载荷 staging 里
-      // 自校验，并且仍留在 remoteOfficialPluginRequiredPaths 里参与"旧 release 可复用"判据
-      //（那条判据跑在已含载荷的 release 目录上，见 remotePdfNodePayloadPaths 的注释）。
-      if (remotePdfNodePayloadPaths.includes(relativePath)) continue;
-      const stagedAssetPath = join(glmDir, ...relativePath.split("/"));
+    // 源文件先校验，生成库由后续各自的 staging 步骤校验。
+    for (const relativePath of [
+      ".zcode-plugin/plugin.json",
+      ...(plugin.requiredRuntimePaths ?? []),
+      ...(plugin.requiredSeedPaths ?? []),
+    ]) {
+      const stagedAssetPath = join(targetRoot, relativePath);
       if (!existsSync(stagedAssetPath)) {
         throw new Error(
           `[prepare-prebuilds] missing staged remote official plugin seed asset: ${stagedAssetPath}`,

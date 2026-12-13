@@ -80,6 +80,7 @@ export function recordGenerateTextDebug(input: {
   isDev: boolean;
   modelIoFullRetentionEnabled: boolean;
   normalizedToolCalls: ModelTextResult["toolCalls"];
+  normalizedToolResults?: ModelTextResult["toolResults"];
   options: AiSdkGenerateTextOptions;
   recordModelIO: boolean;
   request: AiSdkModelTextRequest;
@@ -141,7 +142,7 @@ export function recordGenerateTextDebug(input: {
             responseId: resultWithMetadata?.response?.id,
             text: input.result.text,
             toolCalls: input.normalizedToolCalls,
-            toolResults: normalizeToolResults(input.result, input.normalizedToolCalls),
+            toolResults: input.normalizedToolResults,
             sources: normalizeSources(input.result),
             usage: normalizeUsage(input.result.totalUsage ?? input.result.usage),
           }
@@ -211,6 +212,7 @@ export async function recordStreamTextDebug(input: {
           })
         : undefined);
     const syntheticResult = {
+      content: aggregate?.content,
       toolResults: aggregate?.toolResults,
       sources: aggregate?.sources,
     } as unknown as AiSdkGenerateTextResult;
@@ -300,6 +302,7 @@ function buildFallbackRequestBodyFromOptions(input: {
 }
 
 interface StreamModelIOAggregate {
+  content?: unknown;
   finishReason?: unknown;
   providerMetadata?: unknown;
   reasoning?: unknown;
@@ -319,6 +322,7 @@ async function resolveStreamModelIOAggregate(
   result: AiSdkStreamTextResult,
 ): Promise<StreamModelIOAggregate> {
   const streamResult = result as unknown as {
+    content?: Promise<unknown>;
     text?: Promise<unknown>;
     reasoning?: Promise<unknown>;
     finishReason?: Promise<unknown>;
@@ -331,7 +335,10 @@ async function resolveStreamModelIOAggregate(
     response?: Promise<unknown>;
   };
 
+  // content 含失败终态；只有缺少该聚合字段的旧 SDK 才需另取 toolResults。
+  const sdkContent = streamResult.content;
   const [
+    content,
     text,
     reasoning,
     finishReason,
@@ -343,12 +350,13 @@ async function resolveStreamModelIOAggregate(
     request,
     response,
   ] = await Promise.all([
+    settleModelIOValue(sdkContent),
     settleModelIOValue(streamResult.text),
     settleModelIOValue(streamResult.reasoning),
     settleModelIOValue(streamResult.finishReason),
     settleModelIOValue(streamResult.totalUsage),
     settleModelIOValue(streamResult.usage),
-    settleModelIOValue(streamResult.toolResults),
+    settleModelIOValue(sdkContent ? undefined : streamResult.toolResults),
     settleModelIOValue(streamResult.sources),
     settleModelIOValue(streamResult.providerMetadata),
     settleModelIOValue(streamResult.request),
@@ -361,6 +369,7 @@ async function resolveStreamModelIOAggregate(
     | undefined;
 
   return {
+    content,
     text,
     reasoning,
     finishReason,

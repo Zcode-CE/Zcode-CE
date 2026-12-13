@@ -2,7 +2,9 @@
   "name": "@zcode/desktop",
   "private": true,
   "description": "ZCode-CE Desktop App",
-  "author": "ZCode",
+  "homepage": "https://github.com/Zcode-CE/Zcode-CE",
+  "license": "Apache-2.0",
+  "author": "ZCode-CE",
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
@@ -75,7 +77,6 @@
     "@vitejs/plugin-react": "^6.0.1",
     "electron": "42.11.18",
     "electron-builder": "^26.8.1",
-    "http-mitm-proxy": "^1.1.0",
     "istanbul-lib-instrument": "^6.0.3",
     "tailwindcss": "^4.2.2",
     "tsup": "^8.5.0",

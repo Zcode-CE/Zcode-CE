@@ -36,6 +36,7 @@ import { resolveCommunityUrl } from "./desktopCommandHandlers.js";
 import { openInEditor } from "./openInEditor.js";
 import {
   getResourceUsageSnapshot,
+  isMainApplicationWindowWebContents,
   setResourceUsageSamplingActive,
 } from "./resourceManagerWindow.js";
 import { registerResourceManagerStorageIpc } from "./resourceManagerStorage.js";
@@ -43,7 +44,7 @@ import { applyWindowsTitleBarTheme, getWindowOverlayTheme } from "./desktopWindo
 import { syncWindowControlsOverlayForZoomLevel } from "./desktopWindowButtonPosition.js";
 import { resolveDesktopZoomLevelFromFactor } from "./desktopZoom.js";
 import { resolveDesktopWindowChromeState } from "./desktopWindowChromeState.js";
-import { handleWindowUnreadCountSync } from "./desktopWindowLifecycle.js";
+import { handleWindowUnreadTasksSync } from "./desktopWindowLifecycle.js";
 import { captureWindowScreenshot, openPathInFileManager } from "./desktopMainIpcHelpers.js";
 import { registerCuaPermissionIpcHandlers } from "./desktopCuaPermissionIpc.js";
 import {
@@ -84,12 +85,13 @@ export function registerPlatformIpcHandlers(options: {
     extra?: { skipWindowId?: number },
   ) => { activated: boolean; winId?: number };
   windowWorkspaceMap: Map<number, Set<string>>;
-  windowUnreadCountMap: Map<number, number>;
+  unreadTasksByWindow: Map<number, readonly string[]>;
   currentApplicationLocale: () => Locale;
   executeDesktopCommand: (
     command: DesktopCommandId,
     senderWindow?: BrowserWindow | null,
   ) => Promise<unknown>;
+  changeDataBaseDir: (baseDir: string) => Promise<void>;
   acknowledgePostUpdateReleaseNotes: (version: string) => Promise<void>;
   syncActiveTaskSession: (windowId: number, sessionId: string | null) => void;
   syncTaskRealtimeWorkspaceKeys: (windowId: number, workspaceKeys: Iterable<string>) => void;
@@ -279,11 +281,11 @@ export function registerPlatformIpcHandlers(options: {
     }
   });
 
-  ipcMain.on(PlatformChannels.SyncWindowUnreadCount, (event, payload: unknown) => {
-    handleWindowUnreadCountSync(
+  ipcMain.on(PlatformChannels.SyncWindowUnreadTasks, (event, payload: unknown) => {
+    handleWindowUnreadTasksSync(
       BrowserWindow.fromWebContents(event.sender),
       payload,
-      options.windowUnreadCountMap,
+      options.unreadTasksByWindow,
       options.logger,
     );
   });
@@ -446,6 +448,16 @@ export function registerPlatformIpcHandlers(options: {
       openInEditor(payload.editorId, payload.path, payload.options),
   );
 
+  ipcMain.handle(PlatformChannels.ChangeDataBaseDir, (event, baseDir: unknown) => {
+    if (
+      event.senderFrame !== event.sender.mainFrame ||
+      !isMainApplicationWindowWebContents(event.sender.id) ||
+      typeof baseDir !== "string"
+    ) {
+      throw new Error("Invalid data directory request");
+    }
+    return options.changeDataBaseDir(baseDir);
+  });
   ipcMain.handle(PlatformChannels.ExecuteDesktopCommand, async (event, command: string) => {
     const senderWindow = BrowserWindow.fromWebContents(event.sender);
     const isKnownCommand = (Object.values(DesktopCommandIds) as string[]).includes(command);

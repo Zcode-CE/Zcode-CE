@@ -18,6 +18,7 @@ import {
   type ConversationOpenTiming,
   type ConversationTopicFrame,
   type SessionModelTransition,
+  isLocalToolCallRow,
   type ToolCallRow,
   type TopicFrameDeliveryKind,
 } from "@zcode/shared/zcode-protocol-v4";
@@ -168,7 +169,7 @@ function shouldInvalidatePlanDirectory(frame: ConversationTopicFrame): boolean {
     if (delta.op !== "row.appended" && delta.op !== "row.upserted") return false;
     const row = delta.row;
     return (
-      row.kind === "toolCall" &&
+      isLocalToolCallRow(row) &&
       row.toolName === "ExitPlanMode" &&
       TERMINAL_PLAN_STATUSES.has(row.status)
     );
@@ -266,8 +267,7 @@ function mergeOlderRows(
 }
 
 /**
- * rows.window 的「冻结历史 + 尾轮」分区缓存（类型见 ConversationRowsPartition，
- * spec：docs/ui/chat-virtual-scroll.md「每帧派生成本」）。
+ * rows.window 的「冻结历史 + 尾轮」分区缓存（类型见 ConversationRowsPartition）。
  *
  * 为什么需要它：流式帧只改最后一轮，但 rows 每帧都是新数组，消费方只能逐行比较才知道历史没变，
  * 每帧成本随历史长度线性增长。分区让历史段在只改尾轮的帧之间保持同一个数组引用，

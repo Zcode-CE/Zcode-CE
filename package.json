@@ -1,6 +1,6 @@
 {
   "name": "zcode",
-  "version": "4.0.0-ce.1",
+  "version": "4.2.0-ce.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -16,7 +16,7 @@
     "prepare:desktop-runtime": "pnpm --filter @zcode/desktop prepare:runtime-assets",
     "dep:graph": "node scripts/dependency-graph.mjs",
     "dep:refs": "node scripts/dep-refs.mjs",
-    "verify:pre-push": "pnpm run typecheck && pnpm run typecheck:cli && pnpm run lint && pnpm run fmt:check && node scripts/check-doc-freshness.mjs && node scripts/check-doc-index.mjs && pnpm run licenses:freshness && pnpm --filter @zcode/server --filter @zcode/web build && pnpm run test && pnpm run architecture:check -- --changed",
+    "verify:pre-push": "pnpm run typecheck && pnpm run typecheck:cli && pnpm run lint && pnpm run fmt:check && node scripts/check-doc-freshness.mjs && node scripts/check-doc-index.mjs && pnpm run licenses:freshness && pnpm --filter @zcode/server --filter @zcode/web --filter @zcode/server-cli build && pnpm run test && pnpm run architecture:check -- --changed",
     "build": "pnpm -r build",
     "build:desktop-agent:bytecode": "node scripts/build-desktop-agent-bytecode.mjs",
     "build:zcode": "node scripts/build-zcode.mjs",
@@ -78,6 +78,7 @@
     "tsx": "^4.19.4",
     "turbo": "^2.4.0",
     "typescript": "^6.0.2",
+    "unzipper": "0.12.5",
     "ws": "^8.20.0",
     "yaml": "^2.9.0",
     "yazl": "^3.3.1"
@@ -94,9 +95,9 @@
       "react": "19.2.7",
       "react-dom": "19.2.7",
       "unzipper": "0.12.5",
+      "pdfjs-dist@5.4.296>@napi-rs/canvas": "-",
       "undici@6.23.0": "6.29.1",
-      "undici@^7.19.0": "7.30.1",
-      "@modelcontextprotocol/sdk": "1.32.2"
+      "undici@^7.19.0": "7.30.1"
     },
     "patchedDependencies": {
       "@ai-sdk/openai-compatible@2.0.60": "patches/@ai-sdk__openai-compatible@2.0.60.patch",

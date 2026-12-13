@@ -1,37 +1,6 @@
 import { isIP } from "node:net";
 
-/**
- * 对端地址解析（**可信代理**口径，task-35 / G10②）与鉴权失败限流（G3）。
- *
- * ## 为什么这两件事必须同批
- *
- * 修改前 `http.ts` 的 `resolvePeerAddress` **无条件**采信 `X-Forwarded-For` 首跳
- * （原注释的理由是「伪造只会多打一次告警」—— 在只有告警时成立）。一旦按 IP 做限流，
- * 这个头就成了**攻击者自选的键**：每次请求换一个假 IP，限流形同不存在。
- * 所以「按 IP 限流」与「只在显式声明的可信代理后才采信 XFF」是同一个改动的两半。
- *
- * ## 口径
- *
- * - `ZCODE_SERVER_TRUSTED_PROXIES`：逗号分隔的可信代理（IP 或 CIDR，如 `127.0.0.1,10.0.0.0/8`）。
- *   **默认空 = 谁都不信**，直接取 socket 对端地址。这与 Open WebUI 的
- *   `FORWARDED_ALLOW_IPS`（默认 `*`，文档要求按拓扑收紧）反向选择：我们默认收紧，
- *   因为「默认信任转发头」的失败模式（限流可绕过 + 审计日志被伪造）比「反代后限流粒度偏粗」更贵。
- * - 采信时**从右往左**取第一个不在可信列表里的地址（标准的「最近一跳不可信客户端」算法，
- *   与 Portainer 的 `libhttp.ClientIP(r, trustedProxies)` 同思路）：
- *   `XFF: <client>, <proxy1>, <proxy2>` 且两跳代理都可信 ⇒ 取 `<client>`。
- *   左侧多出来的伪造值会被忽略，因为我们是「从右往左找第一个不可信」。
- * - 没有 XFF（直连）⇒ socket 地址。
- * - 畸形地址（非 IP 字面量）⇒ 不采信，退回 socket 地址（宁可粒度粗，也不给伪造留缝）。
- *
- * ## 限流
- *
- * 计数维度是**解析后的客户端地址**（不是 XFF 原文），所以伪造 XFF 换不来新的额度。
- * 阈值取「正常用户不可能踩到」的量级（默认 10 次 / 5 分钟 ⇒ 封 15 分钟）：本服务的正确凭据是
- * 一条 192 bit 令牌或它的 cookie，正常使用不会连续失败 10 次；而暴力破解在 10 次内绝无机会。
- * 命中后返回 403（而不是 429）：这是**拒绝服务**语义，与「请求太频繁请稍后重试」不同，
- * 客户端不该自动重试；具体原因写在响应体里，便于运维区分「被限流」与「凭据不对」。
- */
-
+/** 限流与审计共用同一地址口径，未经可信代理的转发头不能决定计数键。 */
 export interface TrustedProxyRange {
   /** 归一化后的网络地址（IPv4 十进制 / IPv6 原样小写）。 */
   network: string;
@@ -59,7 +28,14 @@ function ipv4ToInt(address: string): number | null {
   return value >>> 0;
 }
 
-function ipv6ToBytes(address: string): number[] | null {
+function writeIpv6Groups(bytes: Uint8Array, offset: number, groups: readonly number[]): void {
+  for (const group of groups) {
+    bytes[offset++] = group >>> 8;
+    bytes[offset++] = group & 0xff;
+  }
+}
+
+function ipv6ToBytes(address: string): Uint8Array | null {
   const trimmed = address.trim().toLowerCase();
   const zoneIndex = trimmed.indexOf("%");
   const withoutZone = zoneIndex === -1 ? trimmed : trimmed.slice(0, zoneIndex);
@@ -94,27 +70,17 @@ function ipv6ToBytes(address: string): number[] | null {
     return null;
   }
   const total = head.length + tail.length;
-  if (halves.length === 2) {
-    if (total > 8) {
-      return null;
-    }
-    const bytes: number[] = [];
-    for (const group of [...head, ...new Array(8 - total).fill(0), ...tail]) {
-      bytes.push((group >> 8) & 0xff, group & 0xff);
-    }
-    return bytes;
-  }
-  if (total !== 8) {
+  if (total > 8 || (halves.length === 1 && total !== 8)) {
     return null;
   }
-  const bytes: number[] = [];
-  for (const group of head) {
-    bytes.push((group >> 8) & 0xff, group & 0xff);
-  }
+  // :: 省略的组由零初始化保留，尾部从地址末端对齐，避免拼接和复制补零数组。
+  const bytes = new Uint8Array(16);
+  writeIpv6Groups(bytes, 0, head);
+  writeIpv6Groups(bytes, bytes.length - 2 * tail.length, tail);
   return bytes;
 }
 
-/** 解析 `ZCODE_SERVER_TRUSTED_PROXIES`：接受 IP 与 CIDR；非法项丢弃（启动日志会列出生效项）。 */
+/** 解析 `ZCODE_SERVER_TRUSTED_PROXIES`：接受 IP 与 CIDR，忽略非法项。 */
 export function parseTrustedProxies(raw: string | undefined): TrustedProxyRange[] {
   if (!raw?.trim()) {
     return [];
@@ -157,11 +123,7 @@ function canonicalAddress(address: string, family: number): string {
 }
 
 function isInRange(address: string, range: TrustedProxyRange): boolean {
-  const family = isIP(address) as 0 | 4 | 6;
-  if (family !== range.family) {
-    return false;
-  }
-  if (family === 4) {
+  if (range.family === 4) {
     const value = ipv4ToInt(address);
     const network = Number(range.network);
     if (value === null || Number.isNaN(network)) {
@@ -198,14 +160,9 @@ export function isTrustedProxy(
   address: string | undefined,
   ranges: readonly TrustedProxyRange[],
 ): boolean {
-  if (!address) {
-    return false;
-  }
+  if (!address || ranges.length === 0) return false;
   const family = isIP(address);
-  if (family === 0) {
-    return false;
-  }
-  return ranges.some((range) => isInRange(address, range));
+  return ranges.some((range) => range.family === family && isInRange(address, range));
 }
 
 /**

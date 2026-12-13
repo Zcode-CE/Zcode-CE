@@ -44,10 +44,7 @@ test("环境变量层只给 network.httpProxy 时，用户的 caCertFile 与网�
   const userNetwork = { caCertFile: "/etc/ssl/private-proxy.pem", timeout: 30_000 };
   const merged = mergeConfigs(
     createPrioritizedConfig({ network: userNetwork }, ConfigScope.User),
-    createPrioritizedConfig(
-      { network: { httpProxy: "http://127.0.0.1:7890" } },
-      ConfigScope.Env,
-    ),
+    createPrioritizedConfig({ network: { httpProxy: "http://127.0.0.1:7890" } }, ConfigScope.Env),
   );
 
   assert.equal(merged.network?.httpProxy, "http://127.0.0.1:7890");
@@ -111,6 +108,22 @@ test("用户与项目各自停用的 skill / 命令都保留（不能只剩高�
     "/commands/project-d.md": { enable: false },
     "/commands/user-c.md": { enable: false },
   });
+});
+
+test("项目显式启用也不能解除用户对技能和文件的禁用", () => {
+  const path = "/skills/shared/SKILL.md";
+  const layer = (enable: boolean) => ({
+    features: { skill: enable },
+    skills: { enabled: enable },
+    skillOverrides: { [path]: { enable } },
+  });
+  const merged = mergeConfigs(
+    createPrioritizedConfig(layer(false), ConfigScope.User),
+    createPrioritizedConfig(layer(true), ConfigScope.Project),
+  );
+  assert.equal(merged.features?.skill, false);
+  assert.equal(merged.skills?.enabled, false);
+  assert.equal(merged.skillOverrides?.[path]?.enable, false);
 });
 
 test("mcp.servers 按 server 名分层合并，同名 server 由高优先级层整体替换", () => {

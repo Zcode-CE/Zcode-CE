@@ -5,6 +5,7 @@ import { useMemo, type Ref, type SyntheticEvent, type UIEventHandler } from "rea
 import type { FileBinaryPreview, FileMediaPreview, FileTextSlice } from "@zcode/shared";
 import { inferCodeLanguage } from "@/lib/codeViewer.js";
 import type { CodeViewerSource } from "@/lib/codeViewer.js";
+import { isAbsoluteFilePath } from "@/lib/path.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import type { CodePreviewSettings } from "@/store/index.js";
 import type { CodeCommentLabels } from "@/components/ui/code-viewer.js";
@@ -133,6 +134,13 @@ export function PreviewPaneContent({
 }: PreviewPaneContentProps) {
   const { intl } = useZCodeIntl();
   const fileMissingMessage = intl.formatMessage({ id: "codeViewer.fileMissing" });
+  // SVG 由代码预览分支渲染；遗漏路径与工作区会禁用「添加到聊天」，或把远端路径误作本机引用。
+  const imageSourcePath =
+    source.path &&
+    isAbsoluteFilePath(source.path) &&
+    (!source.workspaceRemoteSessionId || source.workspaceIdentity?.trim())
+      ? source.path
+      : undefined;
   const mediaLabels = {
     loading: intl.formatMessage({ id: "codeViewer.loadingMedia" }),
     unavailable: intl.formatMessage({ id: "codeViewer.mediaUnavailable" }),
@@ -215,7 +223,15 @@ export function PreviewPaneContent({
     }
 
     if (isSvgSource && svgViewMode === "preview") {
-      return <SvgPreviewContent title={source.title} svgContent={source.content} />;
+      return (
+        <SvgPreviewContent
+          title={source.title}
+          svgContent={source.content}
+          sourcePath={imageSourcePath}
+          workspacePath={source.workspacePath ?? workspacePath}
+          workspaceIdentity={source.workspaceIdentity}
+        />
+      );
     }
 
     return (
@@ -264,8 +280,8 @@ export function PreviewPaneContent({
       <ImagePreviewContent
         title={source.title}
         imageSource={`data:${imagePreview.mediaType};base64,${imagePreview.dataBase64}`}
-        sourcePath={source.path}
-        workspacePath={source.workspacePath}
+        sourcePath={imageSourcePath}
+        workspacePath={source.workspacePath ?? workspacePath}
         workspaceIdentity={source.workspaceIdentity}
       />
     );
@@ -427,7 +443,15 @@ export function PreviewPaneContent({
   }
 
   if (source.type !== "code-review" && isSvgFile && svgViewMode === "preview") {
-    return <SvgPreviewContent title={source.title} svgContent={filePreview.content} />;
+    return (
+      <SvgPreviewContent
+        title={source.title}
+        svgContent={filePreview.content}
+        sourcePath={imageSourcePath}
+        workspacePath={source.workspacePath ?? workspacePath}
+        workspaceIdentity={source.workspaceIdentity}
+      />
+    );
   }
 
   return (

@@ -9,6 +9,20 @@ export interface ZCodeCopy {
 }
 
 export interface CliCopy {
+  credentials: {
+    status: Record<"absent" | "healthy" | "corrupt" | "damaged" | "missing-key", string>;
+    counts(entries: number, unreadable: number, accounts: number): string;
+    prompt(challenge: string): string;
+    clearAccounts: string;
+    recover: string;
+    terminal: string;
+    cancelled: string;
+    unchanged: string;
+    saved(path: string): string;
+    blocked: string;
+    changed: string;
+    failed: string;
+  };
   errors: {
     localeUnsupported(value: string): string;
   };

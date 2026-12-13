@@ -38,7 +38,7 @@ export function normalizeWorkspaceDisplayName(
 ): string | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value
-    .replace(/[\u0000-\u001f\u007f]+/gu, " ")
+    .replace(/[\p{ASCII}&&\p{Cc}]+/gv, " ")
     .trim()
     .slice(0, WORKSPACE_DISPLAY_NAME_MAX_LENGTH);
   return normalized.length > 0 ? normalized : undefined;

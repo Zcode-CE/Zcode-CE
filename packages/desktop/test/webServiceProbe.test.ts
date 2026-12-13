@@ -119,6 +119,8 @@ test("令牌文件读不到 ⇒ 不带令牌探测（结果会是 untrusted，�
 
 test("IPv6 监听地址要加方括号，否则 URL 不可解析（会永远误判 port-closed）", () => {
   assert.equal(buildWebServiceUrl("127.0.0.1", 3030), "http://127.0.0.1:3030");
+  assert.equal(buildWebServiceUrl("0.0.0.0", 3030), "http://127.0.0.1:3030");
+  assert.equal(buildWebServiceUrl("::", 3030), "http://[::1]:3030");
   assert.equal(buildWebServiceUrl("::1", 3030), "http://[::1]:3030");
   assert.equal(buildWebServiceUrl("[::1]", 3030), "http://[::1]:3030");
 });

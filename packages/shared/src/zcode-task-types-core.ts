@@ -721,6 +721,10 @@ export interface ZCodeTaskComplete {
 }
 export interface ZCodeTaskRunStarted {
   inputOrigin?: "desktop" | "mobile";
+  /** 本轮命令的实际自动化归属，不是会话的 cronAutomationId。 */
+  automationId?: string;
+  /** CLI 的本轮序号。只允许据此读取同一轮的文件摘要。 */
+  turnIndex?: number;
   type: "task_run_started";
   taskId: string;
   traceId: TraceId;

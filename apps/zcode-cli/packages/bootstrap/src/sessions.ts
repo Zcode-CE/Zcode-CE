@@ -3,29 +3,17 @@ import { openStartupSqliteSessionStore } from "@zcode/adapters/storage";
 import type { SessionInfo } from "@zcode/contracts";
 import type { ListZCodeSessionsOptions, ResolveLatestSessionOptions } from "./app/types.js";
 import { getSessionDbPath, isClosableSessionStore } from "./app/session-store.js";
+import {
+  listProjectSessions,
+  processSessionWorkspace,
+  resolveSessionProject,
+} from "./app/session-ownership.js";
 
 export async function resolveLatestSession(
   options: ResolveLatestSessionOptions,
 ): Promise<SessionInfo | null> {
-  const ownsStore = options.sessionStore === undefined;
-  let sessionStore = options.sessionStore;
-  if (!sessionStore) {
-    const configResult = createConfig({ env: options.env });
-    sessionStore = openStartupSqliteSessionStore({ dbPath: getSessionDbPath(configResult) });
-  }
-
-  try {
-    const sessions = await sessionStore.listSessions({
-      directory: options.directory,
-      limit: 1,
-      roots: true,
-    });
-    return sessions[0] ?? null;
-  } finally {
-    if (ownsStore && isClosableSessionStore(sessionStore)) {
-      sessionStore.close();
-    }
-  }
+  const sessions = await listZCodeSessions({ ...options, limit: 1 });
+  return sessions[0] ?? null;
 }
 
 export async function listZCodeSessions(
@@ -39,8 +27,11 @@ export async function listZCodeSessions(
   }
 
   try {
-    return await sessionStore.listSessions({
-      directory: options.directory,
+    const project = await resolveSessionProject(
+      processSessionWorkspace(options.directory, options.env),
+      options.env,
+    );
+    return await listProjectSessions(sessionStore, project, options.env, {
       limit: options.limit ?? 50,
       roots: true,
     });

@@ -12,9 +12,10 @@ import { useAppKeyboard } from "@/hooks/useAppKeyboard.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { useWorkspaceActiveTaskState } from "@/hooks/useWorkspaceActiveTaskState.js";
 import { useEnsureWorkspaceMcpLoaded } from "@/hooks/useEnsureWorkspaceMcpLoaded.js";
-import { useTabStore } from "@/store/TabStoreProvider.js";
+import { useTabStore, useTabStoreApi } from "@/store/TabStoreProvider.js";
+import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { activateWorkspaceForDraft } from "@/root/openWorkspaceFolderEntry.js";
 import { isWorkspaceReadOnly, isWorkspaceTab } from "@/store/tabStore.js";
-import type { TaskChatMessage as TestChatMessage } from "@/lib/taskChatMessageTypes.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { getPathLeaf } from "@/lib/path.js";
@@ -86,7 +87,6 @@ import { startMemoryDiagnosticsLogger } from "@/lib/memoryDiagnostics.js";
 const EMPTY_RECONNECTING_REMOTE_WORKSPACE_LOGS_BY_WORKSPACE_KEY: NonNullable<
   AppProps["reconnectingRemoteWorkspaceLogsByWorkspaceKey"]
 > = {};
-const EMPTY_REMOTE_CONNECTION_LOGS: NonNullable<AppProps["remoteConnectionLogs"]> = [];
 const EMPTY_REMOTE_WORKSPACE_SESSIONS: NonNullable<AppProps["remoteWorkspaceSessions"]> = [];
 
 export function App({
@@ -102,15 +102,12 @@ export function App({
   reconnectingRemoteWorkspaceKeys,
   remoteWorkspaceErrorByWorkspaceKey,
   reconnectingRemoteWorkspaceLogsByWorkspaceKey = EMPTY_RECONNECTING_REMOTE_WORKSPACE_LOGS_BY_WORKSPACE_KEY,
-  remoteConnectionLogs = EMPTY_REMOTE_CONNECTION_LOGS,
   onCreateTask,
   onCreateConversationTask,
   onResolveConversationWorkspace,
   onOpenWorkspace,
   onOpenFolderFromWorkspaceMenu,
   onOpenRemoteWorkspace,
-  onCreateScratchWorkspace,
-  remoteConnectionInProgress = false,
   onReturnToWorkspace,
   allowOpenWorkspace = true,
   allowRemoteWorkspace = true,
@@ -229,7 +226,6 @@ export function App({
     handleOpenBrowserTab,
     handleToggleGit,
     handleOpenGit,
-    handleOpenTreemapping,
     handleOpenWhiteboard,
     handleOpenDeveloperTools,
     handleOpenTerminalTab,
@@ -333,7 +329,6 @@ export function App({
     workspaceAbsPath,
     workspaceKey,
   ]);
-  const [testMessages, setTestMessages] = useState<TestChatMessage[] | null>(null);
   const [isQuickPickOpen, setIsQuickPickOpen] = useState(false);
   const [isTaskFindOpen, setIsTaskFindOpen] = useState(false);
   const [taskFindFocusRequestId, setTaskFindFocusRequestId] = useState(0);
@@ -372,9 +367,10 @@ export function App({
     workspaceAbsPath,
   });
   const tabs = useTabStore((s) => s.tabs);
-  const addTab = useTabStore((s) => s.addTab);
-  const activateTabByPath = useTabStore((s) => s.activateTabByPath);
-  const activateOrOpenWorkspaceTab = useTabStore((s) => s.activateOrOpenWorkspaceTab);
+  const tabStoreApi = useTabStoreApi();
+  const { fileService: localFileService } = useBaseWorkspaceServices();
+  const pendingDraftWorkspace = useRef<AbortController | null>(null);
+  useEffect(() => () => pendingDraftWorkspace.current?.abort(), []);
 
   const {
     resolvedActiveTaskMeta,
@@ -415,6 +411,8 @@ export function App({
   const handleRefreshGit = useCallback(() => {
     setGitRefreshVersion((value) => value + 1);
   }, []);
+  // 新建草稿需要异步检测目录；已有任务的前进、后退仍要同步激活目标标签。
+  const activateTabByPath = useTabStore((state) => state.activateTabByPath);
   const openSettingsTab = useTabStore((state) => state.openSettingsTab);
   const gitState = useGitRepository({
     workspacePath: workspaceAbsPath,
@@ -591,14 +589,6 @@ export function App({
     },
     [handleOpenCodeViewers, isDesktop, workspaceReadOnlyReason],
   );
-  const handleOpenTreemappingIfWritable = useCallback(
-    (...args: Parameters<typeof handleOpenTreemapping>) => {
-      if (!workspaceReadOnlyReason) {
-        handleOpenTreemapping(...args);
-      }
-    },
-    [handleOpenTreemapping, workspaceReadOnlyReason],
-  );
   const projectName = getPathLeaf(workspaceAbsPath);
   const handleOpenTaskFind = useCallback(() => {
     // Cmd/Ctrl+F 语义是“查找对话”，之前误复用了 Cmd/Ctrl+P 的文件搜索入口，
@@ -711,20 +701,26 @@ export function App({
     reloadSessionDisabled,
   });
   const handleStartDraftInWorkspace = useCallback(
-    (
+    async (
       targetWorkspacePath: string,
       targetWorkspaceIdentity?: string,
       targetWorkspacePurpose?: WorkspacePurpose,
       createSource?: import("@zcode/shared").SessionCreateSource,
     ) => {
+      pendingDraftWorkspace.current?.abort();
+      const controller = new AbortController();
+      pendingDraftWorkspace.current = controller;
+      const target = await activateWorkspaceForDraft({
+        store: tabStoreApi,
+        workspacePath: targetWorkspacePath,
+        workspaceIdentity: targetWorkspaceIdentity,
+        workspacePurpose: targetWorkspacePurpose,
+        stat: localFileService.stat,
+        signal: controller.signal,
+      });
+      if (!target || target.tabId !== tabStoreApi.getState().activeTabId) return;
+      const resolvedTargetWorkspaceIdentity = target.workspaceIdentity;
       const store = useZCodeSessionStore.getState();
-      const resolvedTargetWorkspaceIdentity =
-        targetWorkspaceIdentity ??
-        tabs.filter(isWorkspaceTab).find((tab) => tab.workspacePath === targetWorkspacePath)
-          ?.workspaceIdentity;
-      if (isWorkspaceReadOnly({ tabs }, targetWorkspacePath, resolvedTargetWorkspaceIdentity)) {
-        return;
-      }
       const targetSelectedProvider = resolveWorkspaceSwitchDraftProvider({
         currentSelectedProvider: workspaceShellZCodeState.selectedProvider,
         targetWorkspacePath,
@@ -737,46 +733,6 @@ export function App({
           ? currentWorkspaceState.groupedDraftTask?.placement
           : undefined;
 
-      // 空态里的 workspace 选择器要表达"在这个项目里开始工作"，
-      // 目标 workspace 如果已经记住了自己的 Agent，切过去后应当继续沿用那份选择；
-      // 只有首次进入、还没建立 workspace UI 状态时，才继承当前空态里正在看的 Agent。
-      // 否则来回切项目时会把目标项目刚用过的 Agent 覆盖掉，看起来就像“总是重置成默认值”。
-      // 另外 Home 这类固定入口并不保证已经存在于 tab 列表里，之前直接 activateTabByPath 会静默失败，
-      // 看起来就像"点了没反应"。这里先确保目标 workspace 已打开，再把当前空态的 provider 一并传给 startDraft，
-      // 保证首次进入的新 workspace 也能继续沿用当前上下文。
-      const targetTabOptions =
-        resolvedTargetWorkspaceIdentity || targetWorkspacePurpose
-          ? {
-              ...(resolvedTargetWorkspaceIdentity
-                ? { workspaceIdentity: resolvedTargetWorkspaceIdentity }
-                : {}),
-              ...(targetWorkspacePurpose ? { workspacePurpose: targetWorkspacePurpose } : {}),
-            }
-          : undefined;
-      if (targetWorkspacePurpose) {
-        // purpose 是分类元数据；即使 tab 已存在也要合并，避免首次从项目解绑时被默认成 project。
-        addTab(targetWorkspacePath, targetTabOptions);
-      } else if (
-        !activateTabByPath(
-          targetWorkspacePath,
-          resolvedTargetWorkspaceIdentity
-            ? { workspaceIdentity: resolvedTargetWorkspaceIdentity }
-            : undefined,
-        )
-      ) {
-        // fix.2 / Task F1：这里以前是 addTab，而 addTab 会把工作区写进 lastWorkspaceSession
-        // （useTabPersistence 的 300ms 防抖订阅整个 store）—— 点一下侧栏的注册表行，
-        // 该路径就永久变成「本客户端的显示偏好」，枚举重新由设置决定。这正是
-        // .local/reports/remote/workspace-path-titled-entries.md 第 3 节 (d) 判定的缺陷。
-        //
-        // 改成 activateOrOpenWorkspaceTab：没有已打开的 tab 时创建一条 viewOnly tab，
-        // 它只承载激活态（activeWorkspacePath/activeTabId 被 Root 与多处 hook 读取），
-        // 不进设置（持久化补丁按 viewOnly 过滤）⇒ 点击后 lastWorkspaceSession 逐字不变。
-        //
-        // 注意上面那个 targetWorkspacePurpose 分支仍走 addTab：那是「新建对话/对话工作区」，
-        // 属于用户显式创建，本来就该持久化。
-        activateOrOpenWorkspaceTab(targetWorkspacePath, targetTabOptions);
-      }
       // workspace 行“新建对话”以前由叶子组件直接 activateTab + startDraft，
       // 没有退出重启恢复的 workbench group/pane。group primary binding 因而仍可覆盖草稿。
       // 所有显式新建入口统一先回到单 primary pane。
@@ -802,10 +758,8 @@ export function App({
       }
     },
     [
-      activateTabByPath,
-      activateOrOpenWorkspaceTab,
-      addTab,
-      tabs,
+      localFileService,
+      tabStoreApi,
       workspaceAbsPath,
       workspaceIdentity,
       workspaceShellZCodeState.selectedProvider,
@@ -817,11 +771,15 @@ export function App({
     workspaceIdentity,
     services,
     setBrowserNavigationRequest,
-    setTestMessages,
   });
 
   useEnsureWorkspaceMcpLoaded(workspaceAbsPath, workspaceIdentity, workspaceRpcReady);
 
+  // 测试桥只读取条数；会话正文始终来自投影，无需复制消息或让整个工作区重渲染。
+  const testMessageCount = useRef(0);
+  useEffect(() => {
+    testMessageCount.current = 0;
+  }, [workspaceAbsPath]);
   const testActions = useMemo<TestActions>(
     () => ({
       ...taskListE2EActions,
@@ -830,9 +788,9 @@ export function App({
       getLocale: () => locale,
       setLocale,
       setChatMessages: (messages) => {
-        setTestMessages([...messages]);
+        testMessageCount.current = messages.length;
       },
-      getChatMessageCount: () => testMessages?.length ?? 0,
+      getChatMessageCount: () => testMessageCount.current,
       getPluginsOverview: (params) => services.zcodeAgentService.getPluginsOverview(params),
       addPluginMarketplace: (params) => services.zcodeAgentService.addPluginMarketplace(params),
       updatePluginMarketplace: (params) =>
@@ -842,7 +800,7 @@ export function App({
       getPluginReferenceCatalog: (params) =>
         services.zcodeAgentService.getPluginReferenceCatalog(params),
     }),
-    [locale, services.zcodeAgentService, setLocale, theme, setTheme, testMessages],
+    [locale, services.zcodeAgentService, setLocale, theme, setTheme],
   );
   useTestActions(testActions);
   const [workspaceMainView, setWorkspaceMainView] = useState<WorkspaceMainView>("chat");
@@ -1168,15 +1126,11 @@ export function App({
         reconnectingRemoteWorkspaceLogsByWorkspaceKey={
           reconnectingRemoteWorkspaceLogsByWorkspaceKey
         }
-        remoteConnectionLogs={remoteConnectionLogs}
         onCreateTask={handleCreateTaskIfWritable}
         onCreateConversationTask={onCreateConversationTask}
         onResolveConversationWorkspace={onResolveConversationWorkspace}
-        onOpenWorkspace={onOpenWorkspace}
         onOpenFolderFromWorkspaceMenu={onOpenFolderFromWorkspaceMenu}
         onOpenRemoteWorkspace={onOpenRemoteWorkspace}
-        onCreateScratchWorkspace={onCreateScratchWorkspace}
-        remoteConnectionInProgress={remoteConnectionInProgress}
         allowOpenWorkspace={allowOpenWorkspace}
         allowRemoteWorkspace={allowRemoteWorkspace}
         remoteWorkspaceSessions={remoteWorkspaceSessions}
@@ -1234,7 +1188,6 @@ export function App({
         browserRestoreUrls={browserRestoreUrls}
         taskNativeSessionLogFile={taskNativeSessionLogFile}
         taskSessionFile={taskSessionFile}
-        testMessages={testMessages}
         conversationFindActiveIndex={conversationFindState.activeIndex}
         conversationFindNavigationRequestId={conversationFindState.navigationRequestId}
         conversationFindQuery={conversationFindState.query}
@@ -1261,9 +1214,7 @@ export function App({
         handleBrowserPageMetadataChange={handleBrowserPageMetadataChange}
         handleToggleSidebar={handleToggleSidebar}
         handleToggleTerminal={handleToggleTerminalIfWritable}
-        handleToggleBrowser={handleToggleBrowser}
         handleOpenBrowserTab={handleOpenBrowserTab}
-        handleOpenTreemapping={handleOpenTreemappingIfWritable}
         handleOpenWhiteboard={handleOpenWhiteboard}
         handleOpenDeveloperTools={handleOpenDeveloperTools}
         handleOpenTerminalTab={handleOpenTerminalTabIfWritable}

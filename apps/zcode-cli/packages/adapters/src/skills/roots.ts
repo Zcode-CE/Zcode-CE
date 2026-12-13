@@ -1,137 +1,58 @@
-import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import type { SkillRoot, SkillSource } from "@zcode/contracts";
+import type { SkillRoot } from "@zcode/contracts";
+import {
+  resolveLocalSkillRoots,
+  resolveSkillWorkspace,
+  type SkillWorkspace,
+} from "@zcode/shared/skill-path-policy";
+import type { SkillSessionOptions } from "./session-policy.js";
 
-const GIT_MARKER = ".git";
-const HOME_PREFIX = "~/";
 const PRIORITY_STEP = 10;
-const SKILLS_DIR = "skills";
-const ZCODE_DIR = ".zcode";
-const AGENTS_DIR = ".agents";
 
 export interface SkillRootResolutionOptions {
-  /** 会话附加目录（X16）：其下的 `.zcode/skills`、`.agents/skills` 与主 workspace 同等发现。 */
   additionalDirectories?: readonly string[];
   homeDirectory?: string;
+  /** 直接传入的附加根默认只具有项目权限。用户授权只能来自已分层的配置。 */
   extraRoots?: string[];
   extraResolvedRoots?: SkillRoot[];
   includeZcodeSkills?: boolean;
+  session?: SkillSessionOptions;
+}
+
+export interface ResolvedSkillRoot extends SkillRoot {
+  boundary?: string;
 }
 
 export async function resolveDefaultSkillRoots(
   workingDirectory: string,
   options: SkillRootResolutionOptions = {},
-): Promise<SkillRoot[]> {
-  const resolvedWorkingDirectory = resolve(workingDirectory);
-  const roots: SkillRoot[] = [];
-  const includeZcode = options.includeZcodeSkills ?? true;
-  const home = options.homeDirectory ?? homedir();
-  let priority = 0;
-  const nextPriority = () => {
-    priority += PRIORITY_STEP;
-    return priority;
-  };
-
-  for (const extraRoot of options.extraRoots ?? []) {
-    roots.push(
-      root(
-        resolveConfiguredRoot(extraRoot, resolvedWorkingDirectory),
-        "project",
-        "zcode",
-        nextPriority(),
-      ),
-    );
-  }
-
-  if (includeZcode) {
-    roots.push(...skillRootsForBase(home, "user", nextPriority));
-  }
-
-  const projectDirectories = await resolveProjectSkillDirectories(resolvedWorkingDirectory);
-  for (const directory of projectDirectories) {
-    if (includeZcode) {
-      roots.push(...skillRootsForBase(directory, "project", nextPriority));
+  requestedRoots?: readonly SkillRoot[],
+  initialWorkspace?: SkillWorkspace | null,
+): Promise<ResolvedSkillRoot[]> {
+  const workspace =
+    initialWorkspace === undefined
+      ? await resolveSkillWorkspace(workingDirectory)
+      : initialWorkspace;
+  const roots: ResolvedSkillRoot[] = [];
+  if (!requestedRoots) {
+    const local = await resolveLocalSkillRoots(workspace, {
+      workingDirectory,
+      homeDirectory: options.homeDirectory ?? homedir(),
+      includeStandard: options.includeZcodeSkills,
+      userRoots: options.session?.userRoots,
+      projectRoots: options.session?.projectRoots ?? options.extraRoots,
+      additionalDirectories: options.additionalDirectories,
+    });
+    for (const root of local) {
+      roots.push({ ...root, priority: (roots.length + 1) * PRIORITY_STEP });
     }
   }
-
-  // 附加目录（X16）追加在项目根之后：发现顺序决定同名技能"先到先赢"，
-  // 因此主 workspace 的技能永远优先，附加目录只补充不覆盖。与主 workspace 相同的目录跳过。
-  for (const directory of new Set(
-    (options.additionalDirectories ?? []).map((path) => resolve(path)),
-  )) {
-    if (directory === resolvedWorkingDirectory) continue;
-    roots.push(...skillRootsForBase(directory, "project", nextPriority));
+  for (const root of requestedRoots ?? options.extraResolvedRoots ?? []) {
+    if (root.scope === "project" && root.source !== "plugin") {
+      if (workspace) roots.push({ ...root, boundary: workspace.boundary });
+    } else {
+      roots.push(root);
+    }
   }
-
-  roots.push(...(options.extraResolvedRoots ?? []));
-
-  return roots;
-}
-
-async function resolveProjectSkillDirectories(workingDirectory: string): Promise<string[]> {
-  const worktreeRoot = await findWorktreeRoot(workingDirectory);
-  if (!worktreeRoot) return [workingDirectory];
-
-  const directories: string[] = [];
-  let current = workingDirectory;
-  while (true) {
-    directories.push(current);
-    if (current === worktreeRoot || current === dirname(current)) break;
-    current = dirname(current);
-  }
-  return directories;
-}
-
-async function findWorktreeRoot(workingDirectory: string): Promise<string | null> {
-  let current = workingDirectory;
-  while (true) {
-    if (await pathExists(join(current, GIT_MARKER))) return current;
-    const parent = dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function skillRootsForBase(
-  baseDirectory: string,
-  scope: SkillRoot["scope"],
-  nextPriority: () => number,
-): SkillRoot[] {
-  // 合并而不是 fallback：用户可能同时安装原生 `.zcode` skill 和兼容 `.agents` skill。
-  // 同一级别仍保持 `.zcode` 优先，后续同名按 root 顺序解析。
-  return [
-    root(join(baseDirectory, ZCODE_DIR, SKILLS_DIR), scope, "zcode", nextPriority()),
-    root(join(baseDirectory, AGENTS_DIR, SKILLS_DIR), scope, "agents", nextPriority()),
-  ];
-}
-
-function root(
-  path: string,
-  scope: SkillRoot["scope"],
-  source: SkillSource,
-  priority: number,
-): SkillRoot {
-  return {
-    path: resolve(path),
-    scope,
-    source,
-    priority,
-  };
-}
-
-function resolveConfiguredRoot(path: string, workingDirectory: string): string {
-  const expanded = path.startsWith(HOME_PREFIX)
-    ? join(homedir(), path.slice(HOME_PREFIX.length))
-    : path;
-  return isAbsolute(expanded) ? expanded : resolve(workingDirectory, expanded);
+  return roots.sort((a, b) => a.priority - b.priority);
 }

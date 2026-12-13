@@ -169,7 +169,8 @@ async function deleteSession(
     // 关闭不能静默降级：钩子缺失说明 binder 接线不完整，直接失败（ACK failed）。
     throw new Error("v4 deleteSession requires host.closeSession capability");
   }
-  await host.closeSession(record.app.sessionId);
+  const payload = envelope.payload as CommandPayloadMap["deleteSession"];
+  await host.closeSession(record.app.sessionId, payload.workspaceId, envelope.commandId);
   return undefined;
 }
 

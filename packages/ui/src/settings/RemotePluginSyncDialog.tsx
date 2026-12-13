@@ -322,13 +322,13 @@ function componentTypesFromPluginInfo(plugin: ZCodePluginInfo | undefined): stri
 function buildRemotePluginSyncPluginOptions(
   plugin: ZCodePluginInfo | undefined,
 ): RemotePluginSyncPluginOptions | undefined {
-  const configuredOptions = plugin?.configuredOptions ?? {};
-  if (Object.keys(configuredOptions).length === 0) {
+  const configuredOptions = plugin?.configuredOptions;
+  if (!configuredOptions || Object.keys(configuredOptions).length === 0) {
     return undefined;
   }
   return {
     configuredOptions: { ...configuredOptions },
-    userConfig: { ...(plugin?.userConfig ?? {}) },
+    userConfig: { ...plugin.userConfig },
   };
 }
 
@@ -724,7 +724,7 @@ async function syncPortablePluginOptions(
     return;
   }
   const mergedOptions = {
-    ...(remotePlugin.configuredOptions ?? {}),
+    ...remotePlugin.configuredOptions,
     ...plan.options,
   };
   if (arePluginOptionsEqual(remotePlugin.configuredOptions ?? {}, mergedOptions)) {

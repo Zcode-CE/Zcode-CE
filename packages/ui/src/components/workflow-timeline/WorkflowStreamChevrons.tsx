@@ -1,9 +1,10 @@
+// Modified by ZCode: 移除未随 CE 分发的文档引用。
 import type { CSSProperties } from "react";
 import { cn } from "@/components/lib/utils.js";
 import type { TimelineInk } from "./timeline-model.js";
 
 /**
- * 流轨的 chevron（docs/dynamic-workflow/presentation.md「Stream rails」）：轨道在它可见跨度的正中断开
+ * 流轨的 chevron：轨道在它可见跨度的正中断开
  * 一截 `STREAM_GAP`，缺口里站着一组 `›››`——三枚相距 5px、每枚 2.6 × 6.4、描边 1.35、圆头圆角，朝流的
  * 方向。墨在 chevron 上：`faint`（还什么都没过去）是 workflow-trace，`strong`（过去过、此刻没在过）是
  * workflow-trace-strong，`march`（两端都在跑，东西正在过）是警示色，三枚沿流向依次亮起

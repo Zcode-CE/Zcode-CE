@@ -315,14 +315,14 @@ contextBridge.exposeInMainWorld("zcode", {
   stopWebService: () => ipcRenderer.invoke(PlatformChannels.WebServiceStop),
   getWebServiceConnectionInfo: (): Promise<WebServiceConnectionInfoPayload | null> =>
     ipcRenderer.invoke(PlatformChannels.WebServiceConnectionInfo),
-  /** 订阅探活结论变化（入口据此回显，不轮询），返回 disposer */
+  /** 订阅服务状态和连接面失效通知，返回 disposer。 */
   onWebServiceChanged: (callback: (status: WebServiceStatusPayload) => void) => {
     const handler = (_event: unknown, payload: unknown) =>
       callback(payload as WebServiceStatusPayload);
     ipcRenderer.on(PlatformChannels.WebServiceChanged, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.WebServiceChanged, handler);
   },
-  /** 读已连设备清单（连接面）。null = 不知道（服务没在跑/读失败），空数组 = 确定 0 台。 */
+  /** null = 服务没在跑或读取失败，空数组 = 确定没有活跃连接。 */
   getWebServiceConnections: (): Promise<RemoteControlConnectionsPayload | null> =>
     ipcRenderer.invoke(PlatformChannels.WebServiceConnections),
   /** 断开连接：载荷恰好 { id } 或 { all: true } 之一（main 侧会再校验一次）。 */
@@ -330,7 +330,7 @@ contextBridge.exposeInMainWorld("zcode", {
     input: RemoteControlRevokeRequest,
   ): Promise<RemoteControlRevokeResult> =>
     ipcRenderer.invoke(PlatformChannels.WebServiceRevokeConnection, input),
-  /** 轮换服务端令牌（桌面专属）：轮换后所有已连设备立即失效。 */
+  /** 轮换文件令牌，不会断开已有连接。 */
   rotateWebServiceToken: (): Promise<RemoteControlRotateTokenResult> =>
     ipcRenderer.invoke(PlatformChannels.WebServiceRotateToken),
   /** 订阅当前窗口内远程连接过程日志，返回 disposer */
@@ -360,10 +360,8 @@ contextBridge.exposeInMainWorld("zcode", {
   /** 同步当前窗口所有 tab 的 workspace 路径到 main 进程 */
   syncWindowTabs: (paths: string[]) => ipcRenderer.send(PlatformChannels.SyncWindowTabs, paths),
   /** 同步当前窗口里 Web 远程控制允许切换的 workspace */
-  /** 同步当前窗口里 Web 远程控制可展示的 task 快照 */
-  /** 同步当前窗口的未读 task 数到 main 进程 */
-  syncWindowUnreadCount: (count: number) =>
-    ipcRenderer.send(PlatformChannels.SyncWindowUnreadCount, count),
+  syncWindowUnreadTasks: (taskKeys: readonly string[]) =>
+    ipcRenderer.send(PlatformChannels.SyncWindowUnreadTasks, taskKeys),
   syncActiveTaskSession: (sessionId: string | null) =>
     ipcRenderer.send(PlatformChannels.SyncActiveTaskSession, sessionId),
   /** 同步需要 main 进程即时感知的应用设置 */
@@ -812,6 +810,8 @@ contextBridge.exposeInMainWorld("zcode", {
   /** 执行桌面窗口级命令 */
   executeDesktopCommand: (command: DesktopCommandId) =>
     ipcRenderer.invoke(PlatformChannels.ExecuteDesktopCommand, command),
+  changeDataBaseDir: (baseDir: string) =>
+    ipcRenderer.invoke(PlatformChannels.ChangeDataBaseDir, baseDir),
   /** 同步应用菜单语言 */
   setApplicationLocale: (locale: Locale) =>
     ipcRenderer.invoke(PlatformChannels.SetApplicationLocale, locale),

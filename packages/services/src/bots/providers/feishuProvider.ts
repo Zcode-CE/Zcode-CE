@@ -24,22 +24,19 @@ interface FeishuProviderDeps {
 
 export interface FeishuWebSocketClient {
   close(): void;
-  /** SDK 自动重连耗尽后的终态。 */
+  /** 主动关闭时完成，SDK 报告终止时以实际原因失败。 */
   terminated: Promise<void>;
 }
 
-/**
- * Modified by ZCode: 飞书/Lark 渠道需要 @larksuiteoapi/node-sdk，而本仓库不随包分发它。
- * 这是一个永久性条件（不是网络抖动），调用方必须据此进入终态而不是重试。
- */
+// Modified by ZCode: 模块或其传递依赖加载失败与连接失败的恢复方式不同。
+// 保留原始异常供宿主诊断，状态消息不携带加载器的路径和堆栈。
 export class FeishuSdkUnavailableError extends Error {
   readonly code = "feishu_sdk_unavailable";
 
-  constructor() {
+  constructor(cause: unknown) {
     super(
-      "Feishu/Lark channel requires the optional dependency @larksuiteoapi/node-sdk, " +
-        "which this build does not bundle. Install it in the runtime that hosts the bot " +
-        "(npm i @larksuiteoapi/node-sdk@1.64.0) or use the webhook channel instead.",
+      "Could not load the Feishu/Lark SDK (@larksuiteoapi/node-sdk). Check the ZCode installation or server deployment.",
+      { cause },
     );
     this.name = "FeishuSdkUnavailableError";
   }
@@ -47,11 +44,9 @@ export class FeishuSdkUnavailableError extends Error {
 
 const FEISHU_APP_ID_PATTERN = /^cli_[0-9a-fA-F]{16}$/;
 const FEISHU_WEBSOCKET_START_TIMEOUT_MS = 20_000;
-const FEISHU_WEBSOCKET_READY_POLL_MS = 100;
 // 修复原因：飞书 Card JSON 2.0 最多允许 200 个组件或元素。预留 20 个元素给
 // 状态行和服务端计数差异，避免长任务在更新阶段被 11310 拒绝后整轮熔断。
 export const FEISHU_STREAMING_CARD_TAGGED_ELEMENT_BUDGET = 180;
-const WEBSOCKET_OPEN_READY_STATE = 1;
 
 interface FeishuAccessTokenResponse {
   code?: number;
@@ -1500,144 +1495,67 @@ export async function startFeishuBotWebSocket(params: {
   if (!appSecret) {
     throw new Error("Feishu App ID and App Secret are required.");
   }
-  if (signal?.aborted) {
-    throw new Error("Feishu WebSocket startup aborted.");
-  }
-  // SDK 全量源码会常驻 Host；只有实际启动长连接才加载，卡片和 HTTP 路径不承担这份开销。
-  //
-  // Modified by ZCode: 本仓库不随包分发 @larksuiteoapi/node-sdk（可选能力，需用户自己的
-  // 飞书企业账号）。上游未声明该依赖的缺失路径 —— 缺包时这里会抛裸的 ERR_MODULE_NOT_FOUND，
-  // 文案既不说明原因、也无法操作，且调用方（feishuChannelRuntime）会每 5s 无限重试一个
-  // 永久性条件。这里转成可操作错误（点名缺哪个包 + 本版本未随包分发），调用方据此进终态。
-  let Lark: typeof import("@larksuiteoapi/node-sdk");
-  try {
-    Lark = await import("@larksuiteoapi/node-sdk");
-  } catch (error) {
-    const code = (error as { code?: unknown })?.code;
-    if (code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND") {
-      throw new FeishuSdkUnavailableError();
-    }
-    throw error;
-  }
-  // 加载期间 channel 可能已停用，迟到的模块不能重新创建连接。
-  if (signal?.aborted) {
-    throw new Error("Feishu WebSocket startup aborted.");
-  }
+  signal?.throwIfAborted();
+  // server-cli 在部署环境解析 SDK；静态导入会让组件加载失败阻断无关渠道的启动。
+  const Lark = await import("@larksuiteoapi/node-sdk").catch((error: unknown) => {
+    throw new FeishuSdkUnavailableError(error);
+  });
+  signal?.throwIfAborted();
   const eventDispatcher = new Lark.EventDispatcher({});
   eventDispatcher.register(createFeishuWebSocketEventHandlers({ bot, onPayload }));
-  return new Promise<FeishuWebSocketClient>((resolve, reject) => {
-    let startupSettled = false;
-    let lifecycleSettled = false;
-    let clientClosed = false;
-    let connectionUnavailable = false;
-    let startupTimer: ReturnType<typeof setTimeout> | undefined;
-    let connectionPoll: ReturnType<typeof setInterval> | undefined;
-    let resolveTerminated: (() => void) | undefined;
-    let rejectTerminated: ((error: unknown) => void) | undefined;
-    const terminated = new Promise<void>((resolveLifecycle, rejectLifecycle) => {
-      resolveTerminated = resolveLifecycle;
-      rejectTerminated = rejectLifecycle;
-    });
-    const finishLifecycle = (error?: unknown) => {
-      if (lifecycleSettled) return;
-      lifecycleSettled = true;
-      if (connectionPoll) clearInterval(connectionPoll);
-      if (error) {
-        rejectTerminated?.(error);
-      } else {
-        resolveTerminated?.();
-      }
-    };
-    const fail = (error: unknown) => {
-      if (startupSettled) return;
-      startupSettled = true;
-      if (startupTimer) clearTimeout(startupTimer);
-      signal?.removeEventListener("abort", handleAbort);
-      closeClient();
-      reject(error);
-    };
-    function handleAbort() {
-      fail(new Error("Feishu WebSocket startup aborted."));
-    }
-    function closeClient() {
-      if (clientClosed) return;
-      clientClosed = true;
-      finishLifecycle();
+
+  const startup = Promise.withResolvers<FeishuWebSocketClient>();
+  let lifetime: PromiseWithResolvers<void> | undefined;
+  let closed = false;
+
+  function handleAbort() {
+    finish(lifetime ? undefined : signal?.reason);
+  }
+
+  function finish(error?: unknown) {
+    if (closed) return;
+    closed = true;
+    clearTimeout(startupTimer);
+    signal?.removeEventListener("abort", handleAbort);
+    try {
       wsClient.close();
+    } catch (closeError) {
+      error ??= closeError;
     }
-    const wsClient = new Lark.WSClient({
-      appId,
-      appSecret,
-      domain: getFeishuDomainProvider(bot) === "lark" ? Lark.Domain.Lark : Lark.Domain.Feishu,
-      loggerLevel: Lark.LoggerLevel.info,
-    });
-    // Modified by ZCode: 这段轮询的理由需要订正 —— 上游注释写「当前飞书 SDK 不支持 onReady
-    // 回调」，实测该说法只对 1.61.1 成立（1.61.1 的 `onReady` 命中数为 0），而 1.64.0 与
-    // 1.74.0 都已实现 onReady/onError/onReconnecting/onReconnected 与 getConnectionStatus()。
-    // 但实现保留，理由不是"照抄上游"：轮询同时承担三件事，且都在同一处闭环 ——
-    //   ① 首次连接就绪（等价于 onReady）；
-    //   ② 重连中的状态回传（onConnectionStateChange("reconnecting"/"connected")）；
-    //   ③ 重连耗尽的终态判定（sdkClient.isConnecting === false ⇒ finishLifecycle(error)）。
-    // 换成官方回调是严格更优的写法，但那属于对唯一一条飞书长连接链路的行为改写，
-    // 而本机没有飞书租户可做端到端验证 —— 未经验证的改写风险高于收益，故本轮只订正注释。
-    // 结论：这不是死分支（轮询仍在真实执行并 resolve），只是原有理由已过期。
-    // 待有真实飞书环境时再按 onReady/onError/getConnectionStatus 重写。
-    connectionPoll = setInterval(() => {
-      const sdkClient = wsClient as unknown as {
-        isConnecting?: boolean;
-        wsConfig?: {
-          getWSInstance?(): { readyState?: number } | null;
-        };
-      };
-      const connected =
-        sdkClient.wsConfig?.getWSInstance?.()?.readyState === WEBSOCKET_OPEN_READY_STATE;
-      if (!connected) {
-        if (!startupSettled || clientClosed) return;
-        if (!connectionUnavailable) {
-          connectionUnavailable = true;
-          onConnectionStateChange?.("reconnecting");
-        }
-        if (sdkClient.isConnecting === false) {
-          const error = new Error("Feishu WebSocket reconnect exhausted.");
-          finishLifecycle(error);
-          closeClient();
-        }
-        return;
-      }
-      if (startupSettled) {
-        if (connectionUnavailable) {
-          connectionUnavailable = false;
-          onConnectionStateChange?.("connected");
-        }
-        return;
-      }
-      startupSettled = true;
-      if (startupTimer) clearTimeout(startupTimer);
-      signal?.removeEventListener("abort", handleAbort);
-      resolve({ close: closeClient, terminated });
-    }, FEISHU_WEBSOCKET_READY_POLL_MS);
-    startupTimer = setTimeout(() => {
-      fail(
-        new Error(
-          `Feishu WebSocket startup timed out after ${FEISHU_WEBSOCKET_START_TIMEOUT_MS}ms.`,
-        ),
-      );
-    }, FEISHU_WEBSOCKET_START_TIMEOUT_MS);
-    signal?.addEventListener("abort", handleAbort, { once: true });
-    if (signal?.aborted) {
-      handleAbort();
-      return;
-    }
-    // 飞书不需要公网回调地址；这里由本机主动建立长连接接收事件，适配家用网络/NAT 环境。
-    void wsClient.start({ eventDispatcher }).catch((error: unknown) => {
-      if (!startupSettled) {
-        fail(error);
-        return;
-      }
-      finishLifecycle(error);
-      closeClient();
-    });
+    if (!lifetime) startup.reject(error);
+    else if (error !== undefined) lifetime.reject(error);
+    else lifetime.resolve();
+  }
+
+  // Modified by ZCode: start() 不等待握手；套接字进入 CLOSING 到 SDK 收到 close 之间，
+  // 尚未开始重连，不能据此判定重试耗尽。首次失败和重连终止都由 onError 通知。
+  const wsClient = new Lark.WSClient({
+    appId,
+    appSecret,
+    domain: getFeishuDomainProvider(bot) === "lark" ? Lark.Domain.Lark : Lark.Domain.Feishu,
+    loggerLevel: Lark.LoggerLevel.info,
+    onReady() {
+      if (closed) return;
+      clearTimeout(startupTimer);
+      lifetime = Promise.withResolvers<void>();
+      startup.resolve({ close: finish, terminated: lifetime.promise });
+    },
+    onReconnecting() {
+      if (!closed) onConnectionStateChange?.("reconnecting");
+    },
+    onReconnected() {
+      if (!closed) onConnectionStateChange?.("connected");
+    },
+    onError: finish,
   });
+  const startupTimer = setTimeout(() => {
+    finish(
+      new Error(`Feishu WebSocket startup timed out after ${FEISHU_WEBSOCKET_START_TIMEOUT_MS}ms.`),
+    );
+  }, FEISHU_WEBSOCKET_START_TIMEOUT_MS);
+  signal?.addEventListener("abort", handleAbort, { once: true });
+  void wsClient.start({ eventDispatcher }).catch(finish);
+  return startup.promise;
 }
 
 export function createFeishuBotProvider(deps: FeishuProviderDeps): BotProviderAdapter {

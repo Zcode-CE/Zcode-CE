@@ -1,29 +1,18 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import {
-  NATIVE_SEARCH_TOOL_VERSIONS,
-  resolveNativeSearchReleasePlan,
-} from "../../../../../scripts/native-search-tools-config.mjs";
-import { targetParts } from "./sea-targets.mjs";
+import { resolveNativeSearchPrebuiltPlan } from "../../../../../scripts/native-search-tools-config.mjs";
+import { resolveSeaRuntimeToolPreparationPlan } from "./sea-runtime-tool-prepare.mjs";
 import { readNativeSearchNotices } from "../../../../../scripts/third-party-notices.mjs";
 
 export const seaRuntimeToolAssetPrefix = "zcode-runtime-tools/";
 export const seaRuntimeToolManifestAssetKey = `${seaRuntimeToolAssetPrefix}manifest.json`;
 
-const binaryNames = Object.freeze({
-  bfs: "bfs",
-  ripgrep: "rg",
-  ugrep: "ugrep",
-});
-
 export const collectSeaRuntimeToolAssets = async ({ root, stagingDirectory, target }) => {
-  const { arch, releasePlatform } = targetParts(target);
-  const releasePlan = resolveNativeSearchReleasePlan({
-    arch,
-    platform: releasePlatform,
-  });
-  const toolIds = [...releasePlan.runtimeToolIds].sort();
+  // rg 的版本按目标平台选择，清单与解包必须取同一份计划，不能用宿主或全局版本。
+  const plan = resolveSeaRuntimeToolPreparationPlan({ root, target });
+  const artifacts = plan.enabled ? resolveNativeSearchPrebuiltPlan(plan).artifacts : [];
+  artifacts.sort((a, b) => a.toolId.localeCompare(b.toolId, "en"));
   const tools = [];
   const assets = {};
 
@@ -32,22 +21,11 @@ export const collectSeaRuntimeToolAssets = async ({ root, stagingDirectory, targ
     recursive: true,
   });
 
-  for (const toolId of toolIds) {
-    const binaryName = `${binaryNames[toolId]}${releasePlan.platform === "win32" ? ".exe" : ""}`;
-    const sourcePath = resolve(
-      root,
-      "packages",
-      "desktop",
-      "bundled-tools",
-      releasePlan.platformKey,
-      toolId,
-      binaryName,
-    );
+  for (const { toolId, binaryName, binaryPath: sourcePath, version } of artifacts) {
     const sourceStat = await readRequiredBinaryStat(sourcePath, target, toolId);
     const bytes = await readFile(sourcePath);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const assetKey = `${seaRuntimeToolAssetPrefix}${toolId}/${sha256}/${binaryName}`;
-    const version = NATIVE_SEARCH_TOOL_VERSIONS[toolId];
 
     assets[assetKey] = sourcePath;
     tools.push({

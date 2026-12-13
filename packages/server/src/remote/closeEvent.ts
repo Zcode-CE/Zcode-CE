@@ -1,4 +1,19 @@
+// Modified by ZCode: 统一 SSH、WSL、Docker 的中断及缺失退出码语义。
+import { constants } from "node:os";
 import { Emitter, type Event } from "@zcode/rpc";
+
+// 远程下载、解包或更新被信号中断时没有 exit code，不能当作成功继续写版本标记。
+export function resolveRemoteExitCode(
+  code: number | null | undefined,
+  signal: string | null | undefined,
+): number {
+  if (typeof code === "number") return code;
+  const signalNumber = signal
+    ? constants.signals[signal as keyof typeof constants.signals]
+    : undefined;
+  // 与 shell 的信号状态以及 OpenSSH 未收到 exit-status 时的返回码一致。
+  return typeof signalNumber === "number" ? 128 + signalNumber : 255;
+}
 
 interface CloseEventController {
   event: Event<number>;

@@ -33,7 +33,7 @@ export function buildWorkspaceTaskListDisplayGroups(params: {
   queryConfigs: WorkspaceTaskListDisplayConfig[];
   resultsByQueryKey: Record<string, CachedTaskListResult>;
   taskMetaByEntityKey: Record<string, ZCodeTaskMeta>;
-  taskUnreadOverlayByEntityKey: Record<string, number | null>;
+  taskUnreadOverlayByEntityKey: Record<string, { expectedUnreadAt: number }>;
   optimisticTaskOverlayByWorkspaceKey: Map<string, WorkspaceOptimisticTaskOverlay>;
   previousGroupsByWorkspaceKey: Map<string, WorkspaceTaskListGroup>;
   sortBy: "created" | "updated";
@@ -85,7 +85,7 @@ export function buildWorkspaceTaskListDisplayGroups(params: {
     const hasUnread =
       items.some((task) => typeof task.unreadAt === "number") ||
       (displayResult?.unreadTaskKeys ?? []).some(
-        (taskKey) => params.taskUnreadOverlayByEntityKey[taskKey] !== null,
+        (taskKey) => !params.taskUnreadOverlayByEntityKey[taskKey],
       );
     const liveWorkflowCount = items.reduce(
       (count, task) =>

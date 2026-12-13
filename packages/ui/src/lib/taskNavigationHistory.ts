@@ -199,16 +199,22 @@ export function goForward(
 }
 
 /**
- * 从历史中移除指定 taskId 的所有 task 条目（task 被删除时调用）。
+ * 归档或删除只移除目标工作区内的任务，不能连带清掉同名远端会话。
  * Automations 条目不属于 task 生命周期，必须原样保留。
  */
 export function removeTaskFromHistory(
   history: TaskNavigationHistory,
+  workspacePath: string,
   taskId: string,
+  workspaceIdentity?: string,
 ): TaskNavigationHistory {
+  const workspaceKey = workspaceIdentity?.trim() || workspacePath;
   const currentEntry = history.cursor >= 0 ? history.entries[history.cursor] : null;
   const filtered = history.entries.filter(
-    (entry) => !isTaskNavEntry(entry) || entry.taskId !== taskId,
+    (entry) =>
+      !isTaskNavEntry(entry) ||
+      entry.taskId !== taskId ||
+      (entry.workspaceIdentity?.trim() || entry.workspacePath) !== workspaceKey,
   );
 
   if (filtered.length === history.entries.length) {

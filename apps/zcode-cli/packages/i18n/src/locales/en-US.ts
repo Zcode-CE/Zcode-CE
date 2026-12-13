@@ -3,6 +3,33 @@ import type { ZCodeCopy } from "../types.js";
 export const enUS: ZCodeCopy = {
   locale: "en-US",
   cli: {
+    credentials: {
+      status: {
+        absent: "No credentials file.",
+        healthy: "Credentials are readable.",
+        corrupt: "Cannot parse the file. Recovery replaces all credentials with an empty store.",
+        damaged: "Some credentials are unreadable. Restore the original key or backup first.",
+        "missing-key":
+          "Key missing. Restore the original key first. Reset cannot decrypt lost data.",
+      },
+      counts: (entries, unreadable, accounts) =>
+        `${entries} entries, ${unreadable} unreadable, ${accounts} account connection entries.`,
+      recover:
+        "Back up the file and remove unreadable entries. Reconnect affected accounts afterwards.",
+      clearAccounts:
+        "Remove ALL account connection identities and API keys, including working ones. OAuth sign-in stays.",
+      prompt: (challenge) =>
+        `Quit all ZCode apps and services using this folder. Type ${challenge} to proceed, or press Enter to cancel: `,
+      terminal: "An interactive terminal is required. No changes made.",
+      cancelled: "Cancelled. No changes made.",
+      unchanged: "Nothing to change.",
+      saved: (path) => `Saved. Keep this backup private: ${path}`,
+      blocked:
+        "Cannot verify the store. Check file permissions, keyring access, original key and format before retrying.",
+      changed: "Credentials changed. Run zcode credentials inspect again.",
+      failed:
+        "Maintenance failed. Check free space, permissions and the backup folder, then run zcode credentials inspect.",
+    },
     errors: {
       localeUnsupported: (value) =>
         `Unsupported --locale value: ${value}. Supported locales: en-US, zh-CN, auto.`,
@@ -17,6 +44,7 @@ With no command, zcode opens the full-screen TUI.
 Commands:
   app-server Run the ZCode Protocol stdio app server
   commands   List custom slash commands (\`commands list\`)
+  credentials inspect|recover|clear-accounts  Inspect or repair local credentials offline
   doctor     Inspect runtime and packaging assumptions
   login [zai|bigmodel]  Sign in through browser authorization
   logout     Remove the shared Z.AI login credentials
