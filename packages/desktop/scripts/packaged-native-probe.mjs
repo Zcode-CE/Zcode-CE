@@ -132,7 +132,12 @@ if (import.meta.main) {
     process.stdout.write("ok", () => process.exit(0));
   } catch (error) {
     // 原生错误可能含账户信息，不能把错误对象或输入原样传出。
-    const reason = error instanceof ProbeFailure ? error.message : "加载或调用包内原生模块失败";
+    const reason =
+      error instanceof ProbeFailure
+        ? error.message
+        : ["MODULE_NOT_FOUND", "ERR_DLOPEN_FAILED", "ENOENT"].includes(error.code)
+          ? `加载包内原生模块失败：${error.code}`
+          : "调用包内原生模块失败";
     process.stdout.write(`error:${reason}`, () => process.exit(1));
   }
 }

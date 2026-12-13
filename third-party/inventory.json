@@ -386,7 +386,7 @@
     "apps/zcode-cli/packages/spreadsheets-plugin/test/fixtures/soffice-fake.cjs": "6b6819686ff4e8d0c4f32389b72edd8a79521fca19d5b38cb869be98d18e96d3",
     "apps/zcode-cli/packages/spreadsheets-plugin/test/lib/blank-render-support.mjs": "5213488009fd98d978c58338a86c570917af9dfb8210dfa4277ab9b646e7fd4f",
     "apps/zcode-cli/packages/spreadsheets-plugin/test/lib/render-sequence.mjs": "325e3aa1e2d3876f4ca8b721d10f201f79faf3a631e8b34c03b87934aa388810",
-    "apps/zcode-cli/packages/spreadsheets-plugin/test/officeE2eBlankRender.test.mjs": "ac1fc70b52b1d9485df4292c4040531d6fcda97194efa412bbdadc58e3eee4d9",
+    "apps/zcode-cli/packages/spreadsheets-plugin/test/officeE2eBlankRender.test.mjs": "7b69eff2aa534188a0ba4e8a55856eb73d2ed6d023e116ffcee29a8d5edf4933",
     "apps/zcode-cli/packages/spreadsheets-plugin/test/renderSequenceGuard.test.mjs": "bddff5e3b2f30bfb33a933264e8f8da939a6f2427ad955bceeb23aaeda3fedce",
     "apps/zcode-cli/packages/superpowers-plugin/LICENSE": "a37e0e9697144819e1d965176ac4ae5bc3fa02d11e7812036bbcadf6dafe2400",
     "apps/zcode-cli/packages/swift-bridge/package.json": "958674fcd44c789564ee672b0e6c687f1f900f4286174280700ddfb442d23906",
@@ -27417,7 +27417,7 @@
         },
         {
           "file": "apps/zcode-cli/packages/spreadsheets-plugin/test/officeE2eBlankRender.test.mjs",
-          "sha256": "ac1fc70b52b1d9485df4292c4040531d6fcda97194efa412bbdadc58e3eee4d9"
+          "sha256": "7b69eff2aa534188a0ba4e8a55856eb73d2ed6d023e116ffcee29a8d5edf4933"
         },
         {
           "file": "apps/zcode-cli/packages/spreadsheets-plugin/test/renderSequenceGuard.test.mjs",

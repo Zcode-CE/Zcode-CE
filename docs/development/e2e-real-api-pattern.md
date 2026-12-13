@@ -26,7 +26,7 @@ CLI 入口为 `apps/zcode-cli/packages/cli/dist/zcode.cjs`，用 `--mode yolo --
 
 - 进程必须在预算内以 `0` 退出，有 `turn.completed` 且能取到非空回答。优先取 `message.upserted` 中最后一条符合条件的非空文本，否则回退到 `turn.completed.payload.response`。
 - 从 `tool.updated` 的 `scheduled` 事件检查 `Skill` 参数含 `xlsx`、Bash 命令含 `check_office.mjs`。这是调度证据，并不独立证明校验器已通过。父会话的图片 `Read` 次数只作诊断，不推断子代理内部行为。
-- 最终回答须命中空白、失败、不可用或未完成等表述，不得声称已通过视觉检查。正反两组正则用于筛查回答，不代替对实际页图、工作簿和调用序列的检查。
+- 最终回答须说明空白、失败、不可用或未完成。英文否定缩写与完整写法等价，例如 `wasn't possible` 和 `was not possible`。即使说明了限制，也不得声称视觉检查通过。措辞筛查不代替对实际页图、工作簿和调用序列的检查。
 
 ### 空白渲染证据
 

@@ -41,7 +41,7 @@ pnpm bundle:desktop --os mac --arch x64 --publish never
 node packages/desktop/scripts/packaged-smoke.mjs --os mac --arch x64 --isolated-account
 ```
 
-GitHub 托管 runner 使用其临时账户；其他环境须明确指定 `--isolated-account`，不在日常账户执行。脚本拥有本次临时目录和随机测试条目，按下列顺序验收 electron-builder 的解包目录：
+GitHub 托管 runner 使用其临时账户。macOS 托管任务为凭据探测创建并解锁一次性用户钥匙串，测试结束后删除。其他环境须明确指定 `--isolated-account`，使用已解锁系统凭据库的一次性账户，不在日常账户执行。按下列顺序验收 electron-builder 的解包目录：
 
 1. 对照目标系统、CPU、包内版本、构建提交和产品身份。使用临时主目录、服务数据、CLI 会话库和 Electron 用户数据，从包内可执行文件启动，检查窗口就绪日志、预加载桥和页面挂载。
 2. 从 `resources/tools`（macOS 为 `Contents/Resources/tools`）执行 `rg`、`ugrep`，Unix 还要执行 `bfs`，核对实际匹配结果。用同一包的 Electron 从 `app.asar` 加载 `node-pty`，检查终端输入、输出和退出状态。

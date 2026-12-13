@@ -16,6 +16,10 @@ const exec = promisify(execFile);
 const startup = resolve(import.meta.dirname, "../../../scripts/desktop-startup-smoke.mjs");
 const nativeProbe = join(import.meta.dirname, "packaged-native-probe.mjs");
 
+function isHostedRunner(env) {
+  return env.GITHUB_ACTIONS === "true" && env.RUNNER_ENVIRONMENT === "github-hosted";
+}
+
 export function assertSmokeRunner({ os, arch, isolatedAccount }, runner = process) {
   const packaged = resolvePackagedDesktopPaths(os, arch, runner.env);
   const host = `${runner.platform}-${runner.arch}`;
@@ -25,9 +29,7 @@ export function assertSmokeRunner({ os, arch, isolatedAccount }, runner = proces
   if (runner.platform === "win32" && runner.env.PROCESSOR_ARCHITEW6432) {
     throw new Error("Windows 验收需要原生架构，不能使用转译进程");
   }
-  const hosted =
-    runner.env.GITHUB_ACTIONS === "true" && runner.env.RUNNER_ENVIRONMENT === "github-hosted";
-  if (!hosted && !isolatedAccount) {
+  if (!isHostedRunner(runner.env) && !isolatedAccount) {
     throw new Error("请在一次性系统账户执行并指定 --isolated-account，不要使用日常账户");
   }
   if (runner.platform === "linux" && !runner.env.DBUS_SESSION_BUS_ADDRESS) {
@@ -159,6 +161,38 @@ export async function verifyCredentialRoundTrip(probe) {
   if (failure) throw failure;
 }
 
+async function verifyPackagedKeyring(packaged, cwd, env) {
+  // macOS 按用户域查默认钥匙串。启动测试的空 HOME 没有登录钥匙串，凭据探测只使用一次性账户。
+  const mac = process.platform === "darwin";
+  const probeEnv = mac ? { ...env, HOME: process.env.HOME } : env;
+  const probe = (operation, credentials) =>
+    runNativeProbe(packaged, cwd, probeEnv, operation, credentials);
+  if (!mac || !isHostedRunner(process.env)) return verifyCredentialRoundTrip(probe);
+
+  // 仅托管 runner 可以切换默认钥匙串；不依赖镜像的登录钥匙串已解锁。
+  const keychain = join(env.HOME, "smoke.keychain-db");
+  const password = randomBytes(32).toString("hex");
+  async function security(command, ...args) {
+    try {
+      await exec("/usr/bin/security", [command, ...args, keychain], {
+        env: probeEnv,
+        timeout: 10_000,
+      });
+    } catch {
+      // execFile 的异常含完整参数，不能把临时口令带入 CI 日志。
+      throw new Error(`测试钥匙串 ${command} 失败`);
+    }
+  }
+  await security("create-keychain", "-p", password);
+  try {
+    await security("default-keychain", "-d", "user", "-s");
+    await security("unlock-keychain", "-p", password);
+    await verifyCredentialRoundTrip(probe);
+  } finally {
+    await security("delete-keychain");
+  }
+}
+
 async function smokeDesktopPackage(packaged) {
   const home = await mkdtemp(join(tmpdir(), "zcode-packaged-smoke-"));
   try {
@@ -180,9 +214,7 @@ async function smokeDesktopPackage(packaged) {
     );
     process.stdout.write(stdout);
     await checkSearch(packaged.resourcesDir, cwd, env);
-    const probe = (operation, credentials) =>
-      runNativeProbe(packaged, cwd, env, operation, credentials);
-    await probe("pty");
+    await runNativeProbe(packaged, cwd, env, "pty");
     console.log("[desktop] 包内终端输入、输出与退出正常");
     // Ctrl+C 可能同时终止写进程；父进程仍需启动删除进程并回收临时目录。
     let interrupted = false;
@@ -192,7 +224,7 @@ async function smokeDesktopPackage(packaged) {
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
     try {
-      await verifyCredentialRoundTrip(probe);
+      await verifyPackagedKeyring(packaged, cwd, env);
       if (interrupted) throw new Error("系统密钥库验收被中断");
     } finally {
       process.off("SIGTERM", onSignal);
