@@ -23,10 +23,7 @@
 - 本项目的 GitHub Releases 安装包通过 `ZCODE_CDN_BASE_URL` 指向社区 CDN `https://cdn.wsdaxl.tech`。安装包不含远端运行时，首次连接需要发布根提供与客户端**完全同版本**的清单和组件。
 - 从源码构建且没有配置发布根时，客户端使用官方 CDN `https://cdn-zcode.z.ai`。CE 版本请按 §3 指向提供对应资产的发布根。
 
-**社区 CDN 核对（2026-12-12，Linux 和 macOS 各含 x64、arm64）**：
-
-- [稳定版 `3.17.2-ce.1`](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v3.17.2-ce.1)：四份清单的版本和平台均匹配，24 个组件下载后 SHA-256 均与清单一致。示例：[Linux x64 清单](https://cdn.wsdaxl.tech/3.17.2-ce.1/manifest-linux-x64.json)。
-- `4.2.0-ce.1`（2026-12-13 发版前核对）：四份清单均返回 HTTP 404（[Linux x64 地址](https://cdn.wsdaxl.tech/4.2.0-ce.1/manifest-linux-x64.json)）。分发客户端前需[单独发布同版本组件](../operations/remote-assets-cdn.md#12-用-github-actions-手动发布)。§5.2 的预览版实测不能替代正式版的公开下载验证。
+**社区 CDN 核对（2026-12-13）**：[稳定版 `4.2.0-ce.1`](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v4.2.0-ce.1) 的[发布清单](https://cdn.wsdaxl.tech/4.2.0-ce.1/publish.json)覆盖 Linux 和 macOS 的 x64、arm64。四份平台清单的版本、架构和挂载位置匹配。Linux 每个架构 7 个组件，macOS 每个架构 5 个；24 个文件下载后的大小和 SHA-256 均与清单一致。发布客户端前仍需[单独发布同版本组件](../operations/remote-assets-cdn.md#12-用-github-actions-手动发布)。
 
 社区 CDN 是本项目自建的对象存储 + 自定义域名：**不中继请求**（客户端直连该域名，我们不转发你的流量），
 **不采集遥测**；资产请求只带 HTTP 客户端默认头，不带设备标识、账号或 Cookie。
@@ -184,7 +181,7 @@ sequenceDiagram
     C->>H: 关闭通知
 ```
 
-**旧版兼容性（2026-12-13，Linux x64）**：当前客户端在 OpenSSH 回环连接 `3.17.2-ce.1` 组件，首帧读取和连接后立即关闭均以 0 退出。绕过客户端、在 ACK 后直接关闭输入，旧服务端会错过初始化期间的 EOF，5 秒内收不到退出通知，因此旧包整体验收仍失败。`4.2.0-alpha.ce.1` 本地构建三项均通过。
+**旧版兼容性（2026-12-13，Linux x64）**：当前客户端在 OpenSSH 回环连接 `3.17.2-ce.1` 组件，首帧读取和连接后立即关闭均以 0 退出。绕过客户端、在 ACK 后直接关闭输入，旧服务端会错过初始化期间的 EOF，5 秒内收不到退出通知。`4.2.0-ce.1` 公开组件通过上述三项检查。
 
 ### 5.2 真实远端
 
@@ -205,15 +202,15 @@ Docker 和 WSL 使用本地下载后上传，远端不需要访问发布根。
 
 下载缓存与安装目录分别校验。以 `glm` 为例，Agent 入口和 `packages/` 来自同一个组件。安装目录缺少插件文件时，用同一摘要的完整缓存恢复，不重新下载；缓存内也缺文件才重新下载。检查时以归档内的 `packages/` 为插件根，不能把组件根下的同名文件当作有效插件。强制刷新不复用旧缓存。
 
-**真实后端实测（2026-12-12，Linux x64，`4.2.0-alpha.ce.1`）**：使用 §4 装配的同一发布根、独立空缓存和临时 HOME，通过 `createRemoteBackend` → `connectRemote` 连接。下表统计首次部署请求，均为 HTTP 200。目录大小用 `du -sb ~/.zcode/server` 计算，含远端下载模式保留的 `asset-cache/`，不含安装时所需的临时空间。
+**后端实测（2026-12-13，Linux x64，`4.2.0-ce.1`）**：从社区 CDN 下载并核验文件后，在隔离网络内按原路径提供 HTTP 镜像。各场景使用独立空缓存和临时 HOME，通过 `createRemoteBackend` → `connectRemote` 连接。首次部署请求均返回 HTTP 200。目录大小用 `du -sb ~/.zcode/server` 计算，含远端下载模式保留的 `asset-cache/`，不含安装临时空间。
 
 | 目标与下载方式                        | 客户端请求                  | 远端操作                   | 远端目录大小 |
 | ------------------------------------- | --------------------------- | -------------------------- | ------------ |
-| OpenSSH 10.6p2 回环，本地下载后上传   | 1 份清单、7 个组件 GET      | SFTP 上传                  | 165.9 MiB    |
-| OpenSSH 10.6p2 回环，远端服务器下载   | 1 份清单 GET、7 个组件 HEAD | `curl` 下载 7 个组件并校验 | 341.2 MiB    |
-| Docker Engine 29.10.1，本地下载后上传 | 1 份清单、7 个组件 GET      | `docker exec -i` 写入容器  | 165.9 MiB    |
+| OpenSSH 10.6p2 回环，本地下载后上传   | 1 份清单、7 个组件 GET      | SFTP 上传                  | 169.0 MiB    |
+| OpenSSH 10.6p2 回环，远端服务器下载   | 1 份清单 GET、7 个组件 HEAD | `curl` 下载 7 个组件并校验 | 362.6 MiB    |
+| Docker Engine 29.10.1，本地下载后上传 | 1 份清单、7 个组件 GET      | `docker exec -i` 写入容器  | 169.0 MiB    |
 
-三条链路都在远端用 Node `v22.16.0` 启动了 `zcode-server`，握手版本为 `4.2.0-alpha.ce.1`。`node`、`zcode-server.cjs` 和 `agents/glm/zcode.cjs` 的 SHA-256 均与本地装配源一致。
+三条链路都在远端用 Node `v22.16.0` 启动了 `zcode-server`，握手版本为 `4.2.0-ce.1`。`node`、`zcode-server.cjs` 和 `agents/glm/zcode.cjs` 的 SHA-256 均与公开归档内的对应文件一致。
 
 每条链路连接两次：首次握手后立即调用 `fileService.readFileRange`，从 `首帧.bin` 读回 `00 ff 0a 80` 后关闭；复用部署再连一次，握手后立即关闭。两次 `disposeAndWait()` 均收到退出码 0。这里验证的是 stdio 链路，不含 SSH 常驻会话、桌面交互或 WSL。
 

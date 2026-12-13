@@ -79,7 +79,7 @@ test("darwin 正式包无 feed 覆盖：init 不发请求、不注册 IPC，手�
     assert.equal(
       stubAutoUpdater.checkForUpdatesCalls,
       0,
-      "darwin 正式包不得发起 checkForUpdates（对 github provider 请求 latest-mac.yml 必然 404）",
+      "macOS 正式包使用默认更新源时不得发起自动检查",
     );
     assert.equal(stubIpcMain.handlers.size, 0, "跳过态不得注册任何更新 IPC handler");
     assert.equal(stubIpcMain.onListeners.size, 0, "跳过态不得注册任何更新 IPC listener");
@@ -89,7 +89,7 @@ test("darwin 正式包无 feed 覆盖：init 不发请求、不注册 IPC，手�
     assert.deepEqual(
       sent,
       [{ channel: PlatformChannels.UpdateCheckResult, payload: { kind: "unsupported-platform" } }],
-      "手动检查必须回传 unsupported-platform，而不是把请求打到打不通的地址",
+      "手动检查必须回传 unsupported-platform",
     );
     assert.equal(stubAutoUpdater.checkForUpdatesCalls, 0, "手动检查不发起网络请求");
   });

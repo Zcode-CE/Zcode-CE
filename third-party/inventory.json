@@ -411,7 +411,7 @@
     "packages/desktop/package.json": "d2ce1d4007b6f64c7ec2edfc3a9d40100426e926c7a6a50d02831126d4f0c561",
     "packages/desktop/src/host/index.ts": "ed045093b727c191c9d5e2d362330ace5971f2bd022ba7a4660d1aa20f8248d4",
     "packages/desktop/src/host/windowRemoteConnectionRegistry.ts": "7609082d12ba5e05c786390b82eb6b49bf8f553b389b62f8fc804c6d1e0fb1da",
-    "packages/desktop/src/main/autoUpdater.ts": "fa0665b8fbe7dc7eba4c3720af753fdf48ff8b7e38d1bcb994f6970643213e9e",
+    "packages/desktop/src/main/autoUpdater.ts": "37e2889a30666c22729203ac4035047e871d1bbea0aac574c98636736f198552",
     "packages/desktop/src/main/desktopMainIpcHelpers.ts": "95c0f81bca903c6ee5de54b0cbcd4bf218af9838976c1e386f62baaaf9788585",
     "packages/desktop/src/main/desktopMainIpcPlatform.ts": "3a41653e24c321396abde2b23e7b3e2d53e3f1bf0811ab96f46f235f31a05a77",
     "packages/desktop/src/main/desktopMainIpcRemote.ts": "0124931d68947d9e09be0dac3413a0d6411a447c85d19cf4002e3aa0d4fe2924",
@@ -29010,7 +29010,7 @@
         },
         {
           "file": "packages/desktop/src/main/autoUpdater.ts",
-          "sha256": "fa0665b8fbe7dc7eba4c3720af753fdf48ff8b7e38d1bcb994f6970643213e9e"
+          "sha256": "37e2889a30666c22729203ac4035047e871d1bbea0aac574c98636736f198552"
         },
         {
           "file": "packages/desktop/src/main/desktopOAuthDeepLink.ts",

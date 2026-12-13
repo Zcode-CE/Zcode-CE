@@ -2,14 +2,16 @@
 
 ## 基线
 
-2026-12-12 核对。这里记录来源和 CE 的实际覆盖范围，不把源码版本当成发行状态。
+上游资料核对日期：2026-12-12。CE 发行渠道核对日期：2026-12-14。源码版本与可下载版本分开记录。
 
-| 来源                                                                                         | 核对结果                                                                                                                                     |
-| -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| [开源主线](https://github.com/zai-org/ZCode/commit/82a618d43999f50b22115cfba5d602ec2c6b9e8b) | `82a618d4`，根版本 4.2.0，CLI 0.18.4；[最新标签](https://github.com/zai-org/ZCode/tags)仍为 `v4.0.0`（`a4b44451`）。                         |
-| [官方发行渠道](https://zcode.z.ai/cn/changelog)                                              | 桌面稳定通道 4.2.0，Linux 仍标 Beta。公告、开源提交与二进制发布日期分别记录。                                                                |
-| CE 源码                                                                                      | 基于 4.2 准备社区正式版，版本见[根清单](../../package.json)。CLI 保持独立版本。                                                              |
-| [CE 稳定下载](https://github.com/Zcode-CE/Zcode-CE/releases/latest)                          | 核对时为 `v3.17.2-ce.1`。`v4.0.0-ce.1` 有标签，但[打包失败](https://github.com/Zcode-CE/Zcode-CE/actions/runs/45642840618)，不作为安装来源。 |
+| 来源                                                                                         | 核对结果                                                                                                                                                                                                                           |
+| -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [开源主线](https://github.com/zai-org/ZCode/commit/82a618d43999f50b22115cfba5d602ec2c6b9e8b) | `82a618d4`，根版本 4.2.0，CLI 0.18.4；[最新标签](https://github.com/zai-org/ZCode/tags)仍为 `v4.0.0`（`a4b44451`）。                                                                                                               |
+| [官方发行渠道](https://zcode.z.ai/cn/changelog)                                              | 桌面稳定通道 4.2.0，Linux 仍标 Beta。公告、开源提交与二进制发布日期分别记录。                                                                                                                                                      |
+| CE 源码                                                                                      | 基于上游 4.2，当前版本见[根清单](../../package.json)。CLI 独立版本。                                                                                                                                                               |
+| [CE 稳定下载](https://github.com/Zcode-CE/Zcode-CE/releases/latest)                          | [`v4.2.0-ce.1`](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v4.2.0-ce.1)（`84a2823f`）。[发行构建](https://github.com/Zcode-CE/Zcode-CE/actions/runs/49132678101)覆盖 Windows x64、Linux x64、macOS Intel 和 Apple Silicon。 |
+| [无头服务](../operations/headless-server.md)                                                 | `zcode-ce@next` 为 `4.2.0-ce.1`，`latest` 为 `3.14.3-ce.3`。安装指定版本可用 `npx -y zcode-ce@4.2.0-ce.1 --web`。                                                                                                                  |
+| [Arch Linux](https://aur.archlinux.org/packages/zcode-ce-bin)                                | `zcode-ce-bin 4.2.0.ce.1-1`，使用同版 GitHub Release 的 pacman 包。                                                                                                                                                                |
 
 [移植方法与来源登记](upstream-diff.md) · [待办与决策](backlog.md) · [发布流程](../operations/release.md)
 
@@ -19,7 +21,7 @@
 
 - 已移植：前台记忆文件写入服从会话权限，改写目标后重新判定；Windows 创建文件锁遇到删除中的目录时使用现有等待预算。行为边界见[权限](guarded-mode.md)和[数据目录](../operations/data-layout.md)。
 - 已移植：SFTP 传输完成前通道关闭时立即报告失败；CLI 与服务端对超过 1,024 个 UTF-16 码元的技能描述安全截断并告警，保留技能和源文件。
-- CE 修复：同一任务多端订阅时按单次实时广播去重，释放空的工具投影；Windows 搜索工具 ZIP 解包、macOS 排除非目标 keyring、桌面构建复用已准备的资源。跨系统验收以各平台实际产物为准。
+- CE 修复：同一任务多端订阅时按单次实时广播去重，释放空的工具投影；修复 Windows 搜索工具 ZIP 解包及 macOS 终端启动，凭据库只打包目标平台模块。
 - [命令权限](guarded-mode.md)区分 `uniq` 的输入、输出和动态展开；[Git 自动读取](tool-policy.md)与 CLI 快照统一限制外部过滤器，不改变用户明确发起的暂存和还原。
 - [模型请求](model-list.md)修复孤立 UTF-16 代理项，保留原始历史；兼容 OpenCode Go 路径。工作流拒收损坏的子进程消息，按中断处理。
 - [MCP 连接](mcp-apps.md)默认按会话隔离，表单和 JSON 保留共享选项。切换隔离方式需要重新授权。[本地链接预览](embedded-browser-permissions.md)区分真实的本机地址与外部域名。

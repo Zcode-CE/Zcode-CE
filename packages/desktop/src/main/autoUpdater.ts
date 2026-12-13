@@ -1521,15 +1521,7 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
   clearDownloadingUpdateState();
   applyDevAutoUpdateRuntimeOverrides();
 
-  // darwin 正式包（无更新源覆盖）：发行的 macOS 包未签名（ad-hoc 签名、不公证），
-  // electron-updater 在 macOS 保持关闭——未签名包不具备自动更新链路所需的签名校验基础，
-  // 新版本经 GitHub Releases 手动获取（spec 136）。
-  // 这里显式跳过：不注册事件、不发起启动检查、不起轮询（用户每启动一次就少一轮无效请求）；
-  // 手动检查入口回传 unsupported-platform（见 checkForUpdateMenuClick），由 renderer 展示
-  // 双语确定性提示「不支持自动更新，请从 GitHub Releases 下载未签名安装包」，
-  // 与「检查失败请重试」严格区分。
-  // 开发态（未打包）与更新源覆盖（镜像 / 自建 feed）不命中本分支：前者是本地 manifest 验证
-  // 链路，后者是另一种部署形态，二者都保持原有行为。
+  // 手动检查由 checkForUpdateMenuClick 返回 unsupported-platform，不注册自动更新事件或轮询。
   if (
     shouldSkipAutoUpdateCheckOnDarwinRelease({
       platform: process.platform,
@@ -1539,7 +1531,7 @@ export async function initAutoUpdater(options: InitAutoUpdaterOptions = {}): Pro
   ) {
     autoUpdateUnavailableOnDarwinRelease = true;
     logger.info(
-      "[auto-update] darwin release build: auto-update unsupported (macOS builds are unsigned, ad-hoc signed and not notarized), skipping update checks; download the unsigned installer from GitHub Releases and allow Gatekeeper on first launch",
+      "[auto-update] macOS release uses ad-hoc signing without notarization; update manually from GitHub Releases",
     );
     return;
   }
