@@ -43,7 +43,7 @@ OpenRouter、本地 Ollama 这类暴露了 `GET {base}/models` 的 Provider 而�
 config/provider/zcode-builtin.json          ← 内置层（只读模板，随版本更新）
         │  builtinModelIds
         ▼
-<用户数据目录>/provider-config.json          ← 个人层（用户覆盖，升级不重置）
+<数据根目录>/.zcode/v2/provider_config.json  ← 个人层（用户覆盖，升级不重置）
         │  hiddenModelIds / personalModelIds / modelOrder
         ▼
 ProviderConfigResolver                      ← 唯一投影点
