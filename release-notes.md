@@ -32,7 +32,7 @@ ZCode-CE 4.2.0-ce.1 是基于上游 4.2 的社区正式版，重点改进历史�
 - Git 自动读取不运行仓库配置的外部转换。修复了 `uniq` 写出文件被误判为只读、中文链接末尾标点进入预览地址及截断文字导致部分模型拒绝请求的问题。
 - 前台写入记忆文件与其他文件遵循同一权限规则。按平台扩展名识别的可执行文件打开前需要确认，默认取消；无扩展名的可执行文件不触发该提示。工作流脚本、窗口导航、自定义 CA 校验及日志脱敏也有改进。
 - 过长的技能描述会截短并告警，正文和源文件不变。SSH 上传中断会返回错误，取消重连后不会再接入旧连接。
-- 修复 Windows 建锁时偶发的权限错误、搜索工具解包失败，以及 macOS 安装包混入其他平台凭据库的问题。
+- 修复 Windows 建锁时偶发的权限错误和搜索工具解包失败。修复 macOS 内置终端无法启动的问题，安装包只保留目标平台的凭据库。
 
 ### 已知限制与反馈
 
@@ -75,7 +75,7 @@ ZCode-CE 4.2.0-ce.1 is a stable community release based on upstream 4.2. It impr
 - Automatic Git reads skip external conversions. Fixed file-writing `uniq` commands being classified as read-only, trailing Chinese punctuation in preview links and requests rejected by some models after text truncation.
 - Foreground memory writes follow normal file permissions. Files identified as executable by their platform-specific extension require confirmation, with Cancel as the default. Extensionless executables do not trigger this prompt. Workflow isolation, window navigation, custom CA validation and log redaction have also been tightened.
 - Long skill descriptions are shortened with a warning. Source files and skill bodies remain intact. Interrupted SSH uploads now report a failure, and canceled reconnects cannot restore a stale connection.
-- Fixed transient Windows lock errors, Windows search tool extraction and the inclusion of unrelated native credential modules in macOS packages.
+- Fixed intermittent lock errors and search tool extraction on Windows. The built-in terminal now starts on macOS, and packages include only the credential module for the target platform.
 
 ### Known limitations and feedback
 

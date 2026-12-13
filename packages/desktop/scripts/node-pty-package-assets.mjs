@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmod } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 
@@ -170,6 +171,16 @@ export function assertPackagedNodePtyPayloadVerified({
   }
 
   return { checked: true, platformKey, digest: packagedDigest };
+}
+
+export async function preparePackagedDesktopNodePty({ resourcesDir, platformKey }) {
+  const result = assertPackagedNodePtyPayloadVerified({ resourcesDir, platformKey });
+  if (!result.checked) throw new Error(result.reason);
+  if (platformKey.startsWith("darwin-")) {
+    // asar 解包不保留 unpacked 文件的执行位。最后一次重打包后、签名前恢复，否则 macOS 无法启动终端。
+    const binary = resolvePackagedNodePtyPrebuildPath({ resourcesDir, platformKey });
+    await chmod(resolve(dirname(binary), "spawn-helper"), 0o755);
+  }
 }
 
 /** 文件 md5（与文档线核验产物时用的口径一致）。 */

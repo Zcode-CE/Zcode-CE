@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmod, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,6 +9,7 @@ const require = createRequire(import.meta.url);
 import test from "node:test";
 import {
   assertPackagedNodePtyPayloadVerified,
+  preparePackagedDesktopNodePty,
   resolveNodePtyPayloadSourcePackageName,
   resolvePackagedNodePtyPrebuildPath,
   resolveSourceNodePtyPrebuildPath,
@@ -48,6 +50,25 @@ function withFakeArtifact(run: (resourcesDir: string, packageRoot: string) => vo
   } finally {
     rmSync(resourcesDir, { recursive: true, force: true });
   }
+}
+
+for (const platformKey of ["darwin-arm64", "darwin-x64"]) {
+  test(`${platformKey} 桌面包拒绝缺失的 spawn-helper 并恢复重打包丢失的执行位`, async (t) => {
+    const resourcesDir = mkdtempSync(join(tmpdir(), "desktop-pty-"));
+    t.after(() => rmSync(resourcesDir, { recursive: true, force: true }));
+    const target = { resourcesDir, platformKey };
+    const source = resolveSourceNodePtyPrebuildPath({ platformKey, sourcePackageName: "node-pty" });
+    const output = dirname(resolvePackagedNodePtyPrebuildPath(target));
+    mkdirSync(output, { recursive: true });
+    cpSync(source, join(output, "pty.node"));
+    await assert.rejects(preparePackagedDesktopNodePty(target), /spawn-helper/);
+
+    const helper = join(output, "spawn-helper");
+    cpSync(join(dirname(source), "spawn-helper"), helper);
+    await chmod(helper, 0o644);
+    await preparePackagedDesktopNodePty(target);
+    if (process.platform !== "win32") assert.equal((await stat(helper)).mode & 0o777, 0o755);
+  });
 }
 
 test("干净产物：通过，并回报校验过的摘要", (t) => {

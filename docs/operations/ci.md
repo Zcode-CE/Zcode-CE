@@ -26,6 +26,7 @@ pnpm bundle:desktop --os linux --arch x64 --publish never
 打包检查按目标而非宿主选择二进制：
 
 - 搜索工具先核对归档 SHA-256，解包后检查文件格式和 CPU。Windows ZIP 不依赖 PowerShell 的解压重载；可在 Linux 校验 PE，但不能代替 Windows 执行。
+- 桌面包须包含目标架构的 `node-pty`。macOS 在最后一次重打包后、签名前将 `pty.node` 同目录下的 `spawn-helper` 设为 `0755`；缺失或无法设置权限时构建失败。Intel 和 Apple Silicon 分别用包内终端验证输入、输出与退出。
 - keyring 的裁剪范围由主包声明的可选依赖决定，包括不在桌面目标列表中的 musl 变体。应用和 Agent 只带目标平台变体；发现混入或缺失时打包失败。
 
 ## 桌面包验收
