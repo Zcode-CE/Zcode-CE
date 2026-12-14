@@ -278,6 +278,8 @@ export const buildCli = async ({
     bundle: true,
     define: {
       __CLI_VERSION__: JSON.stringify(cliVersion),
+      // 共享签发客户端读取 ZCODE_VERSION；只注入 CLI 自身常量会让发布包上报 0.0.0-dev。
+      __ZCODE_VERSION__: JSON.stringify(cliVersion),
     },
     entryPoints: [resolve(cliDirectory, "src/main.ts")],
     // Ink 7 and yoga-layout use top-level await, so the CJS CLI bundle loads the TUI

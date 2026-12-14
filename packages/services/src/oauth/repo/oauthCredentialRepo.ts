@@ -67,6 +67,46 @@ function accessTokenKey(provider: OAuthProviderId): string {
   return `oauth:${provider}:access_token`;
 }
 
+function businessAccessKeys(provider: OAuthProviderId): string[] {
+  const key = accessTokenKey(provider);
+  return provider === BIGMODEL_PROVIDER_ID ? [key, ZCODE_JWT_TOKEN_KEY] : [key];
+}
+
+function businessAccessToken(
+  values: Readonly<Record<string, string | null>>,
+  provider: OAuthProviderId,
+): string | null {
+  const access = values[accessTokenKey(provider)]?.trim().replace(/^Bearer\s+/i, "");
+  if (!access) return null;
+  if (provider !== BIGMODEL_PROVIDER_ID) return access;
+  // 旧 BigModel 登录可能把平台 JWT 当成业务凭据写入；只能用同一快照判断，不能分两次读。
+  const jwt = values[ZCODE_JWT_TOKEN_KEY]?.trim().replace(/^Bearer\s+/i, "");
+  return access === jwt ? null : access;
+}
+
+export async function loadOAuthBusinessAccessToken(
+  credentials: Pick<OAuthSessionCredentialService, "loadMany">,
+  provider: OAuthProviderId,
+): Promise<string | null> {
+  return businessAccessToken(await credentials.loadMany(businessAccessKeys(provider)), provider);
+}
+
+/** PAT 签发后的远端查询也可能横跨命令行或另一 Host 的重新登录。 */
+export async function withOAuthSessionRevision<T>(
+  store: Pick<OAuthSessionCredentialService, "load">,
+  read: (revision: string | null, assertCurrent: () => Promise<void>) => Promise<T>,
+): Promise<T> {
+  const revision = await store.load(OAUTH_SESSION_REVISION_KEY);
+  const assertCurrent = async () => {
+    if (revision !== (await store.load(OAUTH_SESSION_REVISION_KEY))) {
+      throw new Error("project_token_scope_invalidated");
+    }
+  };
+  const result = await read(revision, assertCurrent);
+  await assertCurrent();
+  return result;
+}
+
 function refreshTokenKey(provider: OAuthProviderId): string {
   return `oauth:${provider}:refresh_token`;
 }
@@ -221,15 +261,27 @@ export class OAuthCredentialRepo {
     return provider ? this.readUserProfile(snapshot, provider) : null;
   }
 
-  /** 个人套餐只用业务 access。BigModel 旧记录可能是 JWT 镜像，不能把它送到业务域。 */
-  async loadAccessToken(provider: OAuthProviderId): Promise<string | null> {
-    const key = accessTokenKey(provider);
-    const values = await this.credentialService.loadMany(
-      provider === BIGMODEL_PROVIDER_ID ? [key, ZCODE_JWT_TOKEN_KEY] : [key],
-    );
-    const access = values[key]?.trim();
-    if (!access || access === values[ZCODE_JWT_TOKEN_KEY]?.trim()) return null;
-    return access;
+  loadAccessToken(provider: OAuthProviderId): Promise<string | null> {
+    return loadOAuthBusinessAccessToken(this.credentialService, provider);
+  }
+
+  /** 账号、业务凭据和版本必须来自一次读取；不能用新登录的身份为上一账号签发项目令牌。 */
+  async loadProjectSession(provider: OAuthProviderId): Promise<{
+    accountId: string;
+    loginToken: string;
+    revision: string | null;
+  } | null> {
+    const values = await this.credentialService.loadMany([
+      ACTIVE_PROVIDER_KEY,
+      OAUTH_SESSION_REVISION_KEY,
+      userInfoKey(provider),
+      ...businessAccessKeys(provider),
+    ]);
+    if (values[ACTIVE_PROVIDER_KEY] !== provider) return null;
+    const accountId = parseStoredUserProfile(values[userInfoKey(provider)], provider)?.id.trim();
+    const loginToken = businessAccessToken(values, provider);
+    if (!accountId || accountId === "unknown" || !loginToken) return null;
+    return { accountId, loginToken, revision: values[OAUTH_SESSION_REVISION_KEY] ?? null };
   }
 
   async loadTokenSet(provider: OAuthProviderId): Promise<OAuthTokenSet | null> {
@@ -345,11 +397,6 @@ export class OAuthCredentialRepo {
   ): OAuthUserProfile | null {
     assertReadable(snapshot, userInfoKey(provider));
     return parseStoredUserProfile(snapshot.values[userInfoKey(provider)], provider);
-  }
-
-  /** 主动退出可以清掉已确认的损坏会话，但不能猜测其账号去清理派生密钥。 */
-  readLogoutIdentity(snapshot: OAuthCredentialSnapshot, provider: OAuthProviderId): string | null {
-    return parseStoredUserProfile(snapshot.values[userInfoKey(provider)], provider)?.id ?? null;
   }
 
   readZcodeJwtToken(snapshot: OAuthCredentialSnapshot): string | null {

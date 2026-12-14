@@ -130,6 +130,8 @@ Linux 固定 `secret-service`。没有 DBus 会话（典型的无头/SSH 场景�
 
 Host 在切换 WAL 前校验任务索引账本，取得写锁后复查。迁移、维护和连接关闭都成功才报告就绪。多步失败时保留首个错误；仅关闭失败也会中止启动。关闭失败不会撤销已提交的迁移。
 
+官方版和 CE 共用数据目录时，任务索引可能包含官方 `0006_task_group_admissions`。CE [校验已有记录和表结构](../development/workspace-registry.md#8-存储与升级)后保留分组信息。若仍提示格式不兼容，请复制诊断信息，退出所有实例，备份整个目录并使用兼容版本。不要删除迁移记录或重建 `tasks-index.sqlite`，否则可能丢失置顶和分组。
+
 ## 会话库版本与回退
 
 CE 启动时将会话库升级到 `0027_session_owner_project_path`。会话和删除凭据分别新增可空的所属项目路径；不批量认领历史会话。详见[会话归属与删除预检](../development/project-model.md#6-会话归属与删除预检)。未知的更高版本在写入前报 `schema_too_new`。
@@ -156,7 +158,7 @@ ELECTRON_RUN_AS_NODE=1 /opt/ZCode-CE/zcode-ce /opt/ZCode-CE/resources/glm/zcode.
 
 1. 优先解锁系统凭据库、找回原密钥或从备份恢复。密钥不匹配、无权限、来源异常和不支持的加密格式都会阻止写入。无头包不能代替桌面系统凭据库。
 2. `zcode credentials recover` 显示保留和移除数量。输入 `RECOVER` 移除不可读项；容器无法解析或原密钥确实丢失时，只有输入 `RESET` 才会重建容器或移除失钥项。它不能解密丢失的数据。其他输入取消。
-3. 无法辨认原账号且确实要移除其残留连接时，单独运行 `zcode credentials clear-accounts`。输入 `CLEAR ACCOUNTS` 会清除**所有账号连接身份与动态 API 密钥**，包括仍能使用的连接。不清除 OAuth 登录，也不撤销服务端密钥。
+3. 无法辨认原账号且确实要移除其残留连接时，单独运行 `zcode credentials clear-accounts`。输入 `CLEAR ACCOUNTS` 会清除**所有账号连接身份、认证来源、项目定位缓存与账号关联的 API 密钥**，包括仍能使用的连接。不清除 OAuth 登录，也不撤销服务端密钥。
 
 写入前会在凭据文件旁生成私有 `credentials.json.recovery-*` 备份目录，包含原件和已有的 `credential-source`，不含主密钥。请勿上传。需要撤销时，先停写并另存当前文件，再按原路径恢复备份及配套密钥；不要回写旧代次文件。重启后为受影响的连接重新登录或配置密钥。
 

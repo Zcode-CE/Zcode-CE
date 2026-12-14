@@ -24,6 +24,7 @@ import {
   ApiError,
   BUILTIN_MODEL_PROVIDER_IDS,
   isCodingPlanModelProviderId,
+  getModelProviderFamilySpec,
   isStartPlanModelProviderId,
   isZaiCodingPlanProviderId,
   buildBigModelApiUrl,
@@ -32,7 +33,8 @@ import {
 } from "@zcode/shared";
 import type { ProviderFamilyDomain } from "@zcode/shared";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
-import type { ICredentialService } from "../../credential/credential.js";
+import type { LocalCredentialService } from "../../credential/credential.js";
+import { loadOAuthBusinessAccessToken } from "../../oauth/repo/oauthCredentialRepo.js";
 import type { IAccountRequestAuthService } from "../../model-provider/accountRequestAuthService.js";
 import { readApiJson } from "../../providers/api/apiJson.js";
 import { readEnv } from "../../oauth/providers/configUtils.js";
@@ -132,7 +134,7 @@ interface BigModelUsageQuotaProviderOptions {
   resolveApiAuthorization?: (
     request: UsageApiAuthorizationRequest,
   ) => Promise<UsageApiAuthorization | null>;
-  credentialService?: Pick<ICredentialService, "load">;
+  credentialService?: Pick<LocalCredentialService, "load" | "loadMany">;
   env?: NodeJS.ProcessEnv;
   /**
    * 官方 Server MCP 的凭证来源。缺省时 entitlement 快照的 mcpQuota 恒为 null，
@@ -154,9 +156,7 @@ interface ResolvedQuotaAuthorization {
 interface TeamPlanContext {
   organizationId: string;
   projectId: string;
-  // Team Plan 用量查询在 zai/bigmodel 两个 family 上对称存在，
-  // 但复制团队项目 API Key 的 host、OAuth token key、鉴权 header 都按 family 分离。
-  // 这里必须带上 family，下游 resolveTeamPlanProjectApiKey 才能选对 zai/bigmodel 的业务域名和 token。
+  // 团队订阅接口沿用对应业务域的登录凭据，monitor 接口只接受该项目的请求令牌。
   family: ProviderFamilyDomain;
 }
 
@@ -178,7 +178,7 @@ export class BigModelUsageQuotaProvider {
     "resolveAccessCurrent" | "resolveCurrent" | "assertCurrent"
   >;
   private readonly resolveApiAuthorization?: BigModelUsageQuotaProviderOptions["resolveApiAuthorization"];
-  private readonly credentialService?: Pick<ICredentialService, "load">;
+  private readonly credentialService?: Pick<LocalCredentialService, "load" | "loadMany">;
   private readonly env: NodeJS.ProcessEnv;
   private readonly officialMcpCredentialSource?: OfficialMcpCredentialSource;
 
@@ -216,7 +216,7 @@ export class BigModelUsageQuotaProvider {
     const generatedAt = Date.now();
     const teamContext = accountAccess ? resolveTeamPlanContext(accountAccess) : null;
     const providerId = request.preferredProviderId?.trim() ?? "";
-    // 团队权益不以调用 Key 为前置条件；即使 Key 创建/复制失败也保留已确认的订阅。
+    // 团队订阅与项目令牌独立；签发失败也保留服务端明确返回的权益。
     const teamEntitlement = teamContext
       ? await fetchBigModelSubscriptionSummary({
           apiClient: this.apiClient,
@@ -227,9 +227,9 @@ export class BigModelUsageQuotaProvider {
               ? buildZaiQuotaUrl(this.env)
               : buildBigModelQuotaUrl(this.env)),
           teamContext,
-          businessToken: await this.credentialService?.load(
-            `oauth:${teamContext.family}:access_token`,
-          ),
+          businessToken: this.credentialService
+            ? await loadOAuthBusinessAccessToken(this.credentialService, teamContext.family)
+            : null,
           timeoutMs: REQUEST_TIMEOUT_MS,
         })
       : null;
@@ -242,8 +242,9 @@ export class BigModelUsageQuotaProvider {
         allowEnvApiKey: request.allowEnvApiKey,
       });
     } catch (error) {
+      // 个人订阅要靠项目令牌才能查询。签发失败不是未配置，更不能当作空快照发布。
+      if (!teamEntitlement && accountAccess) throw error;
       log.warn(undefined, "读取用量凭据失败，保留独立订阅判定", {
-        error: error instanceof Error ? error.message : String(error),
         preferredProviderId: providerId,
       });
     }
@@ -687,8 +688,7 @@ export class BigModelUsageQuotaProvider {
       allowEnvApiKey: false,
     });
     if (!resolved) {
-      // Coding Plan 用量现在直接使用对应 Coding Plan provider 的 API Key。
-      // 缺少 key 时不能回退普通 API Key、环境变量、OAuth 或本地 App Usage。
+      // 账号用量只能用当前项目令牌，不能回退到手工 Key、环境变量或本地 App Usage。
       throw new Error(resolveCodingPlanApiKeyError(request.preferredProviderId));
     }
 
@@ -837,7 +837,12 @@ export class BigModelUsageQuotaProvider {
       allowEnvApiKey?: boolean;
     } = {},
   ): Promise<ResolvedQuotaAuthorization | null> {
-    if (request.allowEnvApiKey !== false && request.requirePreferredProvider !== true) {
+    const providerId = request.preferredProviderId?.trim() ?? "";
+    if (
+      !isCodingPlanModelProviderId(providerId) &&
+      request.allowEnvApiKey !== false &&
+      request.requirePreferredProvider !== true
+    ) {
       const envApiKey =
         readEnv(this.env, "ZCODE_BIGMODEL_USAGE_API_KEY") ??
         readEnv(this.env, "BIGMODEL_USAGE_API_KEY");
@@ -854,10 +859,18 @@ export class BigModelUsageQuotaProvider {
       }
     }
 
-    const providerId = request.preferredProviderId?.trim() ?? "";
     const accountAccess = await this.resolveRequestAccountAccess(request.accountAccess);
     if (providerId && isCodingPlanModelProviderId(providerId)) {
       if (!accountAccess) return null;
+      // 用量 URL 按 providerId 选域，令牌按访问上下文签发；两者不一致时不能跨域发凭据。
+      const spec = getModelProviderFamilySpec(accountAccess.family);
+      const expected =
+        accountAccess.planKind === "team-coding-plan"
+          ? spec.teamCodingPlanProviderId
+          : accountAccess.planKind === "individual-coding-plan"
+            ? spec.individualCodingPlanProviderId
+            : spec.startPlanProviderId;
+      if (providerId !== expected) throw new Error("coding_plan_account_mismatch");
       const auth = await this.accountRequestAuthService.resolveCurrent({
         providerId,
         accountAccess,
@@ -1151,7 +1164,7 @@ function buildUsageEntitlementContext(
 function createBigModelUsageHeaders(resolved: ResolvedQuotaAuthorization): Record<string, string> {
   const headers: Record<string, string> = {
     // monitor 接口要求 authorization 直接传完整凭据。
-    // 普通用量和 Coding Plan 用量都走 API Key，不能额外加 Bearer 前缀。
+    // 手工 Key 与账号项目令牌均不得截断或额外加 Bearer 前缀。
     authorization: resolved.authorization,
   };
   if (resolved.teamContext) {

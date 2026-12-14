@@ -195,7 +195,7 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
         const result = await deps.logout();
         return {
           mode: deps.getMode?.(),
-          response: `Logged out from Coding Plan accounts. Credentials: ${result.credentialsPath}`,
+          response: `Signed out of Coding Plan OAuth accounts. Manual API keys were kept. Credentials: ${result.credentialsPath}`,
         };
       }
 

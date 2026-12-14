@@ -1764,5 +1764,44 @@
       "packages/services/src/zcode-agent/zcodeTaskIndexTopic.ts",
       "apps/zcode-cli/packages/adapters/src/skills/scan.ts"
     ]
+  },
+  {
+    "id": "ZCode project access tokens and task group admissions (Z.ai)",
+    "referenceRevision": "82a618d43999f50b22115cfba5d602ec2c6b9e8b",
+    "source": "https://raw.githubusercontent.com/zai-org/ZCode/82a618d43999f50b22115cfba5d602ec2c6b9e8b/LICENSE",
+    "file": "third-party/upstream/606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b.txt",
+    "sha256": "606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b",
+    "importRevision": "82a618d43999f50b22115cfba5d602ec2c6b9e8b",
+    "provenance": "From zai-org/ZCode. Imported the shared project token client, response schema, cache and API key usage constants. Adapted the shared exports, provider provisioning v2 rule, Host client, team key handling, CLI login, request-time credentials and standalone account runtime (including standalone-project-token.ts). Task index compatibility and fixture adapt packages/services/src/task-groups/migration-v6.ts and repository.ts without installing the upstream migration on fresh CE databases.",
+    "roots": [
+      "packages/shared/src/api-key-usage-scene.ts",
+      "packages/shared/src/project-access-token-response.ts",
+      "packages/shared/src/project-access-token.ts",
+      "packages/shared/src/project-access-token-client.ts",
+      "packages/shared/src/index.ts",
+      "packages/shared/src/provider-provisioning.ts",
+      "apps/zcode-cli/packages/adapters/src/auth/coding-plan-api-key.ts",
+      "apps/zcode-cli/packages/bootstrap/src/auth-login.ts",
+      "apps/zcode-cli/packages/bootstrap/src/app/standalone-account-provider-runtime.ts",
+      "apps/zcode-cli/packages/bootstrap/src/app/standalone-project-token.ts",
+      "packages/services/src/model-provider/accountProjectTokenClient.ts",
+      "packages/services/src/bigmodel/teamPlanApiKey.ts",
+      "packages/services/src/session/tasksDatabase/taskGroupAdmissions.ts",
+      "packages/services/test/taskGroupAdmissionsFixture.ts"
+    ],
+    "scope": "Short-lived credentials for account Coding Plan requests and preservation of task group admissions on mixed task indexes.",
+    "license": "Apache-2.0",
+    "modifiedFiles": [
+      "packages/shared/src/index.ts",
+      "packages/shared/src/provider-provisioning.ts",
+      "apps/zcode-cli/packages/adapters/src/auth/coding-plan-api-key.ts",
+      "apps/zcode-cli/packages/bootstrap/src/auth-login.ts",
+      "apps/zcode-cli/packages/bootstrap/src/app/standalone-account-provider-runtime.ts",
+      "apps/zcode-cli/packages/bootstrap/src/app/standalone-project-token.ts",
+      "packages/services/src/model-provider/accountProjectTokenClient.ts",
+      "packages/services/src/bigmodel/teamPlanApiKey.ts",
+      "packages/services/src/session/tasksDatabase/taskGroupAdmissions.ts",
+      "packages/services/test/taskGroupAdmissionsFixture.ts"
+    ]
   }
 ]

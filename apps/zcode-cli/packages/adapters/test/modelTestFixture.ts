@@ -15,28 +15,45 @@ import {
   ModelConfig,
   ProviderApiConfig,
   ProviderConfig,
+  ZhipuAccountAccessConfig,
 } from "@zcode/provider";
 import { AiSdkModelAdapter, type AiSdkModelAdapterOptions } from "../src/model/runner.js";
 
-export const API_TYPES = ["anthropic-messages", "openai-responses", "openai-chat-completions"] as const;
+export const API_TYPES = [
+  "anthropic-messages",
+  "openai-responses",
+  "openai-chat-completions",
+] as const;
 type ApiType = (typeof API_TYPES)[number];
 
 export async function createTestModel(
   t: TestContext,
   type: ApiType,
   baseUrl: string,
-  { media, nativeSearch = false, ...options }: Pick<
-    AiSdkModelAdapterOptions,
-    "logger" | "runtime" | "retry"
-  > & { media?: Partial<ModelInputFormat>; nativeSearch?: boolean } = {},
+  {
+    media,
+    nativeSearch = false,
+    account,
+    ...options
+  }: Pick<AiSdkModelAdapterOptions, "logger" | "runtime" | "retry"> & {
+    media?: Partial<ModelInputFormat>;
+    nativeSearch?: boolean;
+    account?: "bigmodel" | "zai";
+  } = {},
 ) {
   // Anthropic 的请求元数据会读取设备标识，始终隔离到用例自己的目录。
   const dir = await mkdtemp(join(tmpdir(), "zcode-model-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const provider = createRegistryProviderConfig(
     new ProviderConfig({
-      group: "standard-personal",
-      access: new ApiKeyAccessConfig({ apiKey: "test-only-key" }),
+      group: account ? `${account}-family` : "standard-personal",
+      access: account
+        ? new ZhipuAccountAccessConfig({
+            mode: "individual-coding-plan",
+            accountType: account,
+            entitled: true,
+          })
+        : new ApiKeyAccessConfig({ apiKey: "test-only-key" }),
       api: new ProviderApiConfig({ type, baseUrl }),
     }),
   );
@@ -73,7 +90,7 @@ export async function createTestModel(
     ...options,
   }).createModel({
     modelId: "fixture",
-    providerId: "fixture",
+    providerId: account ? `account:${account}-individual-coding-plan` : "fixture",
     modelConfig: config.config,
     providerConfig: provider.config,
     options: { maxOutputTokens: 512, reasoningLevel: "none" },
@@ -133,7 +150,10 @@ export function anthropicStream(...blocks: [object, ...object[]][]) {
 
 export function completionStream(type: ApiType) {
   if (type === "anthropic-messages") {
-    return anthropicStream([{ type: "text", text: "" }, { type: "text_delta", text: "ok" }]);
+    return anthropicStream([
+      { type: "text", text: "" },
+      { type: "text_delta", text: "ok" },
+    ]);
   }
   if (type === "openai-chat-completions") {
     return [{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }];

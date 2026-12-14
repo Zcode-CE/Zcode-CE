@@ -46,11 +46,26 @@ test("索引损坏明确提示备份，保留诊断和退出而非重试", () =>
   }
 });
 
-test("会话库、服务装配和版本不兼容不得误报任务索引损坏", () => {
+test("任务索引版本不兼容提示保留迁移记录，不误报损坏或建议重试", () => {
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const html = renderFailure(locale, "preparing_host_storage", "schema_too_new");
+    assert.match(html, /tasks-index\.sqlite/);
+    assert.match(
+      html,
+      locale === "zh-CN" ? /不要删除.*迁移记录/ : /do not delete.*migration records/i,
+    );
+    assert.match(html, locale === "zh-CN" ? /复制诊断信息/ : /Copy diagnostics/);
+    assert.doesNotMatch(html, /损坏|damaged|database-startup-retry|startup\.global\./);
+    const session = renderFailure(locale, "preparing_session_storage", "schema_too_new");
+    assert.match(session, locale === "zh-CN" ? /会话库/ : /session database/i);
+    assert.doesNotMatch(session, /tasks-index\.sqlite|startup\.global\./);
+  }
+});
+
+test("会话库和服务装配不得误报任务索引损坏", () => {
   for (const html of [
     renderFailure("zh-CN", "preparing_session_storage", "corrupt"),
     renderFailure("zh-CN", "starting_services", "corrupt"),
-    renderFailure("zh-CN", "preparing_host_storage", "schema_too_new"),
   ]) {
     assert.doesNotMatch(html, /tasks-index\.sqlite|startup\.global\./);
   }

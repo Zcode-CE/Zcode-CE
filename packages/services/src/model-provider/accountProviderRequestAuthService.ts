@@ -1,14 +1,13 @@
 import {
-  BIGMODEL_PROVIDER_ID,
   type OAuthProviderId,
-  type ProviderFamilyDomain,
+  ProjectAccessTokenError,
   type ZCodeAccountAccess,
   type ZCodeProviderAccountAccess,
   type ZCodeProviderRuntimeHeadersRequestReason,
-  ZAI_PROVIDER_ID,
 } from "@zcode/shared";
 
 export interface AccountRequestAuthMaterial {
+  /** 私有请求兼容字段：OAuth 编程套餐传完整项目令牌，Start 保持原 JWT。 */
   apiKey?: string;
   headers?: Record<string, string>;
 }
@@ -48,12 +47,8 @@ interface AccountProviderRequestAuthServiceOptions {
     accessToken?: string | null;
     zcodeJwtToken?: string | null;
   } | null>;
-  loadIndividualPlanApiKey(
-    providerId: string,
-    family: ProviderFamilyDomain,
-  ): Promise<string | null>;
-  resolveTeamPlanApiKey(
-    access: Extract<ZCodeAccountAccess, { planKind: "team-coding-plan" }>,
+  resolveProjectToken(
+    access: Exclude<ZCodeAccountAccess, { planKind: "start-plan" }>,
   ): Promise<string | null>;
 }
 
@@ -74,16 +69,26 @@ class AccountProviderRequestAuthService implements AccountRequestAuthResolver {
     if (!access) throw new AccountRequestCredentialUnavailableError(providerId);
 
     if (access.planKind === "start-plan") {
-      const tokenSet = await this.#options.loadOAuthTokenSet(resolveOAuthProviderId(access.family));
+      const tokenSet = await this.#options.loadOAuthTokenSet(access.family);
       return { apiKey: requireApiKey(tokenSet?.zcodeJwtToken, providerId) };
     }
 
-    if (access.planKind === "individual-coding-plan") {
-      const apiKey = await this.#options.loadIndividualPlanApiKey(providerId, access.family);
-      return { apiKey: requireApiKey(apiKey, providerId) };
+    const apiKey = await this.#options.resolveProjectToken(access);
+    if ("mode" in input.accountAccess) {
+      // 请求发起时是静态连接；签发可能横跨用户切换套餐或团队项目，不能交付过期选择。
+      const current = await this.#resolveAccess(input.accountAccess);
+      if (
+        current?.planKind !== access.planKind ||
+        current.family !== access.family ||
+        (access.planKind === "team-coding-plan" &&
+          (current.planKind !== "team-coding-plan" ||
+            current.organizationId !== access.organizationId ||
+            current.projectId !== access.projectId ||
+            current.productId !== access.productId))
+      ) {
+        throw new ProjectAccessTokenError("project_token_scope_invalidated");
+      }
     }
-
-    const apiKey = await this.#options.resolveTeamPlanApiKey(access);
     return { apiKey: requireApiKey(apiKey, providerId) };
   }
 
@@ -100,10 +105,6 @@ class AccountProviderRequestAuthService implements AccountRequestAuthResolver {
       ? this.#options.resolveCurrentAccountAccess(access)
       : Promise.resolve(access);
   }
-}
-
-function resolveOAuthProviderId(family: ProviderFamilyDomain): OAuthProviderId {
-  return family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
 }
 
 function requireApiKey(value: string | null | undefined, providerId: string): string {

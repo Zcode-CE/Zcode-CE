@@ -12,7 +12,14 @@ import {
   type ProviderProvisioningEnvelope,
   type ProviderProvisioningResult,
 } from "@zcode/shared";
-import type { ICredentialService } from "../credential/credential.js";
+import {
+  OAUTH_SESSION_REVISION_KEY,
+  type LocalCredentialService,
+} from "../credential/credential.js";
+import {
+  commitCredentialSessionChange,
+  createCredentialSessionRevision,
+} from "../credential/credentialSessionRevision.js";
 import type { ISettingService } from "../setting/setting.js";
 import type { ProviderRuntime } from "./providerRuntime.js";
 import type { AccountProviderService } from "@zcode/provider";
@@ -25,16 +32,17 @@ import {
 const PROVISIONING_SCHEMA_VERSION = 1 as const;
 
 const OAUTH_CREDENTIAL_KEYS = new Set<string>(PROVIDER_PROVISIONING_OAUTH_CREDENTIAL_KEYS);
+const SESSION_KEYS = [...PROVIDER_PROVISIONING_OAUTH_CREDENTIAL_KEYS, OAUTH_SESSION_REVISION_KEY];
+type CredentialSnapshot = Readonly<Record<string, string | null>>;
 
 export interface ProviderProvisioningTargetOptions {
   readonly providerRuntime: ProviderRuntime;
   readonly personalRepository: PersonalProviderConfigRepository;
   readonly accountProviderSource: AccountProviderService;
-  readonly credentialService: ICredentialService;
+  readonly credentialService: Pick<LocalCredentialService, "loadMany" | "updateMany">;
   readonly settingService: ISettingService;
   readonly personalConfigFilePath: string;
   readonly stateFilePath: string;
-  readonly listProvisioningCredentialKeys?: () => Promise<readonly string[]>;
 }
 
 interface ProvisioningStateRecord {
@@ -66,14 +74,13 @@ export function createProviderProvisioningTarget(
           } satisfies ProviderProvisioningResult;
         }
 
-        validateCredentialEntries(envelope);
+        const incoming = collectOAuthCredentials(envelope);
         await options.providerRuntime.start();
-        const before = await captureBeforeState(envelope, options);
+        const before = await captureBeforeState(options);
         const personalUpdate = parsePersonalConfig(envelope);
         const applied: AppliedProvisioningState = {
           settings: false,
           settingsExpected: envelope.accountSettings,
-          credentials: [],
           personalConfig: false,
           personalConfigExpected: personalUpdate,
         };
@@ -87,14 +94,25 @@ export function createProviderProvisioningTarget(
               envelope.accountSettings.providerFamilyConnectionSelections,
           });
 
-          const incomingCredentials = new Map(
-            envelope.credentials.map((credential) => [credential.key, credential.value]),
-          );
-          for (const key of before.credentials.keys()) {
-            const value = incomingCredentials.get(key);
-            applied.credentials.push({ key, value: value ?? null });
-            if (value === undefined) await options.credentialService.delete(key);
-            else await options.credentialService.save(key, value);
+          // 逐键写入会让并发换证拿到不同账号的 access 和 profile。一次替换整组，
+          // 以本地新代次标识此次提交；仅同步配置时不让有效项目令牌失效。
+          if (
+            PROVIDER_PROVISIONING_OAUTH_CREDENTIAL_KEYS.some(
+              (key) => before.credentials[key] !== (incoming.get(key) ?? null),
+            )
+          ) {
+            const next: Record<string, string | null> = {
+              [OAUTH_SESSION_REVISION_KEY]: createCredentialSessionRevision(),
+            };
+            for (const key of PROVIDER_PROVISIONING_OAUTH_CREDENTIAL_KEYS)
+              next[key] = incoming.get(key) ?? null;
+            applied.credentials = next;
+            if (
+              !(await options.credentialService.updateMany(next, { expected: before.credentials }))
+            ) {
+              applied.credentials = undefined;
+              throw new Error("OAuth 会话在同步期间已更改");
+            }
           }
 
           applied.personalConfig = true;
@@ -122,7 +140,7 @@ export function createProviderProvisioningTarget(
             syncId: envelope.syncId,
             status: "applied" as const,
             personalProviderCount: personalUpdate.providers.keys().length,
-            credentialCount: envelope.credentials.length,
+            credentialCount: incoming.size,
             configRevision: snapshot.sourceRevisions.config,
             rolledBack: false,
           } satisfies ProviderProvisioningResult;
@@ -137,7 +155,7 @@ export function createProviderProvisioningTarget(
               syncId: envelope.syncId,
               status: "rollback_failed",
               personalProviderCount: before.personal.providers.keys().length,
-              credentialCount: envelope.credentials.length,
+              credentialCount: incoming.size,
               errorMessage: `${formatError(error)}；回滚失败：${formatError(rollbackError)}`,
               rolledBack: false,
             } satisfies ProviderProvisioningResult;
@@ -146,7 +164,7 @@ export function createProviderProvisioningTarget(
             syncId: envelope.syncId,
             status: "failed",
             personalProviderCount: before.personal.providers.keys().length,
-            credentialCount: envelope.credentials.length,
+            credentialCount: incoming.size,
             errorMessage: formatError(error),
             rolledBack: true,
           } satisfies ProviderProvisioningResult;
@@ -159,13 +177,13 @@ export function createProviderProvisioningTarget(
 interface BeforeState {
   readonly personal: ProviderConfigLayerUpdate;
   readonly settings: Awaited<ReturnType<ISettingService["get"]>>;
-  readonly credentials: ReadonlyMap<string, string | null>;
+  readonly credentials: CredentialSnapshot;
 }
 
 interface AppliedProvisioningState {
   settings: boolean;
   settingsExpected: ProviderProvisioningEnvelope["accountSettings"];
-  credentials: Array<{ key: string; value: string | null }>;
+  credentials?: CredentialSnapshot;
   personalConfig: boolean;
   personalConfigExpected: ProviderConfigLayerUpdate;
 }
@@ -176,25 +194,13 @@ function parsePersonalConfig(envelope: ProviderProvisioningEnvelope): ProviderCo
 }
 
 async function captureBeforeState(
-  envelope: ProviderProvisioningEnvelope,
   options: ProviderProvisioningTargetOptions,
 ): Promise<BeforeState> {
-  const [personal, settings] = await Promise.all([
+  const [personal, settings, credentials] = await Promise.all([
     readProvisionablePersonalConfig(options.personalRepository, options.personalConfigFilePath),
     options.settingService.get(),
+    options.credentialService.loadMany(SESSION_KEYS),
   ]);
-  const credentials = new Map<string, string | null>();
-  const credentialKeys = new Set<string>([
-    ...OAUTH_CREDENTIAL_KEYS,
-    ...((await options.listProvisioningCredentialKeys?.()) ?? []),
-    ...envelope.credentials.map((entry) => entry.key),
-  ]);
-  for (const key of credentialKeys) {
-    if (!OAUTH_CREDENTIAL_KEYS.has(key) && !isProviderProvisioningAccountCredentialKey(key)) {
-      continue;
-    }
-    credentials.set(key, await options.credentialService.load(key));
-  }
   return {
     personal,
     settings,
@@ -222,21 +228,18 @@ async function rollback(
       errors.push(error);
     }
   }
-  for (const { key, value } of applied.credentials) {
+  if (applied.credentials) {
     try {
-      const previous = before.credentials.get(key) ?? null;
-      const current = await options.credentialService.load(key);
-      if (current === previous) {
-        continue;
-      }
-      if (current !== value) {
-        errors.push(new Error(`Credential ${key} 在同步期间被其它操作修改，跳过回滚`));
-        continue;
-      }
-      if (previous === null) {
-        await options.credentialService.delete(key);
-      } else {
-        await options.credentialService.save(key, previous);
+      const current = await options.credentialService.loadMany(SESSION_KEYS);
+      if (
+        SESSION_KEYS.some((key) => current[key] !== before.credentials[key]) &&
+        !(await commitCredentialSessionChange(
+          options.credentialService,
+          applied.credentials,
+          before.credentials,
+        ))
+      ) {
+        errors.push(new Error("OAuth 会话在同步期间已更改，跳过回滚"));
       }
     } catch (error) {
       errors.push(error);
@@ -298,16 +301,19 @@ function sameAccountSettings(
   return JSON.stringify(toProvisioningAccountSettings(current)) === JSON.stringify(expected);
 }
 
-function validateCredentialEntries(envelope: ProviderProvisioningEnvelope): void {
+function collectOAuthCredentials(envelope: ProviderProvisioningEnvelope): Map<string, string> {
   const seen = new Set<string>();
+  const entries = new Map<string, string>();
   for (const entry of envelope.credentials) {
     if (seen.has(entry.key)) throw new Error(`重复 Provisioning Credential key: ${entry.key}`);
     seen.add(entry.key);
-    const allowed =
-      (entry.scope === "oauth-session" && OAUTH_CREDENTIAL_KEYS.has(entry.key)) ||
-      (entry.scope === "account-provider" && isProviderProvisioningAccountCredentialKey(entry.key));
-    if (!allowed) throw new Error(`不允许同步的 Credential key: ${entry.key}`);
+    if (entry.scope === "account-provider" && isProviderProvisioningAccountCredentialKey(entry.key))
+      continue;
+    if (entry.scope !== "oauth-session" || !OAUTH_CREDENTIAL_KEYS.has(entry.key))
+      throw new Error(`不允许同步的 Credential key: ${entry.key}`);
+    entries.set(entry.key, entry.value);
   }
+  return entries;
 }
 
 async function readStateFile(filePath: string): Promise<ProvisioningStateFile | null> {

@@ -14,7 +14,7 @@ import {
   inspectTasksMigrationKind,
 } from "#src/session/tasksDatabase/migrations.js";
 import {
-  markTasksStorageMigrated,
+  beginTasksStorageMaintenance,
   markTasksStoragePrepared,
 } from "#src/session/tasksDatabase/prepared.js";
 
@@ -100,7 +100,7 @@ export async function prepareTasksIndexStorage(
   }
 
   if (!failure) {
-    markTasksStorageMigrated(path);
+    beginTasksStorageMaintenance(path);
     const repos = [
       new TaskIndexRepo(path, LOCK_WAIT_MS),
       new AutomationRepo(path, LOCK_WAIT_MS),

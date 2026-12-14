@@ -1,3 +1,4 @@
+// Modified by ZCode: 适配 zai-org/ZCode 82a618d4 的 v2 凭据白名单，保留 CE 的同步协议。
 import { z } from "zod";
 import { modelSelectionSchema } from "./model-selection.js";
 import { providerFamilyConnectionSelectionSettingsSchema } from "./provider-family-connection-selection.js";
@@ -23,7 +24,7 @@ export type ProviderProvisioningCredentialScope = z.infer<
   typeof providerProvisioningCredentialScopeSchema
 >;
 
-/** 只允许同步 Account Provider 的请求期 API key，不同步账号身份或未来其它扩展字段。 */
+/** 仅识别 v1 信封中的历史 Key；接收端不写入，v2 不传输。 */
 export function isProviderProvisioningAccountCredentialKey(key: string): boolean {
   const normalized = key.trim();
   return normalized === key && /^account-provider:.+:api-key$/.test(normalized);
@@ -73,13 +74,19 @@ export type ProviderProvisioningCredentialEntry = z.infer<
 
 export const providerProvisioningEnvelopeSchema = z
   .object({
-    schemaVersion: z.literal(1),
+    // v1 目标会把未携带的账号 Key 当成删除，必须让它在写入前拒绝新信封。
+    schemaVersion: z.union([z.literal(1), z.literal(2)]),
     syncId: nonEmptyString,
     personalConfig: providerProvisioningPersonalConfigSchema,
     accountSettings: providerProvisioningAccountSettingsSchema,
     credentials: z.array(providerProvisioningCredentialEntrySchema).max(256),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({ schemaVersion, credentials }) =>
+      schemaVersion === 1 || credentials.every(({ scope }) => scope === "oauth-session"),
+    { path: ["credentials"], message: "Only OAuth credentials can be provisioned" },
+  );
 
 export type ProviderProvisioningEnvelope = z.infer<typeof providerProvisioningEnvelopeSchema>;
 

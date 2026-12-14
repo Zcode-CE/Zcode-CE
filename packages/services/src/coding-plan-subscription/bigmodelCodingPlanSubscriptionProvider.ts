@@ -57,6 +57,7 @@ import type {
 import type { ModelSelectionView } from "@zcode/provider";
 import type { OffPeakClientConfig } from "./codingPlanSubscription.js";
 import {
+  ApiError,
   BIGMODEL_PROVIDER_ID,
   BUILTIN_MODEL_PROVIDER_IDS,
   CODING_PLAN_SYSTEM_BUSY,
@@ -75,7 +76,11 @@ import {
   // 稳定错误码是值（不是类型），必须走值导入。
   MANUAL_CLAIM_CAPTCHA_SOLVER_UNAVAILABLE,
 } from "@zcode/shared";
-import type { ICredentialService } from "../credential/credential.js";
+import type { LocalCredentialService } from "../credential/credential.js";
+import {
+  loadOAuthBusinessAccessToken,
+  withOAuthSessionRevision,
+} from "../oauth/repo/oauthCredentialRepo.js";
 import { readApiJson } from "../providers/api/apiJson.js";
 import { createServiceLogger } from "../logger/serviceLogger.js";
 import {
@@ -135,7 +140,7 @@ interface ZCodeClientConfigEnvelope {
 
 interface BigModelCodingPlanSubscriptionProviderOptions {
   apiClient: ApiClient;
-  credentialService: Pick<ICredentialService, "load">;
+  credentialService: Pick<LocalCredentialService, "load" | "loadMany">;
   resolveOffPeakModelSelectionView?: () => Promise<ModelSelectionView>;
   /** claim 平面的验证码凭据来源；缺省时服务层按「本端不可用」返回可读失败。 */
   manualClaimCaptcha?: ManualClaimCaptcha;
@@ -169,7 +174,7 @@ interface BigModelCustomerInfoResponse {
 
 export class BigModelCodingPlanSubscriptionProvider {
   protected readonly apiClient: ApiClient;
-  protected readonly credentialService: Pick<ICredentialService, "load">;
+  protected readonly credentialService: Pick<LocalCredentialService, "load" | "loadMany">;
   private readonly resolveOffPeakModelSelectionView?: () => Promise<ModelSelectionView>;
   private readonly manualClaimCaptcha?: ManualClaimCaptcha;
   private readonly resolveDeviceMid?: () => Promise<string>;
@@ -598,11 +603,23 @@ export class BigModelCodingPlanSubscriptionProvider {
       return unwrapEnvelope(payload, providerId);
     }
 
-    const response = await this.get<EnterpriseCodingPlanPricingResponse>(
-      providerId,
-      new URL(`${host}${BIGMODEL_CODING_PLAN_API_PREFIX}/subscription/enterprise/v2/pricing`),
-    );
-    return this.enrichEnterprisePricingTeamProjects(response);
+    // pricing 和预热必须属于同一次登录，不能用切号后的业务凭据操作旧账号的项目。
+    return withOAuthSessionRevision(this.credentialService, async (_revision, assertCurrent) => {
+      const token = await this.loadFamilyEnterpriseToken();
+      const payload = await readCodingPlanApiJson<
+        RemoteEnvelope<EnterpriseCodingPlanPricingResponse>
+      >(
+        this.apiClient,
+        `${host}${BIGMODEL_CODING_PLAN_API_PREFIX}/subscription/enterprise/v2/pricing`,
+        {
+          method: "GET",
+          timeoutMs: REQUEST_TIMEOUT_MS,
+          headers: this.createFamilyEnterpriseAuthHeaders(token),
+        },
+      );
+      await assertCurrent();
+      return this.enrichEnterprisePricingTeamProjects(unwrapEnvelope(payload, providerId), token);
+    });
   }
 
   async getEnterpriseBalance(): Promise<EnterpriseCodingPlanBalanceResponse> {
@@ -802,25 +819,14 @@ export class BigModelCodingPlanSubscriptionProvider {
   }
 
   private async loadBigModelAccessToken(): Promise<string> {
-    const token = (
-      await this.credentialService.load(`oauth:${BIGMODEL_PROVIDER_ID}:access_token`)
-    )?.trim();
-    if (!token) {
-      throw new Error("bigmodel_oauth_required");
-    }
-    const zcodeJwtToken = (await this.credentialService.load(ZCODE_JWT_TOKEN_KEY))?.trim();
-    if (zcodeJwtToken && token === zcodeJwtToken) {
-      // 旧版 BigModel OAuth callback 曾把 zcode JWT 同时写进
-      // oauth:bigmodel:access_token，付费套餐预览会拿它去打 bigmodel.cn 并报令牌过期。
-      // 这里在服务边界拦截旧污染状态，避免继续向 BigModel 业务接口发送错误凭据。
-      log.warn(undefined, "BigModel access token is stale zcode JWT; login required");
-      throw new Error("bigmodel_oauth_required");
-    }
+    const token = await loadOAuthBusinessAccessToken(this.credentialService, BIGMODEL_PROVIDER_ID);
+    if (!token) throw new Error("bigmodel_oauth_required");
     return token;
   }
 
-  protected async enrichEnterprisePricingTeamProjects(
+  private async enrichEnterprisePricingTeamProjects(
     response: EnterpriseCodingPlanPricingResponse,
+    token: string,
   ): Promise<EnterpriseCodingPlanPricingResponse> {
     if (response.productList.length === 0) {
       return response;
@@ -834,14 +840,10 @@ export class BigModelCodingPlanSubscriptionProvider {
         (!product.projectId?.trim() || !product.organizationId?.trim()),
     );
     if (hasSubscribedProduct && !hasSubscribedProductMissingProjectContext) {
-      const apiKeyStatuses = await this.ensureSubscribedTeamPlanProjectApiKeys(
-        response,
-        await this.loadFamilyEnterpriseToken(),
-      );
+      const apiKeyStatuses = await this.ensureSubscribedTeamPlanProjectApiKeys(response, token);
       return applyTeamPlanProjectApiKeyStatuses(response, apiKeyStatuses);
     }
 
-    const token = await this.loadFamilyEnterpriseToken();
     const host = this.resolveFamilyEnterpriseHost();
     const customerInfo = await readCodingPlanApiJson<RemoteEnvelope<BigModelCustomerInfoResponse>>(
       this.apiClient,
@@ -923,7 +925,7 @@ export class BigModelCodingPlanSubscriptionProvider {
         });
         log.info(undefined, "Team Plan project api key prewarm result", {
           family: this.codingPlanProviderId(),
-          diagnostics: result.diagnostics,
+          code: result.code,
           organizationId: teamContext.organizationId,
           projectId: teamContext.projectId,
           status: result.status,
@@ -939,12 +941,11 @@ export class BigModelCodingPlanSubscriptionProvider {
           family: this.codingPlanProviderId(),
           organizationId: teamContext.organizationId,
           projectId: teamContext.projectId,
-          error: error instanceof Error ? error.message : String(error),
+          status: error instanceof ApiError ? error.status : undefined,
         });
         statuses.set(createTeamPlanProjectStatusKey(teamContext), {
           status: "unavailable",
           reason: "request_failed",
-          message: error instanceof Error ? error.message : String(error),
         });
       }
     }
@@ -952,9 +953,7 @@ export class BigModelCodingPlanSubscriptionProvider {
   }
 
   protected async loadZaiAuthorization(): Promise<string> {
-    const token = (
-      await this.credentialService.load(`oauth:${ZAI_PROVIDER_ID}:access_token`)
-    )?.trim();
+    const token = await loadOAuthBusinessAccessToken(this.credentialService, ZAI_PROVIDER_ID);
     if (!token) {
       throw new Error("zai_oauth_required");
     }
@@ -1060,26 +1059,22 @@ function getTeamPlanProjectApiKeyStatus(
 function createTeamPlanProjectApiKeyPrewarmStatusFromEnsureResult(
   result: BigModelTeamPlanApiKeyEnsureResult,
 ): TeamPlanProjectApiKeyPrewarmStatus {
-  if (result.apiKey) {
-    return { status: "available" };
+  if (result.status !== "missing") return { status: "available" };
+  // 只透出已知的权益拒绝原因，任意上游正文可能包含凭据。
+  if (result.noValidAuthorization) {
+    return {
+      status: "unavailable",
+      reason: "no_valid_team_plan_authorization",
+      message: "您当前暂无有效的团队套餐授权记录，无法创建API Key",
+    };
   }
-  return {
-    status: "unavailable",
-    reason: isNoValidTeamPlanAuthorizationMessage(result.diagnostics.create?.msg)
-      ? "no_valid_team_plan_authorization"
-      : "request_failed",
-    message: result.diagnostics.create?.msg ?? result.diagnostics.list.msg ?? null,
-  };
+  return { status: "unavailable", reason: "request_failed" };
 }
 
 function createTeamPlanProjectStatusKey(
   project: Pick<EnterpriseCodingPlanProjectContext, "organizationId" | "projectId">,
 ): string {
   return `${project.organizationId.trim()}:${project.projectId.trim()}`;
-}
-
-function isNoValidTeamPlanAuthorizationMessage(message: string | null | undefined): boolean {
-  return Boolean(message?.includes("暂无有效的团队套餐授权记录"));
 }
 
 function getEnterpriseTeamPlanFallbackProductScore(

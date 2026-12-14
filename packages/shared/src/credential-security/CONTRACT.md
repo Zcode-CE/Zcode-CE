@@ -109,7 +109,10 @@ Linux 固定 `secret-service`，不回退到重启即失的 kernel keyutils。
 - 普通调用仍严格抛 `ZCODE_CREDENTIAL_DECRYPT_FAILED`。Host 和 CLI 的组快照可显式传 `unreadable` 收集器，坏键不进入明文结果。仅解密失败可被收集；密钥不可用、代次变化和容器错误原样上抛，不归类为缺失、登录过期或可修复损坏。
 - `UnreadableCredential` 只以私有字段持有密文摘要，不能与明文或 `null` 互换。锁内对 `expectedUnreadable` 中**每个键**复核仍不可解且原密文摘要未变，普通 `expected` 仍按明文比较；任一修复、替换、删除或版本变化导致整组 CAS 失败，无写入或通知。比较依据、摘要和密文不得进入 RPC、日志、UI 或业务配置。
 - OAuth 展示只依赖当前 provider 的 profile 与 JWT，不读取其他账号的身份替代坏值。refresh 损坏不阻断可用 access/JWT。CLI 不因另一个账号的坏值拒绝健康连接；重新登录成功或主动退出前不删坏值，旧响应和旧退出不能覆盖新会话。自动失效不替换损坏键。
-- 个人套餐换取业务密钥时，Z.AI 只读本平台 access。BigModel 旧记录可能把共享 JWT 保存在 access 键，必须同快照比对；不能把相同值发给业务端，或在无法解密 JWT 时跳过该限制。
+- 账户套餐换取项目令牌时，Z.AI 只读本平台 access。BigModel 旧记录可能把共享 JWT 保存在 access 键，必须同快照比对；不能把相同值发给业务端，或在无法解密 JWT 时跳过该限制。
+- `ProjectAccessTokenClient` 由 Host 或独立 CLI 的鉴权服务持有。例如 `resolve({ origin, family, accountId, loginToken })` 返回当前个人项目的请求材料；团队另传 `team: { organizationId, projectId }`。只允许在本地存储项目定位元数据，不落盘短期令牌，不向远端分发定位缓存或旧派生 Key。切换登录或调用 `clear()` 后，在途旧结果失效。
+- 独立 CLI 用 `account-provider:<providerId>:auth-source` 区分手填与 OAuth。明确手填的连接不随 OAuth 退出；旧记录无法判明来源时不使用其 Key。用户单独确认 `clear-accounts` 才清理账号连接、来源和 `project-key-location:v1:` 定位缓存。
+- 远端分发 v2 只包含 OAuth 白名单，旧接收端在写入前拒绝不支持的版本。v1 信封的旧动态 Key 校验后忽略。接收端替换 OAuth 组时以本机快照为前提，一次提交并轮换本机代次；回滚也只能替换刚提交的那一代，不能覆盖并发登录。
 - 不自动重置存储或替换密钥；整库备份恢复、不可定位的账号凭据清理等动作需要单独确认。
 
 ## 变更通知载荷
@@ -135,7 +138,7 @@ sequenceDiagram
 ```
 
 - `credentials inspect` 不落盘。`recover` 保留每个可读值的原始密文；仅移除坏值，容器无法解析时才整库重建。密钥缺失或容器损坏要求单独的 `RESET` 确认。密钥不匹配、库锁定、无权限、未知版本、异常来源和并发变更均拒绝提交。
-- `credentials clear-accounts` 是独立动作。身份损坏时无法判断哪一把动态密钥属于当前账号。明确确认后清除所有已知账号连接的 identity 和 API key，包括可读项；不猜单个归属，不清 OAuth 与其他凭据。
+- `credentials clear-accounts` 是独立动作。身份损坏时无法判断哪一把动态密钥属于当前账号。明确确认后清除所有已知账号连接的身份、认证来源、项目定位缓存和 API key，包括可读项；不猜单个归属，不清 OAuth 与其他凭据。
 - 三个命令都不修改系统条目、私有密钥和外部密钥。备份包含原始凭据字节及已有来源标记，不能替代原密钥。拒绝管道确认，不从工作区载入 `.env`，不暴露为 RPC。
 
 ## 本期未做（P2 / P3）

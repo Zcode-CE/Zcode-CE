@@ -14,7 +14,8 @@ export const zhCN: ZCodeCopy = {
       counts: (entries, unreadable, accounts) =>
         `共 ${entries} 项，无法读取 ${unreadable} 项，账号连接相关 ${accounts} 项。`,
       recover: "将先备份再移除无法读取的条目。受影响的连接需要重新登录或配置。",
-      clearAccounts: "将移除全部账号连接身份与 API 密钥，包括可用的连接。保留 OAuth 登录。",
+      clearAccounts:
+        "将移除所有账号连接的身份、认证来源、项目定位缓存和关联的 API 密钥，包括可用的连接。保留 OAuth 登录。",
       prompt: (challenge) =>
         `请退出共用此目录的所有 ZCode 应用和服务。输入 ${challenge} 继续，直接回车取消：`,
       terminal: "需要交互式终端，未做更改。",

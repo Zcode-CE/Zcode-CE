@@ -121,9 +121,13 @@ export function GlobalDatabaseStartupLoading({
 function startupHelpId(state: DatabaseStartupState | null): string {
   if (state?.phase !== "failed") return "startup.global.help";
   if (state.failedPhase === "starting_services") return "startup.global.servicesFailed";
-  // 索引和会话库共用 corrupt，不能引导用户对错误的库执行恢复。
-  if (state.failedPhase === "preparing_host_storage" && state.errorCode === "corrupt")
-    return "startup.global.error.tasksIndexCorrupt";
+  // 官方版和 CE 的索引账本可能不同，不能把未知迁移一概归因于会话库升级或损坏。
+  if (state.failedPhase === "preparing_host_storage") {
+    if (state.errorCode === "corrupt") return "startup.global.error.tasksIndexCorrupt";
+    if (state.errorCode === "schema_too_new") return "startup.global.error.tasksIndexIncompatible";
+  }
+  if (state.failedPhase === "preparing_session_storage" && state.errorCode === "schema_too_new")
+    return "startup.global.error.sessionIncompatible";
   return `startup.global.error.${state.errorCode ?? "sql_failed"}`;
 }
 

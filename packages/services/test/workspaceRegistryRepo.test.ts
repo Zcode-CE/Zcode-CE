@@ -81,6 +81,11 @@ test("迁移 0004/0005 只增不改，且同一库重复执行不报错（幂等
       .prepare("SELECT count(*) AS c FROM tasks_schema_migration")
       .get() as unknown as { c: number };
     assert.equal(again.c, 5, "重复执行不得重复登记迁移");
+    assert.equal(
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='task_group_admissions'").get(),
+      undefined,
+      "纯 CE 库不能创建官方分组登记表",
+    );
   });
 });
 
@@ -431,6 +436,11 @@ test("upsert 幂等：重复写不产生重复行，且未归档计数如实下�
 });
 
 test("未知迁移 id 必须显式抛错，不得静默执行其它迁移", () => {
+  assert.throws(
+    () => resolveTaskDatabaseMigrationAction("0006_task_group_admissions"),
+    /Unknown task database migration id/,
+    "官方迁移只兼容已存在的结果，不能进入 CE 迁移分派",
+  );
   assert.throws(
     () => resolveTaskDatabaseMigrationAction("9999_future_migration"),
     /Unknown task database migration id/,

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { LocalCredentialService } from "../credential/credential.js";
+import { withOAuthSessionRevision } from "../oauth/repo/oauthCredentialRepo.js";
 import type {
   AccountProviderUnavailableReason,
   AccountProviderConnectionResolver,
@@ -44,11 +46,9 @@ export type AccountProviderFamilyAvailabilityResolver = (
 
 export interface AccountProviderConnectionResolverOptions {
   readonly readSettings: () => Promise<AccountProviderConnectionSettings>;
-  readonly loadCodingPlanApiKey: (
-    providerId: string,
+  readonly loadPersonalProjectToken: (
     family: ProviderFamilyDomain,
     accountIdentity: string,
-    forceRefresh: boolean,
   ) => Promise<string | null>;
   readonly loadAccountIdentity: (family: ProviderFamilyDomain) => Promise<string | null>;
   readonly resolveFamilyAvailability: AccountProviderFamilyAvailabilityResolver;
@@ -56,9 +56,7 @@ export interface AccountProviderConnectionResolverOptions {
 
 export interface CodingPlanFamilyAvailabilityResolverOptions {
   readonly apiClient: ApiClient;
-  readonly credentialService?: {
-    load(key: string): Promise<string | null>;
-  };
+  readonly credentialService: Pick<LocalCredentialService, "load" | "loadMany">;
 }
 
 export interface AccountProviderConfigSourceOptions extends AccountProviderConnectionResolverOptions {
@@ -68,16 +66,15 @@ export interface AccountProviderConfigSourceOptions extends AccountProviderConne
 /**
  * 把现有账号域、连接模式和套餐权益统一投影为领域层 Connection Result。
  *
- * 该适配器不保存凭据。Personal Coding Plan Key 的物理来源由注入端决定；
- * Start/Team 的动态凭据继续由现有 availability 依赖按请求读取。
+ * 个人套餐使用同一账号 owner 的短期令牌。Start/团队订阅独立用登录材料校验，
+ * 不要求已选择个人套餐，也不把请求凭据写进配置。
  */
 export function createAccountProviderConnectionResolver(
   options: AccountProviderConnectionResolverOptions,
 ): AccountProviderConnectionResolver {
   let previousScopes = new Map<string, string>();
-  return async ({ configuredProviders, reasons = [] }) => {
+  return async ({ configuredProviders }) => {
     const settings = structuredClone(await options.readSettings());
-    const forceCredentialRefresh = reasons.some(isCredentialRefreshReason);
     const accountIdentityByFamily = new Map<ProviderFamilyDomain, Promise<string | null>>();
     const loadAccountIdentity = (family: ProviderFamilyDomain) => {
       const existing = accountIdentityByFamily.get(family);
@@ -131,10 +128,8 @@ export function createAccountProviderConnectionResolver(
           family,
           planKind,
           apiKey:
-            planKind !== "team-coding-plan"
-              ? await options
-                  .loadCodingPlanApiKey(providerId, family, accountIdentity, forceCredentialRefresh)
-                  .catch(() => null)
+            planKind === "individual-coding-plan"
+              ? await options.loadPersonalProjectToken(family, accountIdentity).catch(() => null)
               : null,
         })),
       );
@@ -244,14 +239,6 @@ export function createAccountProviderConnectionResolver(
   };
 }
 
-function isCredentialRefreshReason(reason: string): boolean {
-  // ProviderSettingsFacade 会给登录刷新原因添加 settings: 前缀；漏匹配会在
-  // 同账号重新登录后继续复用失效 Key。按原因末段精确匹配，普通刷新仍复用缓存。
-  return (
-    reason.includes("oauth-callback") || reason.split(":").at(-1) === "oauth-login-entitlement"
-  );
-}
-
 /**
  * 把 Coding Plan 可用性原因投影为账号域原因。
  * Account State 是跨 family 的通用事实，不直接沿用 Coding Plan 内部枚举；
@@ -292,9 +279,11 @@ export function createCodingPlanFamilyAvailabilityResolver(
       credentialService: options.credentialService,
       providerFamilyConnectionSelections: selections,
     };
-    return family === "zai"
-      ? validateZaiAccountProviderAvailability(providers, context)
-      : validateBigModelAccountProviderAvailability(providers, context);
+    return withOAuthSessionRevision(options.credentialService, () =>
+      family === "zai"
+        ? validateZaiAccountProviderAvailability(providers, context)
+        : validateBigModelAccountProviderAvailability(providers, context),
+    );
   };
 }
 

@@ -55,6 +55,9 @@ export async function startProcessProviderRegistryRuntime(
   const credentialStore = options.standalone
     ? (options.standalone.credentialStore ?? createSharedZCodeCredentialStore({ env: { ...env } }))
     : undefined;
+  const providerRuntimeHeadersPort = credentialStore
+    ? createStandaloneProviderRuntimeHeadersPort(credentialStore, env)
+    : undefined;
   let standaloneAccount: AccountProviderService | undefined;
   const bundledFile = options.standalone
     ? env[ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE_ENV]?.trim()
@@ -134,6 +137,7 @@ export async function startProcessProviderRegistryRuntime(
     : undefined;
   // 复用 AccountService 的串行、过期结果丢弃机制，凭据变化与 Built-in 变化不能各自发布。
   const disposeCredentialSubscription = credentialStore?.onDidChange?.(async () => {
+    await providerRuntimeHeadersPort!.invalidateChangedCredentials();
     await standaloneAccount!.refresh("standalone-credentials-changed");
     await runtime.registryService.refresh("standalone-credentials-barrier");
   });
@@ -158,19 +162,13 @@ export async function startProcessProviderRegistryRuntime(
         },
         dispose() {
           disposeCredentialSubscription?.();
+          providerRuntimeHeadersPort?.clearProjectTokens();
           disposeRecovery?.();
           standaloneAccount?.dispose();
           modelSelectionConfigRepository.dispose();
           runtime.dispose();
         },
-        ...(credentialStore
-          ? {
-              providerRuntimeHeadersPort: createStandaloneProviderRuntimeHeadersPort(
-                credentialStore,
-                env,
-              ),
-            }
-          : {}),
+        ...(providerRuntimeHeadersPort ? { providerRuntimeHeadersPort } : {}),
         runtime,
         snapshot,
         modelSelectionConfigRepository,

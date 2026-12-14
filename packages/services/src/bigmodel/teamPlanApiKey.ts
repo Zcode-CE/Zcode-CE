@@ -1,4 +1,5 @@
-import type { ApiClient } from "@zcode/shared";
+// Modified by ZCode: 对齐上游 82a618d4 的编程套餐用途，预热只确认团队项目的专用 Key ID。
+import { API_KEY_USAGE_SCENE, type ApiClient } from "@zcode/shared";
 import { readApiJson } from "#src/providers/api/apiJson.js";
 
 const BIGMODEL_TEAM_PLAN_API_KEY_NAME = "zcode-team-api-key";
@@ -9,91 +10,44 @@ export interface BigModelTeamPlanBizContext {
   projectId: string;
 }
 
-export interface BigModelTeamPlanApiKeySummary {
+interface BigModelTeamPlanApiKeySummary {
   apiKey?: string | null;
   keyType?: number | null;
   name?: string | null;
 }
 
-interface BigModelTeamPlanApiKeySecret {
-  secretKey?: string | null;
-}
-
 interface BigModelBizEnvelope<T> {
-  code?: number;
+  code?: number | string;
   msg?: string;
   success?: boolean;
   data?: T | null;
 }
 
-export type BigModelTeamPlanApiKeyEnsureStatus = "existing" | "created" | "missing";
-
 export interface BigModelTeamPlanApiKeyEnsureResult {
-  apiKey: BigModelTeamPlanApiKeySummary | null;
-  diagnostics: BigModelTeamPlanApiKeyEnsureDiagnostics;
-  status: BigModelTeamPlanApiKeyEnsureStatus;
-}
-
-export interface BigModelTeamPlanApiKeyEnsureDiagnostics {
-  create?: BigModelBizEnvelopeDiagnostics & {
-    dataHasApiKey: boolean;
-    dataKeyType: number | null;
-    dataName: string | null;
-  };
-  list: BigModelBizEnvelopeDiagnostics & {
-    apiKeyCount: number;
-    usableApiKeyCount: number;
-  };
-}
-
-export interface BigModelBizEnvelopeDiagnostics {
+  status: "existing" | "created" | "missing";
   code: number | null;
-  msg: string | null;
-  success: boolean | null;
+  noValidAuthorization?: boolean;
 }
 
-export function createBigModelBizHeaders(
+function createBigModelBizHeaders(
   authorization: string,
-  teamContext?: BigModelTeamPlanBizContext | null,
+  teamContext: BigModelTeamPlanBizContext,
 ): Record<string, string> {
-  const headers: Record<string, string> = {
+  return {
     Authorization: authorization,
     "Content-Type": "application/json",
-  };
-  if (teamContext) {
-    headers["bigmodel-organization"] = teamContext.organizationId;
-    headers["bigmodel-project"] = teamContext.projectId;
-  }
-  return headers;
-}
-
-function createBigModelTeamPlanApiKeyPayload(): {
-  keyType: typeof BIGMODEL_TEAM_PLAN_API_KEY_TYPE;
-  name: typeof BIGMODEL_TEAM_PLAN_API_KEY_NAME;
-} {
-  return {
-    name: BIGMODEL_TEAM_PLAN_API_KEY_NAME,
-    keyType: BIGMODEL_TEAM_PLAN_API_KEY_TYPE,
+    "bigmodel-organization": teamContext.organizationId,
+    "bigmodel-project": teamContext.projectId,
   };
 }
 
 function isUsableBigModelTeamPlanApiKey(item: BigModelTeamPlanApiKeySummary): boolean {
   return (
-    item.name === BIGMODEL_TEAM_PLAN_API_KEY_NAME &&
+    item?.name === BIGMODEL_TEAM_PLAN_API_KEY_NAME &&
     item.keyType === BIGMODEL_TEAM_PLAN_API_KEY_TYPE &&
-    Boolean(item.apiKey?.trim())
+    typeof item.apiKey === "string" &&
+    Boolean(item.apiKey.trim())
   );
-}
-
-export async function ensureBigModelTeamPlanProjectApiKey(params: {
-  apiClient: ApiClient;
-  authorization: string;
-  host: string;
-  teamContext: BigModelTeamPlanBizContext;
-  timeoutMs: number;
-}): Promise<BigModelTeamPlanApiKeySummary | null> {
-  const result = await ensureBigModelTeamPlanProjectApiKeyWithStatus(params);
-  return result.apiKey;
 }
 
 export async function ensureBigModelTeamPlanProjectApiKeyWithStatus(params: {
@@ -113,15 +67,15 @@ export async function ensureBigModelTeamPlanProjectApiKeyWithStatus(params: {
       headers: createBigModelBizHeaders(params.authorization, params.teamContext),
     },
   );
-  const apiKeys = isSuccessfulBigModelBizEnvelope(listPayload) ? (listPayload.data ?? []) : [];
-  const listDiagnostics = {
-    ...createBigModelBizEnvelopeDiagnostics(listPayload),
-    apiKeyCount: apiKeys.length,
-    usableApiKeyCount: apiKeys.filter(isUsableBigModelTeamPlanApiKey).length,
-  };
-  const existingApiKey = apiKeys.find(isUsableBigModelTeamPlanApiKey) ?? null;
-  if (existingApiKey) {
-    return { apiKey: existingApiKey, diagnostics: { list: listDiagnostics }, status: "existing" };
+  // 查询失败不是空列表，不能因此在每次刷新时重复创建团队 Key。
+  if (!isSuccessfulBigModelBizEnvelope(listPayload) || !Array.isArray(listPayload.data)) {
+    throw new Error("team_project_key_list_failed");
+  }
+  if (listPayload.data.some(isUsableBigModelTeamPlanApiKey)) {
+    return {
+      status: "existing",
+      code: typeof listPayload.code === "number" ? listPayload.code : null,
+    };
   }
 
   // 一个账号可能有多个 Team Plan 项目，每个项目都需要自己的 keyType=2
@@ -133,53 +87,24 @@ export async function ensureBigModelTeamPlanProjectApiKeyWithStatus(params: {
       method: "POST",
       timeoutMs: params.timeoutMs,
       headers: createBigModelBizHeaders(params.authorization, params.teamContext),
-      body: JSON.stringify(createBigModelTeamPlanApiKeyPayload()),
+      body: JSON.stringify({
+        name: BIGMODEL_TEAM_PLAN_API_KEY_NAME,
+        keyType: BIGMODEL_TEAM_PLAN_API_KEY_TYPE,
+        usageScene: API_KEY_USAGE_SCENE.CODING_PLAN,
+      }),
     },
   );
   const createData = isSuccessfulBigModelBizEnvelope(createPayload)
     ? (createPayload.data ?? null)
     : null;
-  const createdApiKey =
-    createData && isUsableBigModelTeamPlanApiKey(createData) ? createData : null;
+  const created = createData && isUsableBigModelTeamPlanApiKey(createData);
   return {
-    apiKey: createdApiKey,
-    diagnostics: {
-      create: {
-        ...createBigModelBizEnvelopeDiagnostics(createPayload),
-        dataHasApiKey: Boolean(createPayload.data?.apiKey?.trim()),
-        dataKeyType:
-          typeof createPayload.data?.keyType === "number" ? createPayload.data.keyType : null,
-        dataName: createPayload.data?.name?.trim() || null,
-      },
-      list: listDiagnostics,
-    },
-    status: createdApiKey ? "created" : "missing",
+    status: created ? "created" : "missing",
+    code: typeof createPayload.code === "number" ? createPayload.code : null,
+    noValidAuthorization:
+      typeof createPayload.msg === "string" &&
+      createPayload.msg.includes("暂无有效的团队套餐授权记录"),
   };
-}
-
-export async function copyBigModelTeamPlanProjectApiKeySecret(params: {
-  apiClient: ApiClient;
-  authorization: string;
-  apiKey: string;
-  host: string;
-  teamContext: BigModelTeamPlanBizContext;
-  timeoutMs: number;
-}): Promise<string | null> {
-  const copyPayload = await readApiJson<BigModelBizEnvelope<BigModelTeamPlanApiKeySecret>>(
-    params.apiClient,
-    `${buildBigModelTeamPlanApiKeysUrl(params.host, params.teamContext)}/copy/${encodeURIComponent(
-      params.apiKey,
-    )}`,
-    {
-      method: "GET",
-      timeoutMs: params.timeoutMs,
-      headers: createBigModelBizHeaders(params.authorization, params.teamContext),
-    },
-  );
-  const secretKey = isSuccessfulBigModelBizEnvelope(copyPayload)
-    ? (copyPayload.data?.secretKey?.trim() ?? "")
-    : "";
-  return secretKey || null;
 }
 
 function buildBigModelTeamPlanApiKeysUrl(
@@ -196,18 +121,13 @@ function isSuccessfulBigModelBizEnvelope(envelope: BigModelBizEnvelope<unknown>)
   if (envelope.success === false) {
     return false;
   }
-  if (typeof envelope.code === "number") {
-    return envelope.code === 0 || envelope.code === 200;
+  if (envelope.code !== undefined) {
+    return (
+      envelope.code === 0 ||
+      envelope.code === 200 ||
+      envelope.code === "0" ||
+      envelope.code === "200"
+    );
   }
   return envelope.success === true || envelope.data !== undefined;
-}
-
-function createBigModelBizEnvelopeDiagnostics(
-  envelope: BigModelBizEnvelope<unknown>,
-): BigModelBizEnvelopeDiagnostics {
-  return {
-    code: typeof envelope.code === "number" ? envelope.code : null,
-    msg: envelope.msg?.trim() || null,
-    success: typeof envelope.success === "boolean" ? envelope.success : null,
-  };
 }

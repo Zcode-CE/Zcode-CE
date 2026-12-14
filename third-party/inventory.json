@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "inputHashEncoding": "UTF-8 with CRLF normalized to LF; notice and source snapshot hashes remain byte-exact",
   "scope": "Production dependency union across current workspace projects, copied source/assets and native tools; not a per-installer SBOM or a certification of all licensing obligations.",
-  "noticesSha256": "ec4ac2040ebb2c43affb5ded2b814027504a69f71ea3690007a5d47d6bdc3360",
+  "noticesSha256": "3a6d197d5027db8508c36a775c81ead323f54c49f4a99c91a57678339c2277ca",
   "inputs": {
     ".agents/skills/agent-browser/references/authentication.md": "e2c3b0f4a1dc1368dee821f03c000d818a48421d09f3872525dddffe73f2112b",
     ".agents/skills/agent-browser/references/commands.md": "17522fc56d742663f47231ff06c4811abc87e12c7f78e11f94d253ddd540a909",
@@ -150,6 +150,7 @@
     ".agents/skills/electron/SKILL.md": "989a15a88409e079d3dff3f9b7d41bf653e565a4f1e46854dac6669c116aecb4",
     "apps/zcode-cli/package.json": "918185bbf60a414f78616b77e10d27426f01ec9ed5420450eb4148f63d4f0e07",
     "apps/zcode-cli/packages/adapters/package.json": "0230c6cbade6304a708a5bab9413c238ef54cd6692fe88fef123b418439ed90c",
+    "apps/zcode-cli/packages/adapters/src/auth/coding-plan-api-key.ts": "c20ddd1a2bb244d6432d00771ff1fc295919555baf1f3fcd576f6d5a9d64801d",
     "apps/zcode-cli/packages/adapters/src/config/config-factory.ts": "9755b82cf62e886b70e5e2d955704038f5aaba3cf1785021cd18ceb268389290",
     "apps/zcode-cli/packages/adapters/src/config/config-merger.ts": "3a0413c5207567217d8c69c1d2f65fc301aa1de1c5a255b31eca5d34b0b15e0e",
     "apps/zcode-cli/packages/adapters/src/config/plugin-secrets.adapter.ts": "dc31ba827281ab70f9b897b05a44b02fbe2b116204af3274c2da1ce539ed3546",
@@ -184,12 +185,15 @@
     "apps/zcode-cli/packages/adapters/src/watch/index.ts": "c3f5eb4bb3d43877bcd48a94083791a8a2bc21069b23f1e5e6135d250ddae990",
     "apps/zcode-cli/packages/adapters/src/watch/watched-source.ts": "ae65f89c46eaaf917e5662a7cf37e79bd57b3b5550072f166722fa638f5807c9",
     "apps/zcode-cli/packages/adapters/test/modelRequestText.test.ts": "d95fde022fc9d70dabcf2ec73be0ad49831a6ed0d7a4b8597726ca95031f1131",
-    "apps/zcode-cli/packages/adapters/test/modelTestFixture.ts": "d47855ad4fd84c24ded64c64433894af5fd931747faeab1e631350de9a197c5c",
+    "apps/zcode-cli/packages/adapters/test/modelTestFixture.ts": "fc2ebcb15545a9c029799a2a87ca066659fafbfa7e7372472ad66b96c7c43d2f",
     "apps/zcode-cli/packages/bootstrap/package.json": "0e175ac8b64cd5b478c15e6bf71fb3940c17ddb7f95fb7cbcdd426bb61ce5bef",
+    "apps/zcode-cli/packages/bootstrap/src/app/standalone-account-provider-runtime.ts": "2c7c9d5eb1451047c110002066af7c77d2b462d1ba05c00671e2064fb17a6af6",
+    "apps/zcode-cli/packages/bootstrap/src/app/standalone-project-token.ts": "49498d79c994064ed01dcae74d591104bc1da9065177da33ddc863321300833a",
     "apps/zcode-cli/packages/bootstrap/src/app/types.ts": "dfab2777335f291d4e1c7b6be137aadec2fc770f2c9f7cf82a4caf6f23ad5275",
     "apps/zcode-cli/packages/bootstrap/src/app/workspace-hook-review-controller.ts": "ad6566011c74dda296de2967c97d792f0be517c7eb851ba48a09d6ba2d03aacb",
     "apps/zcode-cli/packages/bootstrap/src/app/workspace-hook-review-mutation.ts": "255966e4f1ee6294aacf0ad416fafa2586c43aa69efa9b267480333443df6659",
     "apps/zcode-cli/packages/bootstrap/src/app/workspace-hook-trust.ts": "1efc78760c0b7e5d13546490fbc83f16599b4801aa7771396f502ae6a3a8e65d",
+    "apps/zcode-cli/packages/bootstrap/src/auth-login.ts": "8b029f7b41b9828fadb43270ea907fe520b8d83447d2fafe13ab1bf953d47d9c",
     "apps/zcode-cli/packages/bootstrap/src/plugin-secrets.ts": "8a12d9cecae87db2e26871fa4654d645e6e865e20fd12b1710548e18517f56b9",
     "apps/zcode-cli/packages/bootstrap/src/workspace-hook-trust-cli.ts": "e7cd98120b8927291f00c6d659ca2e423bf5fc99efb285e4b8b7a141a43842cf",
     "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/handlers/canonical-intent-replay.ts": "b361539c6dc2e1db92303553dd9517c3dd72a2ab5b6db0ba60887357ddd6ab64",
@@ -406,7 +410,7 @@
     "apps/zcode-cli/packages/zcode-guide-plugin/skills/zcode-configuration-guide/SKILL.md": "c173c54d3d125e5a3228f01a154c6a55e760dce07835226f0fa8dea644b0570d",
     "apps/zcode-cli/tools/prompt-trajectory/package.json": "7f161fc87f36691f01eb8c2034bd89cf28107da36db02bc20e76f059edd36af6",
     "apps/zcode-cli/tools/typescript/package.json": "23d7e50d2089d205ce3022c5bafbb6b3e31d000e41ac678a5934e0b72627cf3a",
-    "package.json": "353e986b33ff0de07d4628d3500f810fdc5e6cc40727f2a3fba6705b26b5487d",
+    "package.json": "059355530a253fb17b7a0c03995f30ee786a7babbb16e5d75d389ac6fc70cd2a",
     "packages/client/package.json": "e76f441549130dc3e5e68072a36b6cb9044e19a6625f1e813f19a4def2b1b689",
     "packages/desktop/package.json": "d2ce1d4007b6f64c7ec2edfc3a9d40100426e926c7a6a50d02831126d4f0c561",
     "packages/desktop/src/host/index.ts": "ed045093b727c191c9d5e2d362330ace5971f2bd022ba7a4660d1aa20f8248d4",
@@ -1640,6 +1644,7 @@
     "packages/server/src/remote/wsl-backend.ts": "1bf4f9ca0e8e3d1ec12aa77e5b8939dbc1f52ee4449db94aade4b2b40119623b",
     "packages/services/package.json": "048790d41a57dd0c5188b9a3df1e2c89ab8ab4b81679763e7027429ded52e17f",
     "packages/services/src/accessor.ts": "ec702c3939be94c60fdda6d9ac424ce820077b2d44208791c5bd81232b73930d",
+    "packages/services/src/bigmodel/teamPlanApiKey.ts": "31645f5ec5eaf04304ed1f26c7c058c8345f74b1e5afd6838c48843cf604c509",
     "packages/services/src/bots/attachmentPathGuard.ts": "851988e16783967e28b94c7df8bbf6fa03996c5e959be727617210a8578c502e",
     "packages/services/src/bots/attachmentUrlGuard.ts": "3f453307f3bcebe5b52a82bd0ef3c26e4f605532968d401ff76c0ec63ae1658a",
     "packages/services/src/bots/botApprovals.ts": "df6e3ac892e32e0f33a9fe1c68d21cbc0abdda0faba90c581be60c9162f58102",
@@ -1711,9 +1716,10 @@
     "packages/services/src/git/repo/gitCliRepo.ts": "1ab12bd110cb7773374169216183812635b912e4b065dba8a1b430f8fd7c2567",
     "packages/services/src/hooks/hooksService.ts": "c66447298fb96ab17be899cfc82fafa0bf580b2bc10a660d75b78459c08c5804",
     "packages/services/src/index.ts": "2987bb74c6158d913f6e2fc333dd6dac8a5f177752781427479ce704b6aba8f7",
-    "packages/services/src/node.ts": "a239a2360366377c83f64ca6b22ea3b63c3d25aec63372e81e64818f984a7b55",
+    "packages/services/src/model-provider/accountProjectTokenClient.ts": "7b26382f2e8c2fa243619e519ceefdcccd50569dce8b915c846bf8be8ecb921c",
+    "packages/services/src/node.ts": "f21fe7892884717d28067a4950ce1ad257affefe852b7e663494a67a8ab01b7d",
     "packages/services/src/oauth/oauthProfileSchema.ts": "d3431224f16e3dec94a76018892346237008fb4667ead2bfbb40008ca9593046",
-    "packages/services/src/oauth/oauthService.ts": "9cbf942e60b263ef61a377f6dcd9fde9a799f86eb1aa97ca5707b6b8b8f99739",
+    "packages/services/src/oauth/oauthService.ts": "d5c321b65e6a97b9c0b75a6c61287d217ff9eeebe161f24fa0e6d34c0d86ec27",
     "packages/services/src/plugin-ui-bridge/appToolsContract.ts": "13543dee77d43a67af4066fd9b98706cc0d2e478d9edf7508f1da155f6b3176c",
     "packages/services/src/plugin-ui-bridge/contract.example.ts": "7c0e4a5ab6ba1178de7b0efd0621a92a3561baa2682f3e9273b6f41d9c54d072",
     "packages/services/src/plugin-ui-bridge/CONTRACT.md": "4f60abf0876f83177be041332540e76c340a888f75d51d60c056a566e84ba800",
@@ -1725,6 +1731,7 @@
     "packages/services/src/plugin-ui-bridge/pluginUiBridgeService.ts": "9911c3493750a29cd0528a01c80548df1dbc82c6eb93f605312d70125394d22f",
     "packages/services/src/plugin-ui-bridge/pluginUiSamplingService.ts": "90d7bc70795178b4d1326911c1d99cfecc3c9e3ff62dba41109eb8e8907a4b9a",
     "packages/services/src/plugin-ui-bridge/samplingContract.ts": "be0c9b969692511f4acaa8d1a1a49222bcb6f36fa77a542c178a441d01eeafec",
+    "packages/services/src/session/tasksDatabase/taskGroupAdmissions.ts": "a25cdc011f9db665f3fd5c5149a50d2d6358e1040133f0729c2cc58f5e82a51b",
     "packages/services/src/session/zcodeTaskService.ts": "be65ec816d12b7a24056031780805db92aa0b08df71e5ac8f408a4295d97aac8",
     "packages/services/src/skills/skillsService.ts": "9d9d542bc47794482c6af63dea46139169be2d4c6e31cb03afbc8a3938240a28",
     "packages/services/src/zcode-agent/botTopicAdmission.ts": "10e2878cca354e31336a66e0739bd643db48dda9f967ed9f4edb012fe164a268",
@@ -1753,7 +1760,9 @@
     "packages/services/src/zcode-agent/zcodeTaskStateProjection.ts": "06dccb7fba0f158c8e3da5663e435deaf43ceb50cddf422da3c99a4acb6240ff",
     "packages/services/src/zcode-agent/zcodeTaskTimelineProjection.ts": "4adbdcb7ab84a7bee66f0f33cbe28a5cbbf147b6e4e4decae559285997c3951a",
     "packages/services/src/zcode-agent/zcodeTaskUsageProjection.ts": "61ff1767f5be387be801942664b5aefa803be3ca62c900069752cd6b881412a0",
+    "packages/services/test/taskGroupAdmissionsFixture.ts": "3846cbb81e2d3d01e4a76a456051a61c9c84299a526bf2326f9a5489f68901b0",
     "packages/shared/package.json": "08ab2dd4066f1082d5b8fa9488100627236d8c0c5618738f4db71314700ce9e9",
+    "packages/shared/src/api-key-usage-scene.ts": "68cdb0e81e10ec43ea2fa7efc1df25ba75962794295a8a1e97bf98b180ef203c",
     "packages/shared/src/attachment-source.ts": "1ab5985a30d2be53e9e3af364e04c8a902ce4a6dc3b9bcc18e8d81c227d37069",
     "packages/shared/src/bots.ts": "ce7cbbd4bdd59bb9c154ea6f7f3de17d95427f2198564a422b6322eb3727eb77",
     "packages/shared/src/channel-mention.ts": "7c868dac6160f45383b55ef01c46ffc62780c29af2d9600d6bec943263f2bfea",
@@ -1769,7 +1778,7 @@
     "packages/shared/src/gen-ui/tweakProtocol.ts": "474b7bc47a6c4d6fca8620834ac5c09b056c81e8cd938a585d8565200d1cd05a",
     "packages/shared/src/gitReadPolicy.ts": "dd651273235ecedd1354126856ae90de8fd60b9351b8e6d6133eca7852c3f0dc",
     "packages/shared/src/highspeed.ts": "baefa07e92d934e9e0af62518694445d56e4025da6bfda006f0a1cea92092c5d",
-    "packages/shared/src/index.ts": "14632e8b7187dca3e87207554f9ea38588a4becdfaded20ffeba089cce16bc38",
+    "packages/shared/src/index.ts": "f6f6bd0d5d411d9b7d61743b9d8bd42e534ddb46e0937ce95a2240329bd489dd",
     "packages/shared/src/log-redaction.ts": "4e57ea1245211349802ce54a26b2887b4c73611addaa0491fe0c81bec1b2c45c",
     "packages/shared/src/mcp-apps/appTools.ts": "56e79ed990a404269084450bb4eec4297df07b43de5a5b0399123c56342483b4",
     "packages/shared/src/mcp-apps/content.ts": "1675b0b89b82c70573b8e60ddd75b25e6a81c8620ce9d2e49d8363900b207056",
@@ -1789,7 +1798,11 @@
     "packages/shared/src/node/atomicFileLock.ts": "e34ca6d6953a87a8fd0c10b22d83f12295571594870e3cdbd4311fae93591cbb",
     "packages/shared/src/node/genUiPaths.ts": "9fe594b8a77cc74114d09146ee2a2f55e9ac2730fad7bfcacdaea82be63b7675",
     "packages/shared/src/platform.ts": "8c5fe160a3d5d2d50ca2f975cd3511af7644e807c81855bc111086c1a6bccbbf",
+    "packages/shared/src/project-access-token-client.ts": "bb43a39938c29e49dc49c7dbea9986fd19cfb22ae5a0d1de36d15e98b58acc99",
+    "packages/shared/src/project-access-token-response.ts": "405f3ca9da07bd5bb90d5b217eeead4143b8db68a3bebea95dba5331ffb00871",
+    "packages/shared/src/project-access-token.ts": "08d7ee59d67ab7164b77f2b73fe152bcedea101039c6eddd5cababcfa6a73493",
     "packages/shared/src/protocol.ts": "08786db20799a0b59ef572a4f54f90c9ebff5a16e332af8e8e74943ecd499074",
+    "packages/shared/src/provider-provisioning.ts": "b6d2dd76f7477b5c8baed46f17605189b743b3014608750bc5e137953173ca6f",
     "packages/shared/src/request-security-edition/index.ts": "12735d8622bfd0b1b4e566cb5bf773e530805c976880fab37d85a9cbfb8941e4",
     "packages/shared/src/request-security-edition/policy.ts": "b3c87d9f01bf3c9477188399d841dd8f63a6e6a02737f78777bce0a6c4201c42",
     "packages/shared/src/request-security-edition/verification-policy.ts": "8cc61deede90d2456e1bd077b885ac600692efa8e62baf6beaa984f76f59d7b5",
@@ -2106,8 +2119,8 @@
     "packages/ui/src/hooks/useBrowserSitePermissions.ts": "75d84af4d726b95d0d7cd166b1977514dc56d1644122b5857724cfc349ff0faa",
     "packages/ui/src/hooks/useCodingPlanQuotaResetUi.ts": "eed75a370ca2a08fa78ecd9129ac36355017b4ab9ed5d05c7c603d252587b6b4",
     "packages/ui/src/hooks/useWorkflowRunSave.ts": "2338acc7163bf9666ed548ef799cdc4c4659100b296f38843a2092c01182b9a2",
-    "packages/ui/src/i18n/locales/en-US.ts": "77eea892c456e562c7116d3c0a0b51066b7dbb477853d79412da31f87f246018",
-    "packages/ui/src/i18n/locales/zh-CN.ts": "002eeb6b98dbac5a2b58f106b2403f6078dacb59e4b0bb840983343faaaa396f",
+    "packages/ui/src/i18n/locales/en-US.ts": "bd96c5934d303067a93f0afd2d046717e614c141afc7ebb0df4609f1ef2ec745",
+    "packages/ui/src/i18n/locales/zh-CN.ts": "c15f469bcbaa219650d6914253609815a056466ef44b5b521b44563f03830774",
     "packages/ui/src/lib/assistantDirectiveParser.ts": "c64b119e46f917e2d869658559cb1113cc40caae1a89d68328b256ee4d76e09f",
     "packages/ui/src/lib/assistantPreviewCards.ts": "9084e9637a1e85ec9956d99c7aeadb5ecbead676e2c5ff808822063c871936b7",
     "packages/ui/src/lib/builtinSkillI18n.ts": "fbb44f7044214b70148f64dbafc1cea5ea550531e8084965ea978c5defc06deb",
@@ -3378,7 +3391,7 @@
     "scripts/license-texts/MPL-2.0.txt": "5eba353fe5076ac3432177f8ab1cf75e3afcd0584251e37c3bfead5f447d040e",
     "scripts/native-search-tools-config.mjs": "52068830da2103854c074e16b948af48c7d3d877e40ea623be8aa30a9cce86f9",
     "scripts/remote-native-search-tools-config.mjs": "472322a66f84c7452f96aa9e16e9c4e0600f7c2588a03dc6bc869229161b1cb2",
-    "third-party/copied-components.json": "dd9c138a69ef614aab6a6a1413e2246181acd04b6e61c4ba5ad72373257640d1",
+    "third-party/copied-components.json": "cbba947f82ed3eb52c95c51731a5a24b68378b58ec1dce22d51dfa1b05594339",
     "third-party/embedded-components.json": "57c6cb0f483d74d9b682de9921612a35ef9c94f8710d3f8d3685893e6f0a5719",
     "third-party/native-search/licenses/00373c9bf56a894b2ed67586596bc1e8b0630cabbaf1ab46c75fc754b6bcd1ce.txt": "00373c9bf56a894b2ed67586596bc1e8b0630cabbaf1ab46c75fc754b6bcd1ce",
     "third-party/native-search/licenses/01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f.txt": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f",
@@ -29086,7 +29099,7 @@
         },
         {
           "file": "packages/shared/src/index.ts",
-          "sha256": "14632e8b7187dca3e87207554f9ea38588a4becdfaded20ffeba089cce16bc38"
+          "sha256": "f6f6bd0d5d411d9b7d61743b9d8bd42e534ddb46e0937ce95a2240329bd489dd"
         },
         {
           "file": "packages/shared/src/test-ids.ts",
@@ -29288,7 +29301,7 @@
         },
         {
           "file": "packages/services/src/node.ts",
-          "sha256": "a239a2360366377c83f64ca6b22ea3b63c3d25aec63372e81e64818f984a7b55"
+          "sha256": "f21fe7892884717d28067a4950ce1ad257affefe852b7e663494a67a8ab01b7d"
         },
         {
           "file": "packages/services/src/accessor.ts",
@@ -30146,11 +30159,11 @@
         },
         {
           "file": "packages/ui/src/i18n/locales/zh-CN.ts",
-          "sha256": "002eeb6b98dbac5a2b58f106b2403f6078dacb59e4b0bb840983343faaaa396f"
+          "sha256": "c15f469bcbaa219650d6914253609815a056466ef44b5b521b44563f03830774"
         },
         {
           "file": "packages/ui/src/i18n/locales/en-US.ts",
-          "sha256": "77eea892c456e562c7116d3c0a0b51066b7dbb477853d79412da31f87f246018"
+          "sha256": "bd96c5934d303067a93f0afd2d046717e614c141afc7ebb0df4609f1ef2ec745"
         },
         {
           "file": "packages/ui/src/v4/WorkflowNotificationToolRow.tsx",
@@ -31125,11 +31138,11 @@
         },
         {
           "file": "packages/ui/src/i18n/locales/zh-CN.ts",
-          "sha256": "002eeb6b98dbac5a2b58f106b2403f6078dacb59e4b0bb840983343faaaa396f"
+          "sha256": "c15f469bcbaa219650d6914253609815a056466ef44b5b521b44563f03830774"
         },
         {
           "file": "packages/ui/src/i18n/locales/en-US.ts",
-          "sha256": "77eea892c456e562c7116d3c0a0b51066b7dbb477853d79412da31f87f246018"
+          "sha256": "bd96c5934d303067a93f0afd2d046717e614c141afc7ebb0df4609f1ef2ec745"
         }
       ]
     },
@@ -31446,7 +31459,7 @@
         },
         {
           "file": "packages/services/src/oauth/oauthService.ts",
-          "sha256": "9cbf942e60b263ef61a377f6dcd9fde9a799f86eb1aa97ca5707b6b8b8f99739"
+          "sha256": "d5c321b65e6a97b9c0b75a6c61287d217ff9eeebe161f24fa0e6d34c0d86ec27"
         }
       ]
     },
@@ -31986,7 +31999,7 @@
         },
         {
           "file": "apps/zcode-cli/packages/adapters/test/modelTestFixture.ts",
-          "sha256": "d47855ad4fd84c24ded64c64433894af5fd931747faeab1e631350de9a197c5c"
+          "sha256": "fc2ebcb15545a9c029799a2a87ca066659fafbfa7e7372472ad66b96c7c43d2f"
         },
         {
           "file": "apps/zcode-cli/packages/dynamic-workflow-runtime/src/protocol.ts",
@@ -32139,6 +32152,103 @@
         {
           "file": "apps/zcode-cli/packages/adapters/src/skills/scan.ts",
           "sha256": "4fdff612d4e26ab186649b6ca6427aeee49cade990dd7501906c5d8e711f38c8"
+        }
+      ]
+    },
+    {
+      "id": "ZCode project access tokens and task group admissions (Z.ai)",
+      "referenceRevision": "82a618d43999f50b22115cfba5d602ec2c6b9e8b",
+      "source": "https://raw.githubusercontent.com/zai-org/ZCode/82a618d43999f50b22115cfba5d602ec2c6b9e8b/LICENSE",
+      "file": "third-party/upstream/606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b.txt",
+      "sha256": "606c36baf38b973227273df12a74930e4b4137280eea835c5cd623aa4553c13b",
+      "importRevision": "82a618d43999f50b22115cfba5d602ec2c6b9e8b",
+      "provenance": "From zai-org/ZCode. Imported the shared project token client, response schema, cache and API key usage constants. Adapted the shared exports, provider provisioning v2 rule, Host client, team key handling, CLI login, request-time credentials and standalone account runtime (including standalone-project-token.ts). Task index compatibility and fixture adapt packages/services/src/task-groups/migration-v6.ts and repository.ts without installing the upstream migration on fresh CE databases.",
+      "roots": [
+        "packages/shared/src/api-key-usage-scene.ts",
+        "packages/shared/src/project-access-token-response.ts",
+        "packages/shared/src/project-access-token.ts",
+        "packages/shared/src/project-access-token-client.ts",
+        "packages/shared/src/index.ts",
+        "packages/shared/src/provider-provisioning.ts",
+        "apps/zcode-cli/packages/adapters/src/auth/coding-plan-api-key.ts",
+        "apps/zcode-cli/packages/bootstrap/src/auth-login.ts",
+        "apps/zcode-cli/packages/bootstrap/src/app/standalone-account-provider-runtime.ts",
+        "apps/zcode-cli/packages/bootstrap/src/app/standalone-project-token.ts",
+        "packages/services/src/model-provider/accountProjectTokenClient.ts",
+        "packages/services/src/bigmodel/teamPlanApiKey.ts",
+        "packages/services/src/session/tasksDatabase/taskGroupAdmissions.ts",
+        "packages/services/test/taskGroupAdmissionsFixture.ts"
+      ],
+      "scope": "Short-lived credentials for account Coding Plan requests and preservation of task group admissions on mixed task indexes.",
+      "license": "Apache-2.0",
+      "modifiedFiles": [
+        "packages/shared/src/index.ts",
+        "packages/shared/src/provider-provisioning.ts",
+        "apps/zcode-cli/packages/adapters/src/auth/coding-plan-api-key.ts",
+        "apps/zcode-cli/packages/bootstrap/src/auth-login.ts",
+        "apps/zcode-cli/packages/bootstrap/src/app/standalone-account-provider-runtime.ts",
+        "apps/zcode-cli/packages/bootstrap/src/app/standalone-project-token.ts",
+        "packages/services/src/model-provider/accountProjectTokenClient.ts",
+        "packages/services/src/bigmodel/teamPlanApiKey.ts",
+        "packages/services/src/session/tasksDatabase/taskGroupAdmissions.ts",
+        "packages/services/test/taskGroupAdmissionsFixture.ts"
+      ],
+      "files": [
+        {
+          "file": "packages/shared/src/api-key-usage-scene.ts",
+          "sha256": "68cdb0e81e10ec43ea2fa7efc1df25ba75962794295a8a1e97bf98b180ef203c"
+        },
+        {
+          "file": "packages/shared/src/project-access-token-response.ts",
+          "sha256": "405f3ca9da07bd5bb90d5b217eeead4143b8db68a3bebea95dba5331ffb00871"
+        },
+        {
+          "file": "packages/shared/src/project-access-token.ts",
+          "sha256": "08d7ee59d67ab7164b77f2b73fe152bcedea101039c6eddd5cababcfa6a73493"
+        },
+        {
+          "file": "packages/shared/src/project-access-token-client.ts",
+          "sha256": "bb43a39938c29e49dc49c7dbea9986fd19cfb22ae5a0d1de36d15e98b58acc99"
+        },
+        {
+          "file": "packages/shared/src/index.ts",
+          "sha256": "f6f6bd0d5d411d9b7d61743b9d8bd42e534ddb46e0937ce95a2240329bd489dd"
+        },
+        {
+          "file": "packages/shared/src/provider-provisioning.ts",
+          "sha256": "b6d2dd76f7477b5c8baed46f17605189b743b3014608750bc5e137953173ca6f"
+        },
+        {
+          "file": "apps/zcode-cli/packages/adapters/src/auth/coding-plan-api-key.ts",
+          "sha256": "c20ddd1a2bb244d6432d00771ff1fc295919555baf1f3fcd576f6d5a9d64801d"
+        },
+        {
+          "file": "apps/zcode-cli/packages/bootstrap/src/auth-login.ts",
+          "sha256": "8b029f7b41b9828fadb43270ea907fe520b8d83447d2fafe13ab1bf953d47d9c"
+        },
+        {
+          "file": "apps/zcode-cli/packages/bootstrap/src/app/standalone-account-provider-runtime.ts",
+          "sha256": "2c7c9d5eb1451047c110002066af7c77d2b462d1ba05c00671e2064fb17a6af6"
+        },
+        {
+          "file": "apps/zcode-cli/packages/bootstrap/src/app/standalone-project-token.ts",
+          "sha256": "49498d79c994064ed01dcae74d591104bc1da9065177da33ddc863321300833a"
+        },
+        {
+          "file": "packages/services/src/model-provider/accountProjectTokenClient.ts",
+          "sha256": "7b26382f2e8c2fa243619e519ceefdcccd50569dce8b915c846bf8be8ecb921c"
+        },
+        {
+          "file": "packages/services/src/bigmodel/teamPlanApiKey.ts",
+          "sha256": "31645f5ec5eaf04304ed1f26c7c058c8345f74b1e5afd6838c48843cf604c509"
+        },
+        {
+          "file": "packages/services/src/session/tasksDatabase/taskGroupAdmissions.ts",
+          "sha256": "a25cdc011f9db665f3fd5c5149a50d2d6358e1040133f0729c2cc58f5e82a51b"
+        },
+        {
+          "file": "packages/services/test/taskGroupAdmissionsFixture.ts",
+          "sha256": "3846cbb81e2d3d01e4a76a456051a61c9c84299a526bf2326f9a5489f68901b0"
         }
       ]
     }

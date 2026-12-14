@@ -389,8 +389,7 @@ test("编程套餐连接失效或缺少请求凭据时，用量统计引导检�
     accountRequestAuthService: createAccountProviderRequestAuthService({
       resolveCurrentAccountAccess: async () => null,
       loadOAuthTokenSet: unexpected,
-      loadIndividualPlanApiKey: unexpected,
-      resolveTeamPlanApiKey: async () => null,
+      resolveProjectToken: async () => null,
     }),
   });
   async function checkFailure(request: CodingPlanUsageRequest) {

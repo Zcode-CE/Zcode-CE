@@ -1,7 +1,4 @@
-import {
-  isTasksStorageMigrated,
-  isTasksStoragePrepared,
-} from "#src/session/tasksDatabase/prepared.js";
+import { prepareTasksRepository } from "#src/session/tasksDatabase/prepared.js";
 /* eslint-disable max-lines -- 与 automationRepo 同理：off-peak 仓库集中维护 off_peak_tasks 的
    sqlite schema、状态机守卫写入与调度认领，稳定后再按读写职责拆分。 */
 /* off-peak 任务仓库：off_peak_tasks 的 sqlite schema、状态机守卫写入与调度认领。
@@ -21,7 +18,6 @@ import {
   type ZCodeTaskMode,
 } from "@zcode/shared";
 import { getTasksIndexDatabasePath } from "#src/paths.js";
-import { runTasksDatabaseMigrations } from "#src/session/tasksDatabase/migrations.js";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
@@ -204,21 +200,16 @@ export class OffPeakTaskRepo {
       this.db = new DatabaseSync(path);
       this.dbPath = path;
       this.db.exec(`PRAGMA busy_timeout = ${this.startupBusyTimeoutMs}`);
-      this.db.exec("PRAGMA journal_mode = WAL");
-      this.db.exec("PRAGMA synchronous = NORMAL");
     }
-    // Worker 已完成该路径的原始准备，业务连接不再重复全表修复。
-    if (isTasksStoragePrepared(path, this.db)) return;
-    if (!isTasksStorageMigrated(path, this.db)) runTasksDatabaseMigrations(this.db);
-    // 早期预留了 awaiting_approval，但生产链路从未写入，UI 却把它包装成可用能力。
-    // 当前确认只走普通 session；迁移遗留行回 running，随后由启动回收按真实进程状态处理。
-    this.getDatabase()
-      .prepare(
+    prepareTasksRepository(path, this.db, (db) => {
+      // 早期预留了 awaiting_approval，但生产链路从未写入，UI 却把它包装成可用能力。
+      // 当前确认只走普通 session；迁移遗留行回 running，随后由启动回收按真实进程状态处理。
+      db.prepare(
         `UPDATE off_peak_tasks
         SET status = 'running', updated_at = @now
         WHERE status = 'awaiting_approval'`,
-      )
-      .run({ now: Date.now() });
+      ).run({ now: Date.now() });
+    });
   }
 
   private getDatabase(): DatabaseSyncInstance {

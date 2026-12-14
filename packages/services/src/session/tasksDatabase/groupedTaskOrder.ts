@@ -18,6 +18,7 @@ import {
   type TaskGroupMemberRow,
 } from "./groupedTaskView.js";
 import { prepareTopOrder } from "./taskGroups.js";
+import { prepareMarkTaskOrganized } from "./taskGroupAdmissions.js";
 
 const GROUPED_WORKSPACE_BOOTSTRAP_ONCE_KEY = "__zcode_internal_grouped_workspace_bootstrap_once__";
 
@@ -237,6 +238,7 @@ export function applyGroupedTaskViewOrder(
           updated_at = excluded.updated_at`,
   );
   const upsertTop = prepareTopOrder(database);
+  const markOrganized = prepareMarkTaskOrganized(database);
   const deleteTaskOrder = database.prepare(
     "DELETE FROM task_group_view_node_orders WHERE node_type = 'task' AND node_key = ?",
   );
@@ -246,6 +248,8 @@ export function applyGroupedTaskViewOrder(
       const sortOrder = slots[index]!;
       if (entry.parent === parent && entry.sortOrder === sortOrder) continue;
       const task = entry.task;
+      // 只标记实际移动的任务，不能把同屏的未移动节点或分页外成员都当成用户已整理。
+      if (task) markOrganized?.run(resolveWorkspaceKey(task), task.taskId);
       if (parent === null) {
         if (task && entry.parent !== null)
           deleteMembership.run(resolveWorkspaceKey(task), task.taskId);

@@ -127,6 +127,8 @@ test("离线恢复只移除坏键；无法定位的连接必须再确认才整�
   const accounts = {
     "account-provider:coding-plan:x:account:unknown:api-key": encrypted,
     "account-provider:y:identity": encrypted,
+    "account-provider:y:auth-source": encrypted,
+    "project-key-location:v1:cached": encrypted,
     "account-provider:team:y:a:b:c:account:known:api-key": encrypted,
   };
   await writeRecord(filePath, {
@@ -135,7 +137,7 @@ test("离线恢复只移除坏键；无法定位的连接必须再确认才整�
     "account-provider:x:identity": "enc:v1:bad",
   });
   const result = await recoverCredentialStore(options, "recover", async (plan) => {
-    assert.deepEqual(plan, { status: "damaged", entries: 7, unreadable: 1, accounts: 4 });
+    assert.deepEqual(plan, { status: "damaged", entries: 9, unreadable: 1, accounts: 6 });
     return true;
   });
   assert.equal(result.outcome, "recovered");

@@ -21,6 +21,11 @@ import {
   type TaskGroupRow,
   type TaskGroupMemberRow,
 } from "./groupedTaskView.js";
+import {
+  hasTaskGroupAdmissions,
+  prepareMarkTaskOrganized,
+  prepareSystemAdmission,
+} from "./taskGroupAdmissions.js";
 
 // 回填只接管尚未分组、也没有显式顶层顺序的任务。用户移出系统组后，重启不能把它拉回。
 export function repairTaskGrouping(database: DatabaseSync): void {
@@ -42,16 +47,31 @@ export function repairTaskGrouping(database: DatabaseSync): void {
       )
       .run();
   }
+  // 官方已经确认过的系统任务可能既不在组内、也没有显式顶层序。不能仅靠这两张旧表
+  // 判断尚未入组；同一事务只编译一次登记语句，不逐个任务检查表结构。
+  const admit = prepareSystemAdmission(database);
   const rows = database
     .prepare(
-      `SELECT workspace_key, workspace_path, task_id FROM tasks
+      `SELECT workspace_key, workspace_path, task_id, archived FROM tasks
          WHERE off_peak_task_id IS NOT NULL AND deleted = 0
+           ${
+             admit
+               ? `AND NOT EXISTS (SELECT 1 FROM task_group_admissions a
+             WHERE a.workspace_key = tasks.workspace_key AND a.task_id = tasks.task_id
+               AND a.system_kind IS NOT NULL)`
+               : ""
+           }
            AND NOT EXISTS (SELECT 1 FROM task_group_members m
              WHERE m.workspace_key = tasks.workspace_key AND m.task_id = tasks.task_id)
            AND NOT EXISTS (SELECT 1 FROM task_group_view_node_orders o
              WHERE o.node_type = 'task' AND o.node_key = json_array(tasks.workspace_key, tasks.task_id))`,
     )
-    .all() as Array<{ workspace_key: string; workspace_path: string; task_id: string }>;
+    .all() as Array<{
+    workspace_key: string;
+    workspace_path: string;
+    task_id: string;
+    archived: number;
+  }>;
   for (const row of rows) {
     ensureSystemGroup(
       database,
@@ -61,7 +81,15 @@ export function repairTaskGrouping(database: DatabaseSync): void {
         taskId: row.task_id,
       },
       "off-peak",
+      row.archived === 1,
+      admit,
     );
+  }
+  if (admit) {
+    // 老 CE 软删时没有登记墓碑。保留已有回执，防止缺少删除标记的迟到快照再次入组。
+    database.exec(`INSERT INTO task_group_admissions(workspace_key,task_id,user_organized)
+      SELECT workspace_key,task_id,1 FROM tasks WHERE deleted=1
+      ON CONFLICT(workspace_key,task_id) DO UPDATE SET user_organized=1 WHERE user_organized=0`);
   }
   // 旧版本的顶层键可能在 NUL 处截断，只剩 workspace_key。
   database.exec(`DELETE FROM task_group_members WHERE (workspace_key, task_id) IN
@@ -77,6 +105,7 @@ export function deleteTaskGroupingReferences(
   workspaceKey: string,
   taskId: string,
 ): void {
+  prepareMarkTaskOrganized(database)?.run(workspaceKey, taskId);
   database
     .prepare("DELETE FROM task_group_members WHERE workspace_key = ? AND task_id = ?")
     .run(workspaceKey, taskId);
@@ -105,9 +134,15 @@ export function ensureSystemGroup(
   database: DatabaseSync,
   meta: ZCodeGroupedTaskRef,
   kind: "cron" | "off-peak",
+  archived: boolean,
+  admit = prepareSystemAdmission(database),
 ): void {
   const key = resolveWorkspaceKey(meta);
   if (kind === "off-peak" && isRemoteWorkspaceIdentity(key)) return;
+  if (admit) {
+    const row = admit.get({ key, taskId: meta.taskId, kind });
+    if (!row || row.user_organized || row.creation_id !== null || row.grouped || archived) return;
+  }
   const id = kind === "cron" ? CRON_DEFAULT_GROUP_ID : OFF_PEAK_DEFAULT_GROUP_ID;
   const now = Date.now();
   database
@@ -190,15 +225,17 @@ export function deleteTaskGroup(database: DatabaseSync, groupId: string): void {
         .run(members.length * GROUPED_TASK_ORDER_STEP, now, position);
     }
     const top = prepareTopOrder(database);
-    members.forEach((member, index) =>
+    const markOrganized = prepareMarkTaskOrganized(database);
+    members.forEach((member, index) => {
+      markOrganized?.run(member.workspace_key, member.task_id);
       top.run(
         "task",
         JSON.stringify([member.workspace_key, member.task_id]),
         position + (gap || GROUPED_TASK_ORDER_STEP) * index,
         now,
         now,
-      ),
-    );
+      );
+    });
   }
   const result = database.prepare("DELETE FROM task_groups WHERE group_id = ?").run(groupId);
   if (result.changes === 0) {
@@ -217,11 +254,18 @@ export function initializeGroupedTaskAtTop(
   ref: ZCodeGroupedTaskRef,
 ): boolean {
   const now = Date.now();
+  const admissions = hasTaskGroupAdmissions(database);
   const result = database
     .prepare(`INSERT INTO task_group_view_node_orders (node_type,node_key,sort_order,created_at,updated_at)
    SELECT 'task',?,COALESCE((SELECT MIN(sort_order) FROM task_group_view_node_orders), ? * 2) - ?, ?, ?
    FROM tasks AS t WHERE t.workspace_key = ? AND t.task_id = ? AND deleted=0 AND archived=0 AND pinned=0
    AND NOT EXISTS (SELECT 1 FROM task_group_members AS m WHERE m.workspace_key=t.workspace_key AND m.task_id=t.task_id)
+   ${
+     admissions
+       ? `AND NOT EXISTS (SELECT 1 FROM task_group_admissions AS a
+     WHERE a.workspace_key=t.workspace_key AND a.task_id=t.task_id)`
+       : ""
+   }
    ON CONFLICT(node_type,node_key) DO NOTHING`)
     .run(
       taskOrderNodeKey(ref),
@@ -232,5 +276,11 @@ export function initializeGroupedTaskAtTop(
       resolveWorkspaceKey(ref),
       ref.taskId,
     );
+  if (admissions && result.changes) {
+    // 新任务自动取得的顶层序不是用户整理，后续首次取得系统标签时仍可进入系统组。
+    database
+      .prepare("INSERT INTO task_group_admissions(workspace_key,task_id) VALUES(?,?)")
+      .run(resolveWorkspaceKey(ref), ref.taskId);
+  }
   return result.changes !== 0;
 }

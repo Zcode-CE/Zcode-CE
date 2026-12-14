@@ -1,5 +1,5 @@
 import type { ApiClient } from "@zcode/shared";
-import type { ICredentialService } from "../credential/credential.js";
+import type { LocalCredentialService } from "../credential/credential.js";
 import type { ICodingPlanSubscriptionService } from "./codingPlanSubscription.js";
 import { BigModelCodingPlanSubscriptionProvider } from "./bigmodelCodingPlanSubscriptionProvider.js";
 import type { ModelSelectionView } from "@zcode/provider";
@@ -12,7 +12,7 @@ import {
 
 interface CodingPlanSubscriptionServiceDependencies {
   apiClient: ApiClient;
-  credentialService: Pick<ICredentialService, "load">;
+  credentialService: Pick<LocalCredentialService, "load" | "loadMany">;
   resolveOffPeakModelSelectionView?: () => Promise<ModelSelectionView>;
   /**
    * claim 平面的验证码求解器（可选）。

@@ -1,266 +1,197 @@
-import type { HttpClientPort, HttpClientRunOptions, TraceContext } from "@zcode/contracts";
-import { resolveBigModelApiOrigin } from "@zcode/shared";
+// Modified by ZCode: 适配 zai-org/ZCode 82a618d4 (Apache-2.0) 的项目令牌 HTTP 与取消边界，沿用 CE 端点配置。
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  isHttpClientPortError,
+  type HttpClientPort,
+  type HttpClientRunOptions,
+  type TraceContext,
+} from "@zcode/contracts";
+import {
+  ProjectAccessTokenClient,
+  ProjectAccessTokenError,
+  ProjectAccessTokenHttpStatusError,
+  ProjectAccessTokenTransientError,
+  projectAccessTokenRetryAfterMs,
+  resolveBigModelApiOrigin,
+  resolveZaiBusinessBaseUrl,
+  type ProviderFamilyDomain,
+  type RuntimeProductEndpointEnv,
+} from "@zcode/shared";
 
-const ZAI_API_HOST = "https://api.z.ai";
-const JSON_CONTENT_TYPE = "application/json";
-const ZCODE_API_KEY_NAME = "zcode-api-key";
-const DEFAULT_ORG_NAME = "默认机构";
-const DEFAULT_PROJECT_NAME = "默认项目";
-
-export type CodingPlanFamily = "bigmodel" | "zai";
+const PROJECT_TOKEN_REQUEST_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 64 * 1024;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 export interface CodingPlanApiKeyResolverOptions {
   httpClient: HttpClientPort;
-  trace?: TraceContext;
+  env?: RuntimeProductEndpointEnv;
+  locationStore?: ConstructorParameters<typeof ProjectAccessTokenClient>[0]["locationStore"];
 }
 
 export interface ResolveCodingPlanApiKeyInput {
   accessToken: string;
-  family: CodingPlanFamily;
+  family: ProviderFamilyDomain;
+  accountIdentity: string;
+  trace?: TraceContext;
 }
 
+/** apiKey 为模型请求协议字段名；此处绝不返回长期 Key 或 Key ID。 */
 export interface CodingPlanApiKeyResolver {
   resolve(input: ResolveCodingPlanApiKeyInput, options?: HttpClientRunOptions): Promise<string>;
+  clear(): void;
 }
 
-export class CodingPlanApiKeyError extends Error {
-  constructor(message: string, options: { cause?: unknown } = {}) {
-    super(message, options);
-    this.name = "CodingPlanApiKeyError";
+async function requestTokenJson(
+  httpClient: HttpClientPort,
+  url: string,
+  init: RequestInit,
+  runOptions?: HttpClientRunOptions,
+  trace?: TraceContext,
+): Promise<unknown> {
+  const response = await httpClient
+    .request(
+      {
+        url,
+        method: init.method === "POST" ? "POST" : "GET",
+        headers: Object.fromEntries(new Headers(init.headers)),
+        ...(typeof init.body === "string" ? { body: encoder.encode(init.body) } : {}),
+        maxResponseBytes: MAX_RESPONSE_BYTES,
+        timeoutMs: PROJECT_TOKEN_REQUEST_TIMEOUT_MS,
+        trace,
+      },
+      runOptions,
+    )
+    .catch((error: unknown) => {
+      if (isHttpClientPortError(error) && error.code === "network_error")
+        throw new ProjectAccessTokenTransientError({ kind: "network" });
+      if (isHttpClientPortError(error) && error.code === "timeout")
+        throw new ProjectAccessTokenTransientError({ kind: "timeout" });
+      throw error;
+    });
+  // 仅 404 表示定位已失效；其他 HTTP 错误不能触发重新创建或回退旧 Key。
+  if (response.status === 404) return { code: 404 };
+  if (response.status === 429 || (response.status >= 500 && response.status < 600))
+    throw new ProjectAccessTokenTransientError({
+      kind: "http",
+      status: response.status,
+      ...(response.status === 429
+        ? {
+            retryAfterMs: projectAccessTokenRetryAfterMs(
+              new Headers(response.headers).get("retry-after"),
+            ),
+          }
+        : {}),
+    });
+  if (response.status < 200 || response.status >= 300)
+    throw new ProjectAccessTokenHttpStatusError(response.status);
+  try {
+    // 正文可能包含凭据；只把完整 envelope 交给共享校验，不拼接到异常。
+    return JSON.parse(decoder.decode(response.body)) as unknown;
+  } catch {
+    throw new ProjectAccessTokenError("project_token_invalid_response");
   }
 }
 
-interface RemoteEnvelope<T> {
-  code?: number | string;
-  data?: T;
-  msg?: string;
-}
-
-interface RemoteProjectInfo {
-  projectId?: string;
-  projectName?: string;
-}
-
-interface RemoteOrganizationInfo {
-  organizationId?: string;
-  organizationName?: string;
-  projects?: RemoteProjectInfo[];
-}
-
-interface RemoteCustomerInfo {
-  organizations?: RemoteOrganizationInfo[];
-}
-
-interface RemoteApiKeySummary {
-  apiKey?: string;
-  name?: string;
-}
-
-interface RemoteApiKeySecret {
-  secretKey?: string;
-}
-
-interface RemoteZaiBizToken {
-  access_token?: string;
-  accessToken?: string;
+/** 仅主动登录交换一次；重启时使用与 Host 共用的 Z.AI 业务 access。 */
+export async function exchangeZaiBusinessToken(
+  httpClient: HttpClientPort,
+  oauthToken: string,
+  signal?: AbortSignal,
+  env?: RuntimeProductEndpointEnv,
+): Promise<string> {
+  try {
+    signal?.throwIfAborted();
+    const response = (await requestTokenJson(
+      httpClient,
+      `${resolveZaiBusinessBaseUrl(env)}/api/auth/z/login`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: oauthToken }),
+      },
+      { signal },
+    )) as {
+      code?: unknown;
+      success?: boolean;
+      data?: { access_token?: unknown; accessToken?: unknown };
+    } | null;
+    signal?.throwIfAborted();
+    const data = response?.data;
+    const token = [data?.access_token, data?.accessToken]
+      .find((value): value is string => typeof value === "string" && Boolean(value.trim()))
+      ?.trim();
+    if (
+      response?.success !== false &&
+      (response?.code == null ||
+        ([0, 200, "0", "200"] as readonly unknown[]).includes(response.code)) &&
+      token
+    )
+      return token;
+  } catch {
+    signal?.throwIfAborted();
+  }
+  throw new Error("project_token_login_failed");
 }
 
 export function createCodingPlanApiKeyResolver(
   options: CodingPlanApiKeyResolverOptions,
 ): CodingPlanApiKeyResolver {
-  return {
-    async resolve(
-      input: ResolveCodingPlanApiKeyInput,
-      runOptions?: HttpClientRunOptions,
-    ): Promise<string> {
-      const accessToken = input.accessToken.trim();
-      if (!accessToken) {
-        throw new CodingPlanApiKeyError("OAuth access token is required.");
-      }
-
-      if (input.family === "bigmodel") {
-        return resolveBizApiKey(
-          {
-            authorization: accessToken,
-            host: resolveBigModelApiOrigin(process.env),
-            httpClient: options.httpClient,
-            trace: options.trace,
-          },
-          runOptions,
-        );
-      }
-
-      const bizToken = await resolveZaiBizToken(options, accessToken, runOptions);
-      return resolveBizApiKey(
-        {
-          authorization: `Bearer ${bizToken}`,
-          host: ZAI_API_HOST,
-          httpClient: options.httpClient,
-          requireSecretKey: true,
-          trace: options.trace,
-        },
-        runOptions,
+  const execution = new AsyncLocalStorage<{
+    context?: HttpClientRunOptions["context"];
+    trace?: TraceContext;
+  }>();
+  const client = new ProjectAccessTokenClient({
+    request(url, init) {
+      const current = execution.getStore();
+      return requestTokenJson(
+        options.httpClient,
+        url,
+        init,
+        { context: current?.context },
+        current?.trace,
       );
     },
-  };
-}
-
-async function resolveZaiBizToken(
-  options: CodingPlanApiKeyResolverOptions,
-  oauthAccessToken: string,
-  runOptions?: HttpClientRunOptions,
-): Promise<string> {
-  const payload = await requestRemoteData<RemoteZaiBizToken>(
-    options.httpClient,
-    {
-      body: new TextEncoder().encode(JSON.stringify({ token: oauthAccessToken })),
-      headers: {
-        "Content-Type": JSON_CONTENT_TYPE,
-      },
-      method: "POST",
-      trace: options.trace,
-      url: `${ZAI_API_HOST}/api/auth/z/login`,
-    },
-    runOptions,
-  );
-  const token = payload?.access_token?.trim() ?? payload?.accessToken?.trim() ?? "";
-  if (!token) {
-    throw new CodingPlanApiKeyError("Z.AI biz token response is missing access_token.");
-  }
-  return token;
-}
-
-async function resolveBizApiKey(
-  input: {
-    authorization: string;
-    host: string;
-    httpClient: HttpClientPort;
-    requireSecretKey?: boolean;
-    trace?: TraceContext;
-  },
-  runOptions?: HttpClientRunOptions,
-): Promise<string> {
-  const customerInfo = await requestRemoteData<RemoteCustomerInfo>(
-    input.httpClient,
-    {
-      headers: createBizAuthHeaders(input.authorization),
-      method: "GET",
-      trace: input.trace,
-      url: `${input.host}/api/biz/customer/getCustomerInfo`,
-    },
-    runOptions,
-  );
-  const location = pickOrgAndProject(customerInfo);
-  if (!location) {
-    throw new CodingPlanApiKeyError("Unable to resolve organization and project.");
-  }
-
-  const listUrl =
-    `${input.host}/api/biz/v1/organization/${location.organizationId}` +
-    `/projects/${location.projectId}/api_keys`;
-  const keys =
-    (await requestRemoteData<RemoteApiKeySummary[]>(
-      input.httpClient,
-      {
-        headers: createBizAuthHeaders(input.authorization),
-        method: "GET",
-        trace: input.trace,
-        url: listUrl,
-      },
-      runOptions,
-    )) ?? [];
-  const keyEntry =
-    keys.find((item) => item.name === ZCODE_API_KEY_NAME) ??
-    (await requestRemoteData<RemoteApiKeySummary>(
-      input.httpClient,
-      {
-        body: new TextEncoder().encode(JSON.stringify({ name: ZCODE_API_KEY_NAME })),
-        headers: createBizAuthHeaders(input.authorization),
-        method: "POST",
-        trace: input.trace,
-        url: listUrl,
-      },
-      runOptions,
-    ));
-  const apiKey = keyEntry?.apiKey?.trim() ?? "";
-  if (!apiKey) {
-    throw new CodingPlanApiKeyError("API key response is missing apiKey.");
-  }
-
-  const secret = await requestRemoteData<RemoteApiKeySecret>(
-    input.httpClient,
-    {
-      headers: createBizAuthHeaders(input.authorization),
-      method: "GET",
-      trace: input.trace,
-      url: `${listUrl}/copy/${encodeURIComponent(apiKey)}`,
-    },
-    runOptions,
-  );
-  const secretKey = secret?.secretKey?.trim() ?? "";
-  if (!secretKey) {
-    if (input.requireSecretKey) {
-      throw new CodingPlanApiKeyError("API key copy response is missing secretKey.");
-    }
-    return apiKey;
-  }
-
-  return `${apiKey}.${secretKey}`;
-}
-
-async function requestRemoteData<T>(
-  httpClient: HttpClientPort,
-  request: Parameters<HttpClientPort["request"]>[0],
-  options?: HttpClientRunOptions,
-): Promise<T | null> {
-  const response = await httpClient.request(
-    {
-      maxResponseBytes: 64 * 1024,
-      ...request,
-    },
-    options,
-  );
-  const parsed = JSON.parse(new TextDecoder().decode(response.body)) as RemoteEnvelope<T>;
-  if (!isSuccessfulRemoteCode(parsed.code)) {
-    throw new CodingPlanApiKeyError(parsed.msg ?? `Remote business error ${parsed.code}`);
-  }
-  return parsed.data ?? null;
-}
-
-function createBizAuthHeaders(authorization: string): Record<string, string> {
+    locationStore: options.locationStore,
+  });
   return {
-    Authorization: authorization,
-    "Content-Type": JSON_CONTENT_TYPE,
+    async resolve(input, runOptions) {
+      const { context, signal = context?.abortSignal } = runOptions ?? {};
+      signal?.throwIfAborted();
+      // 共享 HTTP 不能继承某个会话的取消信号，否则取消 A 会一并中断 B 的签发。
+      const pending = execution.run(
+        {
+          context: context ? { trace: context.trace, logger: context.logger } : undefined,
+          trace: input.trace ?? context?.trace,
+        },
+        () =>
+          client.resolve({
+            origin:
+              input.family === "zai"
+                ? resolveZaiBusinessBaseUrl(options.env)
+                : resolveBigModelApiOrigin(options.env),
+            family: input.family,
+            loginToken: input.accessToken,
+            accountId: input.accountIdentity,
+            personalProjectSelection: "default",
+          }),
+      );
+      if (!signal) return (await pending).token;
+      const cancelled = Promise.withResolvers<never>();
+      const onAbort = () => cancelled.reject(signal.reason);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        const material = await Promise.race([pending, cancelled.promise]);
+        signal.throwIfAborted();
+        return material.token;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+    },
+    clear() {
+      client.clear();
+      execution.disable();
+    },
   };
-}
-
-function pickOrgAndProject(customerInfo: RemoteCustomerInfo | null): {
-  organizationId: string;
-  projectId: string;
-} | null {
-  const organizations = customerInfo?.organizations ?? [];
-  const org =
-    organizations.find((item) => item.organizationName?.includes(DEFAULT_ORG_NAME)) ??
-    organizations[0];
-  const projects = org?.projects ?? [];
-  const project =
-    projects.find((item) => item.projectName?.includes(DEFAULT_PROJECT_NAME)) ?? projects[0];
-  if (!org?.organizationId || !project?.projectId) {
-    return null;
-  }
-  return {
-    organizationId: org.organizationId,
-    projectId: project.projectId,
-  };
-}
-
-function isSuccessfulRemoteCode(code: unknown): boolean {
-  return (
-    code === undefined ||
-    code === null ||
-    code === 0 ||
-    code === 200 ||
-    code === "0" ||
-    code === "200"
-  );
 }

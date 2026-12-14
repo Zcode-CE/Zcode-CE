@@ -8,8 +8,8 @@ import type { UnreadableCredential } from "@zcode/shared/credential-security";
 import { ZCodeCliLoginError } from "./auth-login-error.js";
 import {
   readStandaloneCodingPlanProviders,
+  standaloneAccountAuthSourceCredentialKey,
   standaloneAccountIdentityCredentialKey,
-  standaloneAccountProviderCredentialKey,
 } from "./app/standalone-account-provider-runtime.js";
 
 /**
@@ -18,8 +18,7 @@ import {
  * 登出和登录使用同一张会话键表。即使是用户主动退出也要整组复核，逐键删相等值会拆散
  * 并发登录刚写入的另一份会话（例如 active provider 没变而 token 已换）。
  *
- * 动态 api-key 键必须先按 identity 解析：`account-provider:coding-plan:<provider>:account:<identity>:api-key`
- * 里的 identity 是运行时值，不读出来就无法枚举需要清理的键。
+ * OAuth 退出不拥有手工来源或无来源的历史动态 Key，不能批量解密或删除这些凭据。
  */
 
 export interface LogoutZCodeCliOptions {
@@ -39,31 +38,26 @@ export async function logoutZCodeCli(
   const providerIds = (await readStandaloneCodingPlanProviders(options.env ?? process.env)).map(
     ({ providerId }) => providerId,
   );
-  const identityKeys = providerIds.map(standaloneAccountIdentityCredentialKey);
+  const sessionKeys = Object.values(SHARED_ZCODE_CREDENTIAL_KEYS);
+  const connectionKeys = providerIds.flatMap((id) => [
+    standaloneAccountIdentityCredentialKey(id),
+    standaloneAccountAuthSourceCredentialKey(id),
+  ]);
   const expectedUnreadable = new Map<string, UnreadableCredential>();
   const expected = await credentialStore.loadMany(
-    [...Object.values(SHARED_ZCODE_CREDENTIAL_KEYS), ...identityKeys],
+    [...sessionKeys, ...connectionKeys],
     expectedUnreadable,
   );
-  const dynamicApiKeyKeys = providerIds.flatMap((providerId) => {
-    const identity = expected[standaloneAccountIdentityCredentialKey(providerId)]?.trim();
-    return identity
-      ? [
-          standaloneAccountProviderCredentialKey({
-            providerId,
-            accountIdentity: identity,
-          }),
-        ]
-      : [];
-  });
-  if (dynamicApiKeyKeys.length) {
-    Object.assign(expected, await credentialStore.loadMany(dynamicApiKeyKeys, expectedUnreadable));
-  }
   const changes: Record<string, null> = {};
-  for (const [key, value] of Object.entries(expected)) {
-    if (value !== null) changes[key] = null;
+  for (const key of sessionKeys) {
+    if (expected[key] !== null) changes[key] = null;
   }
-  for (const key of expectedUnreadable.keys()) changes[key] = null;
+  for (const providerId of providerIds) {
+    const source = standaloneAccountAuthSourceCredentialKey(providerId);
+    if (expected[source] !== "oauth") continue;
+    changes[source] = null;
+    changes[standaloneAccountIdentityCredentialKey(providerId)] = null;
+  }
   if (!(await credentialStore.updateMany(changes, { expected, expectedUnreadable }))) {
     throw new ZCodeCliLoginError(
       "credential_conflict",

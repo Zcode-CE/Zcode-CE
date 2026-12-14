@@ -10,6 +10,7 @@ import { AutomationRepo } from "../src/session/automationRepo.js";
 import { OffPeakTaskRepo } from "../src/session/offPeakTaskRepo.js";
 import { runTasksDatabaseMigrations } from "../src/session/tasksDatabase/migrations.js";
 import { prepareTasksIndexStorage } from "../src/session/tasksDatabase/startup.js";
+import { admissionsId, installOfficialTaskGroupAdmissions } from "./taskGroupAdmissionsFixture.js";
 
 /** 任务索引和会话库使用不同账本，启动前分别拒绝无法识别的高版本。 */
 
@@ -151,6 +152,126 @@ test("预检后另一写入方升级任务索引，锁内仍拒绝未知版本",
         if (phase === "checking" && migration) insertLedgerRow(dbPath, "0006_task_groups");
       }),
     { kind: "schema_too_new", migrationId: "0006_task_groups" },
+  );
+});
+
+const incompatibleAdmissions = [
+  [
+    "校验和错误",
+    `UPDATE tasks_schema_migration SET checksum = 'changed' WHERE id = '${admissionsId}'`,
+  ],
+  ["缺表", "DROP TABLE task_group_admissions"],
+  ["额外列", "ALTER TABLE task_group_admissions ADD COLUMN extra TEXT"],
+  ["缺少创建回执", "ALTER TABLE task_group_admissions DROP COLUMN creation_id"],
+  ["异名列", "ALTER TABLE task_group_admissions RENAME COLUMN user_organized TO organized"],
+  [
+    "主键顺序不符",
+    `DROP TABLE task_group_admissions;
+     CREATE TABLE task_group_admissions (
+       workspace_key TEXT NOT NULL, task_id TEXT NOT NULL, system_kind TEXT,
+       user_organized INTEGER NOT NULL DEFAULT 0, creation_id TEXT,
+       PRIMARY KEY(task_id, workspace_key))`,
+  ],
+  [
+    "整理标记缺省值不符",
+    `DROP TABLE task_group_admissions;
+     CREATE TABLE task_group_admissions (
+       workspace_key TEXT NOT NULL, task_id TEXT NOT NULL, system_kind TEXT,
+       user_organized INTEGER NOT NULL DEFAULT 1, creation_id TEXT,
+       PRIMARY KEY(workspace_key, task_id))`,
+  ],
+  [
+    "不是独立表",
+    `CREATE TRIGGER admissions_side_effect AFTER INSERT ON task_group_admissions
+      BEGIN UPDATE tasks SET pinned = 0; END`,
+  ],
+] as const;
+
+for (const [label, change] of incompatibleAdmissions) {
+  test(`官方 0006 ${label}：不切 WAL，也不在锁内按已经迁移处理`, async (t) => {
+    const { root, dbPath } = tempDatabasePath();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    migrate(dbPath);
+    withDatabase(dbPath, (db) => {
+      installOfficialTaskGroupAdmissions(db);
+      db.exec(change);
+    });
+    const before = readFileSync(dbPath);
+    const error = { kind: "checksum_mismatch", migrationId: admissionsId };
+    await assert.rejects(
+      prepareTasksIndexStorage(dbPath, () => {}),
+      error,
+    );
+    assert.throws(() => migrate(dbPath), error);
+    assert.deepEqual(readFileSync(dbPath), before);
+  });
+}
+
+for (const id of ["0006_a", "0006_task_groups", "0007_task_permanent_deletion", "0008_future"]) {
+  test(`与官方 0006 并存的 ${id} 仍阻止启动和 Repo 接管`, async (t) => {
+    const { root, dbPath } = tempDatabasePath();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    await prepareTasksIndexStorage(dbPath, () => {});
+    withDatabase(dbPath, (db) => {
+      installOfficialTaskGroupAdmissions(db);
+      db.exec("PRAGMA journal_mode = DELETE");
+    });
+    insertLedgerRow(dbPath, id);
+    const before = readFileSync(dbPath);
+    const error = { kind: "schema_too_new", migrationId: id };
+    await assert.rejects(
+      prepareTasksIndexStorage(dbPath, () => {}),
+      error,
+    );
+    for (const Repo of [TaskIndexRepo, AutomationRepo, OffPeakTaskRepo]) {
+      const repo = new Repo(dbPath);
+      t.after(() => repo.close());
+      await assert.rejects(repo.ensureReady(), error);
+    }
+    assert.deepEqual(readFileSync(dbPath), before);
+  });
+}
+
+for (const [label, change] of incompatibleAdmissions.slice(0, 3)) {
+  test(`预检通过后官方 0006 ${label}：写锁内拒绝待执行的 CE 迁移`, async (t) => {
+    const { root, dbPath } = tempDatabasePath();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    migrate(dbPath);
+    withDatabase(dbPath, (db) => {
+      installOfficialTaskGroupAdmissions(db);
+      db.exec(`DELETE FROM tasks_schema_migration WHERE id LIKE '0005_%';
+               ALTER TABLE workspace_registry DROP COLUMN active_session_count`);
+    });
+    await assert.rejects(
+      prepareTasksIndexStorage(dbPath, (phase, migration) => {
+        if (phase === "checking" && migration) withDatabase(dbPath, (db) => db.exec(change));
+      }),
+      { kind: "checksum_mismatch", migrationId: admissionsId },
+    );
+    withDatabase(dbPath, (db) => {
+      assert.equal(ledgerIds(db).includes("0005_workspace_registry_active_session_count"), false);
+      assert.equal(
+        db
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('workspace_registry') WHERE name='active_session_count'",
+          )
+          .get(),
+        undefined,
+      );
+    });
+  });
+}
+
+test("启动迁移后、维护前换入不兼容账本：不能复用路径标记", async (t) => {
+  const { root, dbPath } = tempDatabasePath();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  migrate(dbPath);
+  withDatabase(dbPath, installOfficialTaskGroupAdmissions);
+  await assert.rejects(
+    prepareTasksIndexStorage(dbPath, (phase) => {
+      if (phase === "maintaining") insertLedgerRow(dbPath, "0006_a");
+    }),
+    { kind: "schema_too_new", migrationId: "0006_a" },
   );
 });
 

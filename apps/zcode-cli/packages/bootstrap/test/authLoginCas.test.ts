@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { HttpClientPort } from "@zcode/contracts";
+import { createSessionId, createTraceId, type HttpClientPort } from "@zcode/contracts";
 import { CREDENTIAL_DECRYPT_ERROR_CODE } from "@zcode/shared";
 import {
   createSharedZCodeCredentialStore,
@@ -26,14 +26,17 @@ import {
   type LoginSessionChange,
 } from "../src/auth-login-credentials.js";
 import {
+  configureCodingPlanApiKey,
   loginZCodeCli,
   logoutZCodeCli,
   ZCodeCliLoginError,
   type LoginZCodeCliOptions,
 } from "../src/auth-login.js";
 import {
+  createStandaloneProviderRuntimeHeadersPort,
   hasStandaloneCodingPlanAccess,
   readStandaloneAccountProviderConfigSnapshot,
+  standaloneAccountAuthSourceCredentialKey,
   standaloneAccountIdentityCredentialKey,
   standaloneAccountProviderCredentialKey,
 } from "../src/app/standalone-account-provider-runtime.js";
@@ -145,31 +148,42 @@ function createOAuthHttpClient(input: {
   let polls = 0;
   return {
     async request(request) {
-      const envelope = request.url.includes("/oauth/cli/init")
-        ? {
-            code: 0,
-            data: {
-              authorize_url: "https://example.test/oauth/authorize",
-              expires_at: NOW_MS / 1_000 + 300,
-              flow_id: "test-flow",
-              poll_interval_sec: 1,
-            },
-          }
-        : {
-            code: 0,
-            data:
-              polls++ < (input.pendingPolls ?? 1)
-                ? { status: "pending" }
-                : {
-                    status: "ready",
-                    token: input.token,
-                    user: input.user,
-                    [input.providerId]: {
-                      access_token: input.accessToken,
-                      ...(input.refreshToken ? { refresh_token: input.refreshToken } : {}),
+      const exchange = request.url.endsWith("/api/auth/z/login");
+      if (exchange) {
+        assert.equal(input.providerId, "zai");
+        assert.deepEqual(JSON.parse(new TextDecoder().decode(request.body)), {
+          token: input.accessToken,
+        });
+      } else {
+        assert.match(request.url, /\/oauth\/cli\/(?:init|poll\/test-flow)$/);
+      }
+      const envelope = exchange
+        ? { code: 0, data: { access_token: `business-${input.accessToken}` } }
+        : request.url.includes("/oauth/cli/init")
+          ? {
+              code: 0,
+              data: {
+                authorize_url: "https://example.test/oauth/authorize",
+                expires_at: NOW_MS / 1_000 + 300,
+                flow_id: "test-flow",
+                poll_interval_sec: 1,
+              },
+            }
+          : {
+              code: 0,
+              data:
+                polls++ < (input.pendingPolls ?? 1)
+                  ? { status: "pending" }
+                  : {
+                      status: "ready",
+                      token: input.token,
+                      user: input.user,
+                      [input.providerId]: {
+                        access_token: input.accessToken,
+                        ...(input.refreshToken ? { refresh_token: input.refreshToken } : {}),
+                      },
                     },
-                  },
-          };
+            };
       return {
         body: new TextEncoder().encode(JSON.stringify(envelope)),
         bytes: 0,
@@ -186,7 +200,6 @@ function createOAuthHttpClient(input: {
 function loginOptions(
   harness: Harness,
   input: {
-    readonly apiKeyResolver?: LoginZCodeCliOptions["apiKeyResolver"];
     readonly credentialStore: SharedZCodeCredentialStore;
     readonly httpClient: HttpClientPort;
     readonly onPollStatus?: LoginZCodeCliOptions["onPollStatus"];
@@ -200,11 +213,6 @@ function loginOptions(
     sleep: async () => {},
     pollToken: "test-poll-token",
     personalProviderConfigPath: harness.personalProviderConfigPath,
-    apiKeyResolver: {
-      async resolve() {
-        return "resolved-api-key";
-      },
-    },
     ...input,
   };
 }
@@ -273,12 +281,7 @@ test("两实例用同一份快照登录：只有一个提交成功，另一个�
           user: ZAI_USER,
         }),
         providerId: "zai",
-        apiKeyResolver: {
-          async resolve() {
-            await barrier();
-            return "zai-api-key";
-          },
-        },
+        onPollStatus: (data) => (data.status === "ready" ? barrier() : undefined),
       }),
     ),
     loginZCodeCli(
@@ -292,12 +295,7 @@ test("两实例用同一份快照登录：只有一个提交成功，另一个�
           user: BIGMODEL_USER,
         }),
         providerId: "bigmodel",
-        apiKeyResolver: {
-          async resolve() {
-            await barrier();
-            return "bigmodel-api-key";
-          },
-        },
+        onPollStatus: (data) => (data.status === "ready" ? barrier() : undefined),
       }),
     ),
   ]);
@@ -371,7 +369,7 @@ test("登录中途版本键被改：本次丢弃、磁盘保持竞争者的结�
   assert.equal(stored[KEYS.bigmodelAccessToken], null, "过期登录的 token 不得混进新会话");
 });
 
-test("成功登录：会话组与账号组各提交一次、各发一次通知，旁路键不动", async () => {
+test("成功登录：会话与账号来源原子提交，不写项目令牌或长期 Key，旁路键不动", async () => {
   const harness = await createHarness();
   const store = harness.createStore();
   await store.saveMany({ [ATTRIBUTION_KEY]: '{"channel_id":"cli"}' });
@@ -404,12 +402,14 @@ test("成功登录：会话组与账号组各提交一次、各发一次通知�
   assert.equal(result.providerId, "bigmodel");
   assert.equal(result.model, "account:bigmodel-individual-coding-plan/GLM-5.3");
 
-  assert.equal(commits.length, 2, "登录只允许两次整组提交：会话组 + 账号组");
+  const providerId = "account:bigmodel-individual-coding-plan";
+  const identityKey = standaloneAccountIdentityCredentialKey(providerId);
+  const sourceKey = standaloneAccountAuthSourceCredentialKey(providerId);
+  assert.equal(commits.length, 1, "不能短暂暴露新登录与旧连接的组合");
   const sessionCommit = commits[0]!;
-  const accountCommit = commits[1]!;
   assert.deepEqual(
     Object.keys(sessionCommit.expected).sort(),
-    [...SESSION_KEYS].sort(),
+    [...SESSION_KEYS, identityKey, sourceKey].sort(),
     "会话提交必须比较整组会话键（只比较自己要写的键挡不住反向覆盖）",
   );
   assert.equal(sessionCommit.expected[KEYS.sessionRevision], null);
@@ -423,30 +423,24 @@ test("成功登录：会话组与账号组各提交一次、各发一次通知�
   assert.equal(Object.hasOwn(sessionCommit.changes, ATTRIBUTION_KEY), false);
   assert.equal(Object.hasOwn(sessionCommit.expected, ATTRIBUTION_KEY), false);
 
-  const providerId = "account:bigmodel-individual-coding-plan";
-  const identityKey = standaloneAccountIdentityCredentialKey(providerId);
   const apiKeyKey = standaloneAccountProviderCredentialKey({
     accountIdentity: BIGMODEL_USER.user_id,
     providerId,
   });
-  assert.deepEqual(Object.keys(accountCommit.changes).sort(), [identityKey, apiKeyKey].sort());
-  assert.equal(
-    Object.hasOwn(accountCommit.changes, KEYS.sessionRevision),
-    false,
-    "账号组不是会话本体，不轮换版本键",
-  );
-  assert.equal(
-    accountCommit.expected[KEYS.sessionRevision],
-    rotatedRevision,
-    "账号组按会话组刚提交的版本做前置校验，挡住期间的换号登录",
-  );
-
-  assert.equal(harness.notifications.length, 2, "两次成功提交各发一次通知，不重复");
-  const stored = await store.loadMany([...SESSION_KEYS, ATTRIBUTION_KEY, identityKey, apiKeyKey]);
+  assert.equal(harness.notifications.length, 1);
+  const stored = await store.loadMany([
+    ...SESSION_KEYS,
+    ATTRIBUTION_KEY,
+    identityKey,
+    sourceKey,
+    apiKeyKey,
+  ]);
   assert.equal(stored[KEYS.activeProvider], "bigmodel");
   assert.equal(stored[KEYS.sessionRevision], rotatedRevision);
   assert.equal(stored[identityKey], BIGMODEL_USER.user_id);
-  assert.equal(stored[apiKeyKey], "resolved-api-key");
+  assert.equal(stored[sourceKey], "oauth");
+  assert.equal(stored[apiKeyKey], null);
+  assert.equal(await hasStandaloneCodingPlanAccess(harness.createStore(), harness.env), true);
   assert.equal(stored[ATTRIBUTION_KEY], '{"channel_id":"cli"}', "归因键不参与登录 CAS，也不被清掉");
 });
 
@@ -485,6 +479,7 @@ test("账号组提交：期间换号则整体作废，成功时不轮换会话�
   const keys = {
     apiKeyCredentialKey: "account-provider:coding-plan:test:account:old:api-key",
     identityCredentialKey: "account-provider:test:identity",
+    sourceCredentialKey: "account-provider:test:auth-source",
   };
   const staleSnapshot = await captureStandaloneAccountSnapshot(store, keys);
   await commitLoginSessionChange(
@@ -541,7 +536,7 @@ test("zai 登录同样走整组 CAS，落盘字段集合固定（不含 refresh 
   assert.equal(result.providerId, "zai");
   const stored = await store.loadMany(SESSION_KEYS);
   assert.equal(stored[KEYS.activeProvider], "zai");
-  assert.equal(stored[KEYS.zaiAccessToken], "zai-access");
+  assert.equal(stored[KEYS.zaiAccessToken], "business-zai-access");
   assert.equal(stored[KEYS.zcodeJwtToken], "zai-jwt");
   assert.equal(
     stored[KEYS.zaiUserInfo],
@@ -554,6 +549,91 @@ test("zai 登录同样走整组 CAS，落盘字段集合固定（不含 refresh 
     "zai 授权响应不带 refresh token，登录不写这个键",
   );
   assert.equal(typeof stored[KEYS.sessionRevision], "string");
+});
+
+test("Z.AI 重新启动以业务 access 直接签发；共享 JWT 解密失败不影响该平台，BigModel 则拒绝", async () => {
+  const harness = await createHarness();
+  const store = harness.createStore();
+  const result = await loginZCodeCli(
+    loginOptions(harness, {
+      credentialStore: store,
+      providerId: "zai",
+      httpClient: createOAuthHttpClient({
+        accessToken: "raw-oauth",
+        providerId: "zai",
+        token: "jwt",
+        user: ZAI_USER,
+      }),
+    }),
+  );
+  const bigmodel = "account:bigmodel-individual-coding-plan";
+  await store.saveMany({
+    [standaloneAccountIdentityCredentialKey(bigmodel)]: "big",
+    [KEYS.bigmodelAccessToken]: "login",
+  });
+  await damageStoredValue(harness.filePath, KEYS.zcodeJwtToken);
+  const requests: string[] = [];
+  const runtime = createStandaloneProviderRuntimeHeadersPort(harness.createStore(), harness.env, {
+    async request(request) {
+      requests.push(
+        `${request.method} ${new URL(request.url).pathname} ${new Headers(request.headers).get("authorization")}`,
+      );
+      const data = request.url.endsWith("getCustomerInfo")
+        ? { organizations: [{ organizationId: "org", projects: [{ projectId: "proj" }] }] }
+        : request.url.endsWith("/api_keys")
+          ? [{ name: "zcode-api-key", apiKey: "id" }]
+          : {
+              accessToken: "project.token.three",
+              tokenType: "Bearer",
+              expiresIn: 3600,
+              expiresAt: 1,
+            };
+      const body = new TextEncoder().encode(JSON.stringify({ code: 0, data }));
+      return {
+        url: request.url,
+        body,
+        bytes: body.length,
+        durationMs: 1,
+        status: 200,
+        headers: {},
+        statusText: "OK",
+      };
+    },
+  });
+  const input = {
+    providerId: result.model.split("/")[0]!,
+    modelId: "glm",
+    traceContext: { traceId: createTraceId() },
+    sessionId: createSessionId(),
+    reason: "model-request",
+    accountAccess: {
+      type: "zhipu-account",
+      mode: "individual-coding-plan",
+      accountType: "zai",
+      entitled: true,
+    },
+  } as const;
+  assert.equal(
+    (await runtime.refreshBeforeModelRequest(input)).requestAuth?.apiKey,
+    "project.token.three",
+  );
+  await assert.rejects(
+    runtime.refreshBeforeModelRequest({
+      ...input,
+      providerId: bigmodel,
+      accountAccess: { ...input.accountAccess, accountType: "bigmodel" },
+    }),
+    { code: CREDENTIAL_DECRYPT_ERROR_CODE },
+  );
+  assert.deepEqual(requests, [
+    "GET /api/biz/customer/getCustomerInfo business-raw-oauth",
+    "GET /api/biz/v1/organization/org/projects/proj/api_keys Bearer business-raw-oauth",
+    "POST /api/biz/v1/organization/org/projects/proj/api_keys/id/access_tokens Bearer business-raw-oauth",
+  ]);
+  assert.doesNotMatch(
+    await readFile(harness.personalProviderConfigPath, "utf8"),
+    /raw-oauth|project\.token/,
+  );
 });
 
 test("部分会话损坏：授权前不清会话，成功登录只替换本次凭据", async () => {
@@ -598,11 +678,11 @@ test("部分会话损坏：授权前不清会话，成功登录只替换本次�
   );
   assert.equal(result.providerId, "zai", "损坏恢复后登录必须照常成功，而不是卡在解不开的旧会话上");
   const stored = await store.loadMany([KEYS.zaiAccessToken, KEYS.sessionRevision, NON_SESSION_KEY]);
-  assert.equal(stored[KEYS.zaiAccessToken], "fresh-access");
+  assert.equal(stored[KEYS.zaiAccessToken], "business-fresh-access");
   assert.equal(typeof stored[KEYS.sessionRevision], "string");
   assert.equal(stored[NON_SESSION_KEY], "keep-me");
   assert.equal(await store.load(KEYS.bigmodelAccessToken), "other");
-  assert.equal(harness.notifications.length, 2, "授权完成后仅一次会话提交与一次账号提交");
+  assert.equal(harness.notifications.length, 1, "授权完成后一次提交会话和账号");
 });
 
 test("等待会话写锁期间取消重登：不能替换损坏值或轮换版本", async () => {
@@ -637,7 +717,7 @@ test("等待会话写锁期间取消重登：不能替换损坏值或轮换版�
   assert.equal(harness.notifications.length, 0);
 });
 
-test("账号组部分损坏：跳过预删除，成功后一次提交替换坏键", async () => {
+test("OAuth 登录、重启恢复与退出都不依赖或覆盖损坏的旧派生 Key", async () => {
   const harness = await createHarness();
   const store = harness.createStore();
   const providerId = "account:bigmodel-individual-coding-plan";
@@ -646,7 +726,7 @@ test("账号组部分损坏：跳过预删除，成功后一次提交替换坏�
     accountIdentity: BIGMODEL_USER.user_id,
     providerId,
   });
-  // 组内留一份旧凭据再把 api-key 密文改坏：账号组快照读取会撞上解不开的值。
+  // 坏掉的旧派生 Key 属于旧客户端，OAuth 不再拥有该动态键。
   await store.saveMany({ [identityKey]: "stale-identity", [apiKeyKey]: "stale-api-key" });
   await damageStoredValue(harness.filePath, apiKeyKey);
   await assert.rejects(
@@ -671,12 +751,14 @@ test("账号组部分损坏：跳过预删除，成功后一次提交替换坏�
       providerId: "bigmodel",
     }),
   );
-  assert.equal(result.providerId, "bigmodel", "账号组自愈后登录照常完成，而不是报配置写入失败");
-  assert.equal(harness.notifications.length, 2);
-  const stored = await store.loadMany([identityKey, apiKeyKey, KEYS.sessionRevision]);
-  assert.equal(stored[identityKey], BIGMODEL_USER.user_id, "可读的 identity 按本次登录覆盖");
-  assert.equal(stored[apiKeyKey], "resolved-api-key", "坏掉的 api-key 被本次登录值替换");
-  assert.equal(typeof stored[KEYS.sessionRevision], "string", "会话版本键不受账号组恢复影响");
+  assert.equal(result.providerId, "bigmodel");
+  assert.equal(harness.notifications.length, 1);
+  assert.equal(await store.load(identityKey), BIGMODEL_USER.user_id);
+  assert.equal(await hasStandaloneCodingPlanAccess(harness.createStore(), harness.env), true);
+  await logoutZCodeCli({ credentialStore: store, env: harness.env });
+  assert.equal(await hasStandaloneCodingPlanAccess(store, harness.env), false);
+  assert.equal(await store.load(identityKey), null);
+  await assert.rejects(() => store.load(apiKeyKey), { code: CREDENTIAL_DECRYPT_ERROR_CODE });
 });
 
 test("账号组两个坏键之一并发修复：不能再删或覆盖，版本坏值不能被当成缺失", async () => {
@@ -685,6 +767,7 @@ test("账号组两个坏键之一并发修复：不能再删或覆盖，版本�
   const keys = {
     apiKeyCredentialKey: "account-provider:test:api-key",
     identityCredentialKey: "account-provider:test:identity",
+    sourceCredentialKey: "account-provider:test:auth-source",
   };
   await store.saveMany({
     [keys.identityCredentialKey]: "old",
@@ -733,6 +816,8 @@ test("账号连接按 provider 隔离坏 identity 和 API key；无可用连接�
   const zaiIdentity = standaloneAccountIdentityCredentialKey(zai);
   await store.saveMany({
     [standaloneAccountIdentityCredentialKey(bigmodel)]: "one",
+    [standaloneAccountAuthSourceCredentialKey(bigmodel)]: "manual",
+    [standaloneAccountAuthSourceCredentialKey(zai)]: "manual",
     [bigmodelKey]: "first",
     [zaiIdentity]: "two",
     [standaloneAccountProviderCredentialKey({ providerId: zai, accountIdentity: "two" })]: "second",
@@ -775,27 +860,17 @@ test("账号连接按 provider 隔离坏 identity 和 API key；无可用连接�
   assert.equal(harness.notifications.length, 0);
 });
 
-test("会话提交后账号快照前换号：不写回旧账号连接", async () => {
+test("OAuth 授权期间改用手工 Key：迟到登录不得换掉连接，退出也不能清除手工凭据", async () => {
   const harness = await createHarness();
   const store = harness.createStore();
-  const identity = standaloneAccountIdentityCredentialKey(
-    "account:bigmodel-individual-coding-plan",
-  );
-  const racingStore: SharedZCodeCredentialStore = {
-    ...store,
-    async updateMany(changes, options) {
-      const result = await store.updateMany(changes, options);
-      if (result && changes[KEYS.sessionRevision]) {
-        await store.saveMany({ [KEYS.sessionRevision]: "concurrent", [identity]: "new" });
-      }
-      return result;
-    },
-  };
+  const providerId = "account:bigmodel-individual-coding-plan";
+  await store.save(KEYS.bigmodelAccessToken, "old-access");
+  await damageStoredValue(harness.filePath, KEYS.bigmodelAccessToken);
   await assert.rejects(
     () =>
       loginZCodeCli(
         loginOptions(harness, {
-          credentialStore: racingStore,
+          credentialStore: store,
           httpClient: createOAuthHttpClient({
             accessToken: "access",
             providerId: "bigmodel",
@@ -803,11 +878,33 @@ test("会话提交后账号快照前换号：不写回旧账号连接", async ()
             user: BIGMODEL_USER,
           }),
           providerId: "bigmodel",
+          async onPollStatus(data) {
+            if (data.status !== "ready") return;
+            await configureCodingPlanApiKey({
+              apiKey: "user-key",
+              providerId: "bigmodel",
+              env: harness.env,
+              credentialStore: harness.createStore(),
+              personalProviderConfigPath: harness.personalProviderConfigPath,
+            });
+          },
         }),
       ),
     { code: "credential_conflict" },
   );
-  assert.equal(await store.load(identity), "new");
+  assert.equal(await store.load(standaloneAccountAuthSourceCredentialKey(providerId)), "manual");
+  assert.equal(await hasStandaloneCodingPlanAccess(store, harness.env), true);
+  await assert.rejects(() => store.load(KEYS.bigmodelAccessToken), {
+    code: CREDENTIAL_DECRYPT_ERROR_CODE,
+  });
+  await logoutZCodeCli({ credentialStore: store, env: harness.env });
+  assert.equal(await hasStandaloneCodingPlanAccess(harness.createStore(), harness.env), true);
+  const accountIdentity = await store.load(standaloneAccountIdentityCredentialKey(providerId));
+  assert.ok(accountIdentity);
+  assert.equal(
+    await store.load(standaloneAccountProviderCredentialKey({ providerId, accountIdentity })),
+    "user-key",
+  );
 });
 
 test("主动退出在多键损坏时只处理确认的登录，期间换号则整组放弃", async () => {

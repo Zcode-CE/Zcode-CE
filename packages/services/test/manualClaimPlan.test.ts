@@ -82,6 +82,7 @@ const client = createManualClaimPlanClient({
 
 const CREDENTIAL_SERVICE = {
   load: async (key: string): Promise<string | null> => (key === "zcodejwttoken" ? JWT : null),
+  loadMany: async () => assert.fail("领取仅使用平台 JWT，不读取套餐业务凭据"),
 };
 
 const PREVIEW_PAYLOAD = {
@@ -416,7 +417,7 @@ test("provider：preview 注入账号 JWT + 设备身份", async () => {
 test("provider：无 JWT → login_required 且不发请求", async () => {
   const provider = new BigModelCodingPlanSubscriptionProvider({
     apiClient,
-    credentialService: { load: async () => null },
+    credentialService: { ...CREDENTIAL_SERVICE, load: async () => null },
     resolveDeviceMid: async () => DEVICE_MID,
   });
   expectResponse((_req, res) => json(res, 500, {}));

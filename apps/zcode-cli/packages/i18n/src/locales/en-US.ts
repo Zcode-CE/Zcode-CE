@@ -17,7 +17,7 @@ export const enUS: ZCodeCopy = {
       recover:
         "Back up the file and remove unreadable entries. Reconnect affected accounts afterwards.",
       clearAccounts:
-        "Remove ALL account connection identities and API keys, including working ones. OAuth sign-in stays.",
+        "Remove identities, authentication sources, cached project locations and linked API keys for ALL account connections, including working ones. OAuth sign-in stays.",
       prompt: (challenge) =>
         `Quit all ZCode apps and services using this folder. Type ${challenge} to proceed, or press Enter to cancel: `,
       terminal: "An interactive terminal is required. No changes made.",

@@ -1,6 +1,7 @@
 import {
-  assertSchemaNotTooNew,
   databaseMigrationIdSchema,
+  findNewerUnknownMigrationId,
+  SqliteSchemaTooNewError,
   type DatabaseMigrationFacts,
 } from "@zcode/shared";
 import { createHash } from "node:crypto";
@@ -14,6 +15,7 @@ import { importLegacyAutomationSelections } from "#src/session/tasksDatabase/pro
 import { OFFICIAL_GLM_SELECTION_MIGRATION_SQL } from "#src/session/tasksDatabase/official-glm-selection-v3.js";
 import { WORKSPACE_REGISTRY_MIGRATION_SQL } from "#src/session/tasksDatabase/workspace-registry-v1.js";
 import { WORKSPACE_REGISTRY_ACTIVE_SESSION_COUNT_MIGRATION_SQL } from "#src/session/tasksDatabase/workspace-registry-v2.js";
+import { assertTaskGroupAdmissions, TASK_GROUP_ADMISSIONS_ID } from "./taskGroupAdmissions.js";
 
 // 冻结历史列声明，不能以实时 Repo/schema 代替，否则新版构建会改变已应用 checksum。
 const columns = [
@@ -83,10 +85,11 @@ const definitions = [
   },
 ] as const;
 
-const taskLedger = {
-  ledgerTable: "tasks_schema_migration",
-  knownMigrationIds: definitions.map((migration) => migration.id),
-};
+const migrations = definitions.map(({ id, checksumInput }) => ({
+  id,
+  checksum: createHash("sha256").update(JSON.stringify(checksumInput)).digest("hex"),
+}));
+const knownMigrationIds = migrations.map(({ id }) => id);
 
 /**
  * 迁移 id → 执行动作（显式分派）。
@@ -127,9 +130,9 @@ export function runTasksDatabaseMigrations(
     db.exec(`CREATE TABLE IF NOT EXISTS tasks_schema_migration (
       id TEXT PRIMARY KEY, checksum TEXT NOT NULL, time_applied INTEGER NOT NULL
     )`);
-    // Host 的预检不授予写权限；直接调用者则在持锁的首次检查里校验版本。
-    if (options.migration) assertSchemaNotTooNew(db, taskLedger);
-    else migrationFacts.kind = inspectTasksMigrationKind(db);
+    // 预检不授予写权限：持锁重读，含官方独立表的结构与校验和，确认后再执行任何版本 SQL。
+    const pending = pendingTasksMigrations(db);
+    if (!options.migration) migrationFacts.kind = migrationKind(db, pending.length);
     // 锁内、版本 SQL 之前采集；空账本是 none，异常编号不作为遥测原文发送。
     const baseline = db
       .prepare("SELECT id FROM tasks_schema_migration ORDER BY id DESC LIMIT 1")
@@ -137,29 +140,15 @@ export function runTasksDatabaseMigrations(
     migrationFacts.lastAppliedMigrationId = baseline
       ? databaseMigrationIdSchema.safeParse(baseline.id).data
       : null;
-    for (const migration of definitions) {
+    for (const migration of pending) {
       currentMigrationId = migration.id;
-      const checksum = createHash("sha256")
-        .update(JSON.stringify(migration.checksumInput))
-        .digest("hex");
-      const applied = db
-        .prepare("SELECT checksum FROM tasks_schema_migration WHERE id=?")
-        .get(migration.id);
-      if (applied) {
-        if (applied.checksum !== checksum)
-          throw Object.assign(
-            new Error(`Task database migration checksum mismatch: ${migration.id}`),
-            { kind: "checksum_mismatch" },
-          );
-        continue;
-      }
       if (migrationFacts.kind === "none") migrationFacts.kind = "upgrade";
       options.onProgress?.("migrating", { ...migrationFacts });
       resolveTaskDatabaseMigrationAction(migration.id)(db);
       migrationFacts.executedCount++;
       db.prepare("INSERT INTO tasks_schema_migration VALUES(?,?,?)").run(
         migration.id,
-        checksum,
+        migration.checksum,
         Date.now(),
       );
     }
@@ -198,53 +187,54 @@ function adoptSchema(db: DatabaseSync): void {
   if (!duplicate) db.exec(boundIndex);
 }
 
-/** 交接只复用已完成初始化；每个新连接仍按冻结账本确认，替换/清空文件不能假 ready。 */
-export function areTasksDatabaseMigrationsApplied(db: DatabaseSync): boolean {
+function pendingTasksMigrations(db: DatabaseSync) {
   if (
     !db
       .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks_schema_migration'")
       .get()
   )
-    return false;
-  for (const migration of definitions) {
-    const row = db
-      .prepare("SELECT checksum FROM tasks_schema_migration WHERE id=?")
-      .get(migration.id);
-    if (!row) return false;
-    const expected = createHash("sha256")
-      .update(JSON.stringify(migration.checksumInput))
-      .digest("hex");
-    if (row.checksum !== expected)
-      throw Object.assign(new Error(`Task database migration checksum mismatch: ${migration.id}`), {
-        kind: "checksum_mismatch",
-      });
-  }
-  return true;
-}
+    return migrations;
 
-/** 在调用方的读快照或写事务内检查账本；迁移 runner 拿锁后仍复查每一项。 */
-export function inspectTasksMigrationKind(db: DatabaseSync): DatabaseMigrationFacts["kind"] {
-  const hasLedger = db
-    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks_schema_migration'")
-    .get();
-  if (hasLedger) assertSchemaNotTooNew(db, taskLedger);
   // 空账本按 ID 查询只读主键索引，会漏掉已损坏的表页。一次读完小账本，不扫描任务数据。
-  const applied = hasLedger
-    ? db.prepare("SELECT id, checksum FROM tasks_schema_migration NOT INDEXED").all()
-    : [];
-  let pending = false;
-  for (const migration of definitions) {
+  const applied = db.prepare("SELECT id, checksum FROM tasks_schema_migration NOT INDEXED").all();
+  // 官方的 0006 是独立扩展，不是 CE 的新上限。只剔除这一行，连字典序更小的 0006 也要拒绝。
+  const ids: string[] = [];
+  let admissions;
+  for (const row of applied) {
+    if (row.id === TASK_GROUP_ADMISSIONS_ID) admissions = row;
+    else if (typeof row.id === "string") ids.push(row.id);
+  }
+  const migrationId = findNewerUnknownMigrationId(ids, knownMigrationIds);
+  if (migrationId)
+    throw new SqliteSchemaTooNewError({
+      ledgerTable: "tasks_schema_migration",
+      knownMigrationIds,
+      migrationId,
+    });
+  if (admissions) assertTaskGroupAdmissions(db, admissions.checksum);
+  return migrations.filter((migration) => {
     const row = applied.find((entry) => entry.id === migration.id);
-    if (!row) pending = true;
-    else if (
-      row.checksum !==
-      createHash("sha256").update(JSON.stringify(migration.checksumInput)).digest("hex")
-    )
+    if (!row) return true;
+    if (row.checksum !== migration.checksum)
       throw Object.assign(new Error(`Task database migration checksum mismatch: ${migration.id}`), {
         kind: "checksum_mismatch",
         migrationId: migration.id,
       });
-  }
+    return false;
+  });
+}
+
+/** 交接只复用已完成初始化；每个新连接仍按冻结账本确认，替换/清空文件不能假 ready。 */
+export function areTasksDatabaseMigrationsApplied(db: DatabaseSync): boolean {
+  return pendingTasksMigrations(db).length === 0;
+}
+
+/** 在调用方的读快照或写事务内检查账本；迁移 runner 拿锁后仍复查每一项。 */
+export function inspectTasksMigrationKind(db: DatabaseSync): DatabaseMigrationFacts["kind"] {
+  return migrationKind(db, pendingTasksMigrations(db).length);
+}
+
+function migrationKind(db: DatabaseSync, pending: number): DatabaseMigrationFacts["kind"] {
   if (!pending) return "none";
   return db
     .prepare(

@@ -98,6 +98,10 @@ const enUS: Record<string, string> = {
     "The database appears damaged. Preserve your data and diagnostics and contact support. Do not delete the database.",
   "startup.global.error.tasksIndexCorrupt":
     "The task index (tasks-index.sqlite) may be damaged. Copy diagnostics, quit all instances and back up the entire data directory. Do not delete the index. Rebuilding it cannot restore pins or groups.",
+  "startup.global.error.tasksIndexIncompatible":
+    "This version cannot read the task index format (tasks-index.sqlite). Copy diagnostics, quit all instances and back up the entire data directory. Open it with a compatible version. Do not delete the index or edit migration records.",
+  "startup.global.error.sessionIncompatible":
+    "This version cannot read the session database format. Quit all instances and back up the entire data directory. Open it with a compatible version. Do not delete the database or edit migration records.",
   "startup.global.error.checksum_mismatch":
     "The migration records do not match this app version. Preserve your data and diagnostics and contact support.",
   "startup.global.error.schema_too_new":

@@ -74,7 +74,7 @@ interface OAuthServiceDependencies {
   apiClient?: ApiClient;
   now?: () => number;
   env?: NodeJS.ProcessEnv;
-  onProviderLogout?: (provider: OAuthProviderId, accountIdentity?: string | null) => Promise<void>;
+  onProviderLogout?: (provider: OAuthProviderId) => Promise<void>;
 }
 
 function readTrimmedString(value: unknown): string | null {
@@ -124,10 +124,7 @@ export class OAuthService implements IOAuthService {
   private readonly repo: OAuthCredentialRepo;
   private readonly adapters = new Map<OAuthProviderId, OAuthProviderAdapter>();
   private readonly now: () => number;
-  private readonly onProviderLogout?: (
-    provider: OAuthProviderId,
-    accountIdentity?: string | null,
-  ) => Promise<void>;
+  private readonly onProviderLogout?: OAuthServiceDependencies["onProviderLogout"];
   private readonly apiClient?: ApiClient;
   private readonly env: NodeJS.ProcessEnv;
   private pendingState: PendingState | null = null;
@@ -221,7 +218,6 @@ export class OAuthService implements IOAuthService {
       const invalidated = await this.invalidateExpiredCachedSession(
         restoreGeneration,
         activeProvider,
-        profile,
         snapshot,
       );
       if (!invalidated) {
@@ -276,7 +272,6 @@ export class OAuthService implements IOAuthService {
   private async invalidateExpiredCachedSession(
     expectedGeneration: number,
     expectedProvider: OAuthProviderId,
-    expectedProfile: OAuthUserProfile,
     snapshot: OAuthCredentialSnapshot,
   ): Promise<boolean> {
     const invalidated = await this.runSessionMutation(async () => {
@@ -302,7 +297,7 @@ export class OAuthService implements IOAuthService {
     }
     await this.cancelPending(expectedProvider);
     try {
-      await this.notifyProviderLogout(expectedProvider, expectedProfile.id);
+      await this.onProviderLogout?.(expectedProvider);
     } catch (error) {
       // JWT 已过期时主认证事实必须先失效；派生 provider 清理失败不能把 UI 留在伪登录态。
       serviceLog.warn("expired JWT derived provider cleanup failed", {
@@ -1086,21 +1081,18 @@ export class OAuthService implements IOAuthService {
       if (options.isCurrent && !(await options.isCurrent())) return null;
       const activeProvider = this.repo.readActiveProvider(snapshot);
       if (options.provider && activeProvider !== options.provider) return null;
-      const accountIdentity = activeProvider
-        ? this.repo.readLogoutIdentity(snapshot, activeProvider)
-        : null;
       if (!(await this.repo.clearActiveSession(snapshot, userInitiated))) {
         if (userInitiated) throw new Error("登录会话已更新，请确认当前账号后重新退出");
         return null;
       }
       this.oauthSessionGeneration += 1;
-      return { activeProvider, accountIdentity };
+      return { activeProvider };
     });
     if (!result) return false;
     if (result.activeProvider) {
       await this.cancelPending(result.activeProvider);
       try {
-        await this.notifyProviderLogout(result.activeProvider, result.accountIdentity);
+        await this.onProviderLogout?.(result.activeProvider);
       } catch (error) {
         if (userInitiated) throw error;
         // 凭据已经清理，派生配置失败不能吞掉原有过期提示；手动退出仍保留原错误语义。
@@ -1117,20 +1109,15 @@ export class OAuthService implements IOAuthService {
 
   async logoutAll(): Promise<void> {
     const providers = [...this.adapters.keys()];
-    const accountIdentities = await this.runSessionMutation(async () => {
+    await this.runSessionMutation(async () => {
       const snapshot = await this.repo.captureSessionSnapshot(providers);
-      const identities = new Map<OAuthProviderId, string | null>();
-      for (const provider of providers) {
-        identities.set(provider, this.repo.readLogoutIdentity(snapshot, provider));
-      }
       if (!(await this.repo.clearAll(snapshot, providers))) {
         throw new Error("登录会话已更新，请确认当前账号后重新退出");
       }
       this.oauthSessionGeneration += 1;
-      return identities;
     });
     await this.cancelPending();
-    await this.notifyProvidersLogout(providers, accountIdentities);
+    await Promise.all(providers.map((provider) => this.onProviderLogout?.(provider)));
   }
 
   async cancelPending(provider?: OAuthProviderId): Promise<void> {
@@ -1154,28 +1141,6 @@ export class OAuthService implements IOAuthService {
 
     clearTimeout(this.pendingState.timeout);
     this.pendingState = null;
-  }
-
-  private async notifyProviderLogout(
-    provider: OAuthProviderId,
-    accountIdentity?: string | null,
-  ): Promise<void> {
-    if (!this.onProviderLogout) {
-      return;
-    }
-
-    await this.onProviderLogout(provider, accountIdentity);
-  }
-
-  private async notifyProvidersLogout(
-    providers: readonly OAuthProviderId[],
-    accountIdentities: ReadonlyMap<OAuthProviderId, string | null>,
-  ): Promise<void> {
-    await Promise.all(
-      providers.map((provider) =>
-        this.notifyProviderLogout(provider, accountIdentities.get(provider)),
-      ),
-    );
   }
 
   private getAdapter(provider: OAuthProviderId): OAuthProviderAdapter {

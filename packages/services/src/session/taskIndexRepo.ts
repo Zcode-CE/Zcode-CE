@@ -20,11 +20,7 @@ import type {
   ZCodeTaskListWorkspaceScope,
 } from "#src/session/zcodeTaskListTypes.js";
 import { getTasksIndexDatabasePath } from "#src/paths.js";
-import {
-  isTasksStorageMigrated,
-  isTasksStoragePrepared,
-} from "#src/session/tasksDatabase/prepared.js";
-import { runTasksDatabaseMigrations } from "./tasksDatabase/migrations.js";
+import { prepareTasksRepository } from "#src/session/tasksDatabase/prepared.js";
 import {
   patchTask,
   syncTaskSnapshot,
@@ -114,13 +110,8 @@ export class TaskIndexRepo {
       // 多窗口 Host 共用 tasks-index；写事务和首次 schema 升级应短暂等待，而不是立即 SQLITE_BUSY。
       this.db.exec(`PRAGMA busy_timeout = ${this.startupBusyTimeoutMs}`);
       this.db.exec("PRAGMA foreign_keys = ON");
-      this.db.exec("PRAGMA journal_mode = WAL");
-      this.db.exec("PRAGMA synchronous = NORMAL");
     }
-    // Worker 已完成该路径的原始准备，业务连接不再重复全表修复。
-    if (isTasksStoragePrepared(path, this.db)) return;
-    if (!isTasksStorageMigrated(path, this.db)) runTasksDatabaseMigrations(this.db);
-    taskIndexTransaction(this.db, "write", repairTaskGrouping);
+    prepareTasksRepository(path, this.db, repairTaskGrouping);
   }
 
   private getDatabase(): DatabaseSyncInstance {
@@ -321,7 +312,9 @@ export class TaskIndexRepo {
 
   async initializeGroupedTaskAtTop(params: ZCodeGroupedTaskRef): Promise<boolean> {
     await this.ensureReady();
-    return initializeGroupedTaskAtTop(this.getDatabase(), params);
+    return taskIndexTransaction(this.getDatabase(), "write", (db) =>
+      initializeGroupedTaskAtTop(db, params),
+    );
   }
 
   async queryGroupedTaskView(

@@ -11,6 +11,8 @@ import {
   type ProviderFamilyConnectionSelectionSettings,
 } from "@zcode/shared";
 import { type BigModelTeamPlanBizContext } from "#src/bigmodel/teamPlanApiKey.js";
+import type { LocalCredentialService } from "#src/credential/credential.js";
+import { loadOAuthBusinessAccessToken } from "#src/oauth/repo/oauthCredentialRepo.js";
 import {
   fetchPersonalCodingPlanEntitlement,
   fetchTeamCodingPlanEntitlement,
@@ -48,13 +50,9 @@ function buildZaiSubscriptionListUrl(): string {
   return buildRuntimeZaiBusinessUrl(process.env, "/api/biz/subscription/list");
 }
 
-interface CodingPlanAvailabilityCredentialService {
-  load(key: string): Promise<string | null>;
-}
-
 interface CodingPlanAvailabilityContext {
   apiClient?: ApiClient;
-  credentialService?: CodingPlanAvailabilityCredentialService;
+  credentialService: Pick<LocalCredentialService, "load" | "loadMany">;
   providerFamilyConnectionSelections?: ProviderFamilyConnectionSelectionSettings;
 }
 
@@ -233,20 +231,9 @@ async function validateSelectedTeamPlanAvailability(
   }
   const { projectId } = selectedTeamContext;
   const oauthProvider = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
-  const token = (
-    await context.credentialService?.load(`oauth:${oauthProvider}:access_token`)
-  )?.trim();
-  if (!token) {
-    return { kind: "unavailable", reason: "coding_plan_not_connected" };
-  }
-  const zcodeJwtToken = (await context.credentialService?.load(ZCODE_JWT_TOKEN_KEY))?.trim();
-  // BigModel 旧版本可能把 zcodejwttoken 误写进 oauth access token；
-  // 但 Z.ai 的 business JWT 本身就是合法 Bearer token，不能套用这个 stale-token 防御。
-  if (family === "bigmodel" && zcodeJwtToken && token === zcodeJwtToken) {
-    return { kind: "unavailable", reason: "coding_plan_not_connected" };
-  }
-
   try {
+    const token = await loadOAuthBusinessAccessToken(context.credentialService, oauthProvider);
+    if (!token) return { kind: "unknown" };
     // zai 走 buildRuntimeZaiBusinessUrl（测试环境配置的 ZAI Business origin），
     // bigmodel 走 resolveBigModelApiOrigin。路径 /api/biz/customer/getCustomerInfo 两边同构。
     const host =
@@ -371,8 +358,8 @@ async function validateSubscriptionListAvailability(
   context: CodingPlanAvailabilityContext,
   url: string,
 ): Promise<CodingPlanAvailabilityResult> {
-  const authorization = normalizeApiKeyForHeader(provider.apiKey ?? "");
-  // Key 尚未准备好只能表示权益未知；不能用调用凭据的缺失证明未订阅。
+  // 项目令牌是不可拆分的请求材料。手填 Key 的两段匹配会截掉三段令牌的签名，导致误判无权益。
+  const authorization = provider.apiKey?.trim();
   if (!authorization) return { kind: "unknown" };
   try {
     const result = await fetchPersonalCodingPlanEntitlement({

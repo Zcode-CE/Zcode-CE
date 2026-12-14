@@ -62,7 +62,8 @@ function parseContainer(raw: Buffer): Record<string, unknown> | null {
 // identity 坏掉后不能再从它拼接 API key。只在独立确认的整组清理中识别已知的物理键。
 function isConnection(key: string): boolean {
   return (
-    /^account-provider:.+:identity$/.test(key) ||
+    /^account-provider:.+:(?:identity|auth-source)$/.test(key) ||
+    key.startsWith("project-key-location:v1:") ||
     /^account-provider:(?:coding-plan|start-plan|team):.+:account:[^:]+:api-key$/.test(key)
   );
 }

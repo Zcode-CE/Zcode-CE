@@ -1,4 +1,4 @@
-// Modified by ZCode: 自上游 zai-org/ZCode aac47556 (Apache-2.0) 增量并入(F9/F10/F5):platform/channels 新类型与通道的导出 splice 点。
+// Modified by ZCode: 选用 zai-org/ZCode (Apache-2.0) aac47556 平台通道、82a618d4 项目令牌的公开导出。
 export type {
   FileBinaryPreview,
   FileEntry,
@@ -30,6 +30,9 @@ export type {
 export type { WorkspacePurpose } from "./workspacePurpose.js";
 export { DEFAULT_LOCALE } from "./protocol.js";
 export { ZCODE_VERSION, ZCODE_COMMIT, ZCODE_BUILD_TIME } from "./version.js";
+export * from "./api-key-usage-scene.js";
+export * from "./project-access-token.js";
+export * from "./project-access-token-client.js";
 export type { HelloMessage, HelloAckMessage } from "./handshake.js";
 export type { ZCodeEnv, ZCodeProductFlavor } from "./env.js";
 export type { RemoteAssetInstallMode } from "./remoteAssetInstallMode.js";

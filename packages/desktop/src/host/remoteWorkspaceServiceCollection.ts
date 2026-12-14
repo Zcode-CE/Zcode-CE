@@ -45,13 +45,8 @@ import {
   createHostApiNetworkTransport,
   registerHostApiNetworkTransportForDispose,
   createOAuthService,
-  createOAuthProviderLogoutHandler,
-  createAccountProviderCredentialStore,
-  createAccountProviderCredentialService,
-  createAccountProviderRequestAuthService,
-  createAccountRequestAuthService,
-  resolveCurrentAccountAccess,
-  resolveAccountTeamPlanRuntimeApiKey,
+  createHostAccountRequestAuthService,
+  getAccountRequestAuthService,
   createSettingsSyncService,
   createUsageStatsService,
   createCodingPlanSubscriptionService,
@@ -63,12 +58,9 @@ import {
   OAuthCredentialRepo,
 } from "@zcode/services/node";
 import {
-  BIGMODEL_PROVIDER_ID,
   buildRuntimeZCodeApiUrl,
   DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
-  type ProviderFamilyDomain,
   type ZCodeSessionRuntimePreferencesResult,
-  ZAI_PROVIDER_ID,
 } from "@zcode/shared";
 import { assertLegacyRemoteWorkspaceRpcContract } from "./legacyRemoteWorkspaceRpcContract.js";
 import {
@@ -94,9 +86,8 @@ export function createRemoteWorkspaceServiceCollection(params: {
 }): ServiceCollection {
   assertLegacyRemoteWorkspaceRpcContract(params.connectionServices);
   const localSettingService = createSettingService();
-  const localCredentialService = createCredentialService();
-  const localAccountProviderCredentialStore = createAccountProviderCredentialStore({
-    credentialService: localCredentialService,
+  const localCredentialService = createCredentialService({
+    onDidMutate: (event): void => localAccountRequestAuthService.onCredentialMutation(event),
   });
   const hostApiNetworkTransport = createHostApiNetworkTransport(async () => {
     const settings = await localSettingService.get();
@@ -110,61 +101,25 @@ export function createRemoteWorkspaceServiceCollection(params: {
     fetchImpl: hostApiNetworkTransport.fetch,
   });
   const localBroadcastService = createBroadcastService(params.parentPort);
-  const localOAuthCredentialRepo = new OAuthCredentialRepo(localCredentialService);
-  const localAccountProviderCredentialService = createAccountProviderCredentialService({
-    credentialStore: localAccountProviderCredentialStore,
-    loadOAuthAccessToken(family) {
-      const providerId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
-      return localOAuthCredentialRepo.loadAccessToken(providerId);
-    },
-    // desktop-attached remote 只复用本机已解析或旧存储中的 Key；远端刷新仍由本机正式账号链负责。
-    resolveProviderApiKey: async () => null,
-  });
-  const readLocalAccountProviderSettings = async () => {
-    const settings = await localSettingService.get();
-    return {
-      providerFamilyDomain: settings.providerFamilyDomain ?? null,
-      selections: settings.providerFamilyConnectionSelections ?? {},
-    };
-  };
-  const loadLocalAccountIdentity = async (family: ProviderFamilyDomain) => {
-    const providerId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
-    return (await localOAuthCredentialRepo.loadUserProfile(providerId))?.id ?? null;
-  };
-  const localAccountRequestAuthService = createAccountRequestAuthService(
-    createAccountProviderRequestAuthService({
-      resolveCurrentAccountAccess: (access) =>
-        resolveCurrentAccountAccess({
-          access,
-          readSettings: readLocalAccountProviderSettings,
-          loadAccountIdentity: loadLocalAccountIdentity,
-        }),
-      loadOAuthTokenSet: (providerId) => localOAuthCredentialRepo.loadTokenSet(providerId),
-      async loadIndividualPlanApiKey(providerId, family) {
-        const oauthProviderId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
-        const accountIdentity = (await localOAuthCredentialRepo.loadUserProfile(oauthProviderId))
-          ?.id;
-        if (!accountIdentity) return null;
-        return localAccountProviderCredentialService.loadCodingPlanApiKey({
-          providerId,
-          family,
-          accountIdentity,
-        });
+  // 附加工作区只查询本机账号用量。窗口已有 Host 时复用同一换证缓存；
+  // 旧入口没有 source 时也必须真实换证，不能把历史 Key 当成成功登录的前提。
+  const localAccountRequestAuthService =
+    (params.sourceServices && getAccountRequestAuthService(params.sourceServices)) ??
+    createHostAccountRequestAuthService({
+      apiClient: localApiClient,
+      credentialService: localCredentialService,
+      oauthCredentialRepo: new OAuthCredentialRepo(localCredentialService),
+      async readSettings() {
+        const settings = await localSettingService.get();
+        return {
+          providerFamilyDomain: settings.providerFamilyDomain ?? null,
+          selections: settings.providerFamilyConnectionSelections ?? {},
+        };
       },
-      resolveTeamPlanApiKey: (access) =>
-        resolveAccountTeamPlanRuntimeApiKey({
-          apiClient: localApiClient,
-          credentialService: localCredentialService,
-          access,
-        }),
-    }),
-  );
+    });
   const localCodingPlanSubscriptionService = createCodingPlanSubscriptionService({
     apiClient: localApiClient,
     credentialService: localCredentialService,
-  });
-  const handleOAuthProviderLogout = createOAuthProviderLogoutHandler({
-    accountProviderCredentialStore: localAccountProviderCredentialStore,
   });
   const conversationShareClient = new ConversationShareHttpClient({
     // 远端 workspace 的分享也必须使用真实 API；本地 Mock 仅用于单测，不生成无法跨进程访问的链接。
@@ -319,7 +274,6 @@ export function createRemoteWorkspaceServiceCollection(params: {
       IOAuthService,
       createOAuthService(localCredentialService, {
         apiClient: localApiClient,
-        onProviderLogout: handleOAuthProviderLogout,
       }),
     )
     // Provider/Model 事实属于目标 Environment。远端 workspace 的选择和设置视图

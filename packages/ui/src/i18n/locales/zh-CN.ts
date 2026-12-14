@@ -93,6 +93,10 @@ const zhCN: Record<string, string> = {
     "数据库无法通过完整性检查。请保留数据和诊断信息，联系支持人员处理；不要删除数据库。",
   "startup.global.error.tasksIndexCorrupt":
     "任务索引 tasks-index.sqlite 可能已损坏。请复制诊断信息，退出所有实例并备份整个数据目录。不要删除索引，重建无法恢复置顶和分组。",
+  "startup.global.error.tasksIndexIncompatible":
+    "当前版本不支持任务索引 tasks-index.sqlite 的格式。请复制诊断信息，退出所有实例，备份整个数据目录后用兼容版本打开。不要删除索引或修改迁移记录。",
+  "startup.global.error.sessionIncompatible":
+    "当前版本不支持此会话库的格式。请退出所有实例，备份整个数据目录后用兼容版本打开。不要删除会话库或修改迁移记录。",
   "startup.global.error.checksum_mismatch":
     "数据库迁移记录与当前程序不匹配。请保留数据和诊断信息，联系支持人员处理。",
   "startup.global.error.schema_too_new":

@@ -13,14 +13,11 @@ import type {
 /** 仅供旧连接导入：只读 OAuth 用户信息，不依赖当前 Provider，也不申请团队 Key。退役旧版后删除。 */
 export function createLegacyTeamOrganizationResolver(dependencies: {
   apiClient: ApiClient;
-  loadOAuthTokenSet: (
-    family: ProviderFamilyDomain,
-  ) => Promise<{ accessToken: string; zcodeJwtToken?: string | null } | null>;
+  loadAccessToken: (family: ProviderFamilyDomain) => Promise<string | null>;
 }): (connection: LegacyTeamConnection) => Promise<string | null> {
   return async ({ family, projectId }) => {
-    const tokens = await dependencies.loadOAuthTokenSet(family);
-    const token = tokens?.accessToken.trim();
-    if (!token || (family === "bigmodel" && token === tokens?.zcodeJwtToken)) return null;
+    const token = await dependencies.loadAccessToken(family);
+    if (!token) return null;
     const origin =
       family === "zai"
         ? resolveZaiBusinessBaseUrl(process.env)
@@ -38,7 +35,7 @@ export function createLegacyTeamOrganizationResolver(dependencies: {
     const payload = (await response.json()) as RemoteEnvelope<RemoteCustomerInfo>;
     if (payload.code !== undefined && payload.code !== 0 && payload.code !== 200) return null;
     // 账号切换使旧查询失去权威，即使项目 ID 碰巧相同也不能把组织写给新账号。
-    if ((await dependencies.loadOAuthTokenSet(family))?.accessToken.trim() !== token) return null;
+    if ((await dependencies.loadAccessToken(family)) !== token) return null;
     const organizations = new Set(
       (payload.data?.organizations ?? [])
         .filter((org) => org.projects?.some((project) => project.projectId?.trim() === projectId))

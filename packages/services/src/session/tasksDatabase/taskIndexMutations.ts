@@ -56,6 +56,7 @@ export function syncTaskSnapshot(database: DatabaseSync, params: TaskSyncInput, 
   const incoming = params.meta;
   const titleOverridden = params.titleOverridden ?? existing?.title_overridden === 1;
   const deleted = params.deleted ?? existing?.deleted === 1;
+  const archived = params.archived ?? existing?.archived === 1;
   // 完成事件可能先于旧的 running 快照到达；不能在手机重放时改回运行中或把任务排回底部。
   const preserveTerminal =
     (current?.status === "completed" || current?.status === "error") &&
@@ -76,7 +77,7 @@ export function syncTaskSnapshot(database: DatabaseSync, params: TaskSyncInput, 
       unreadAt: incoming.unreadAt ?? current?.unreadAt,
     },
     pinned: params.pinned ?? existing?.pinned === 1,
-    archived: params.archived ?? existing?.archived === 1,
+    archived,
     deleted,
     titleOverridden,
     searchableText: params.searchableText,
@@ -84,9 +85,9 @@ export function syncTaskSnapshot(database: DatabaseSync, params: TaskSyncInput, 
   // 首次取得标记时入组；后续同步尊重用户手动拖出的结果。
   if (deleted) deleteTaskGroupingReferences(database, resolveWorkspaceKey(meta), meta.taskId);
   else if (meta.cronAutomationId && !current?.cronAutomationId)
-    ensureSystemGroup(database, meta, "cron");
+    ensureSystemGroup(database, meta, "cron", archived);
   else if (meta.offPeakTaskId && !current?.offPeakTaskId)
-    ensureSystemGroup(database, meta, "off-peak");
+    ensureSystemGroup(database, meta, "off-peak", archived);
   return {
     meta,
     initializedGroupedOrder: atTop && !deleted && initializeGroupedTaskAtTop(database, meta),

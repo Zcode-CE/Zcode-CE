@@ -52,17 +52,25 @@ async function captureSnapshot(
  */
 const LOGIN_SESSION_KEYS: readonly string[] = Object.values(SHARED_ZCODE_CREDENTIAL_KEYS);
 
-/** 会话版本值只要求与上一版不同：UUID 比时间戳可靠，同毫秒的两进程不会撞。 */
-export function createLoginSessionRevision(): string {
-  return randomUUID();
+interface StandaloneConnectionKeys {
+  readonly identityCredentialKey: string;
+  readonly sourceCredentialKey: string;
 }
 
 /** 授权尚未成功时没有删除旧登录的权限；坏键随可读值一起交给提交时的锁内复核。 */
 export async function captureLoginSessionSnapshot(
   credentialStore: Pick<SharedZCodeCredentialStore, "loadMany">,
   signal?: AbortSignal,
+  connection?: StandaloneConnectionKeys,
 ): Promise<CredentialSnapshot> {
-  return captureSnapshot(credentialStore, LOGIN_SESSION_KEYS, signal);
+  // 用户等浏览器授权时可能改用手工 Key；只比较 OAuth 会话会把刚选的来源切回去。
+  return captureSnapshot(
+    credentialStore,
+    connection
+      ? [...LOGIN_SESSION_KEYS, connection.identityCredentialKey, connection.sourceCredentialKey]
+      : LOGIN_SESSION_KEYS,
+    signal,
+  );
 }
 
 /** Host 读 zai 时按后端 data.user 原样解析，读 bigmodel 时要求归一化的 id/username/displayName。 */
@@ -95,6 +103,7 @@ export interface LoginSessionChange {
   readonly refreshToken?: string;
   readonly userInfoRaw: string;
   readonly zcodeJwtToken: string;
+  readonly connection?: StandaloneConnectionKeys & { readonly accountIdentity: string };
 }
 
 /**
@@ -107,7 +116,6 @@ export async function commitLoginSessionChange(
   credentialStore: Pick<SharedZCodeCredentialStore, "updateMany">,
   snapshot: CredentialSnapshot,
   change: LoginSessionChange,
-  sessionRevision = createLoginSessionRevision(),
 ): Promise<boolean> {
   const providerKeys = loginProviderKeys(change.providerId);
   const changes: Record<string, string | null> = {
@@ -115,16 +123,20 @@ export async function commitLoginSessionChange(
     [SHARED_ZCODE_CREDENTIAL_KEYS.zcodeJwtToken]: change.zcodeJwtToken,
     [providerKeys.accessToken]: change.accessToken,
     [providerKeys.userInfo]: change.userInfoRaw,
-    [SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision]: sessionRevision,
+    [SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision]: randomUUID(),
   };
+  if (change.connection) {
+    // 整组发布，避免先写登录、后写身份的窗口中将新业务凭据与旧账号的项目定位拼接。
+    changes[change.connection.identityCredentialKey] = change.connection.accountIdentity;
+    changes[change.connection.sourceCredentialKey] = "oauth";
+  }
   if (change.refreshToken) changes[providerKeys.refreshToken] = change.refreshToken;
   return await credentialStore.updateMany(changes, snapshot);
 }
 
-/** 账号连接凭据组的键（CLI 私有命名空间，与 OAuth 会话键分开提交）。 */
-export interface StandaloneAccountCredentialKeys {
+/** 手工连接独立提交，OAuth 登录不读取或覆盖该动态密钥。 */
+export interface StandaloneAccountCredentialKeys extends StandaloneConnectionKeys {
   readonly apiKeyCredentialKey: string;
-  readonly identityCredentialKey: string;
 }
 
 export interface StandaloneAccountCredentials extends StandaloneAccountCredentialKeys {
@@ -135,7 +147,7 @@ export interface StandaloneAccountCredentials extends StandaloneAccountCredentia
 /**
  * 账号连接凭据组的快照。
  *
- * 除本组两个键外，还要比较会话版本键：`account-provider:<provider>:identity` 决定运行时用
+ * 除身份、来源和手工 Key 外，还要比较会话版本键：`account-provider:<provider>:identity` 决定运行时用
  * 哪个账号的 API Key，而 Host 的 OAuth 登录会整体换掉当前账号（且不写这个键）。若不看版本
  * 键，CLI 的旧响应会把 identity 改回上一个账号 —— 这正是「CLI 覆盖 Host 新登录」的另一条路径。
  *
@@ -151,6 +163,7 @@ export async function captureStandaloneAccountSnapshot(
     credentialStore,
     [
       keys.identityCredentialKey,
+      keys.sourceCredentialKey,
       keys.apiKeyCredentialKey,
       SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision,
     ],
@@ -179,17 +192,11 @@ export async function commitStandaloneAccountCredentials(
   credentialStore: Pick<SharedZCodeCredentialStore, "updateMany">,
   snapshot: CredentialSnapshot,
   credentials: StandaloneAccountCredentials,
-  loginRevision?: string,
 ): Promise<boolean> {
-  // 账号快照取得前也可能发生换号：不能拿别人的新版本替本次旧登录背书。
-  if (
-    loginRevision !== undefined &&
-    snapshot.expected[SHARED_ZCODE_CREDENTIAL_KEYS.sessionRevision] !== loginRevision
-  )
-    return false;
   return await credentialStore.updateMany(
     {
       [credentials.identityCredentialKey]: credentials.accountIdentity,
+      [credentials.sourceCredentialKey]: "manual",
       [credentials.apiKeyCredentialKey]: credentials.apiKey,
     },
     snapshot,
