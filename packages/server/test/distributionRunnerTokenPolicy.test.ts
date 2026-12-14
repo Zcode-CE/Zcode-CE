@@ -40,7 +40,7 @@ async function createDistributionFixture(options: { withRuntimeFiles?: boolean }
     JSON.stringify({ name: "zcode-dist-runner-fixture", version: "0.0.0-test" }),
   );
   if (options.withRuntimeFiles) {
-    // 桩运行时文件：只要三份都在，runner 就会越过 assertRuntimeFiles 走到 spawn + 打印横幅。
+    // 文件齐全时才越过 assertRuntimeFiles，打印横幅并加载 HTTP 入口。
     await mkdir(join(directory, "server"), { recursive: true });
     await mkdir(join(directory, "web"), { recursive: true });
     await mkdir(join(directory, "agent"), { recursive: true });

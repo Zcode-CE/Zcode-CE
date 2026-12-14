@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
@@ -197,7 +196,7 @@ function createToken() {
   return randomBytes(24).toString("base64url");
 }
 
-// ── 进程编排：spawn 服务进程、转发输出、信号处理、退出码（本文件只留这一半）──────────────
+// ── Web 启动配置和进程生命周期 ────────────────────────────────────────────
 async function assertRuntimeFiles() {
   for (const file of [serverEntry, agentEntry, webRoot]) {
     await access(file).catch((cause) => {
@@ -258,40 +257,26 @@ async function serve(rawOptions) {
   const open = options.open ?? isLocalHost(options.host);
   const localUrl = formatUrl(options.host, port, token);
 
-  const child = spawn(process.execPath, [serverEntry], {
-    cwd: options.workspace,
-    env: {
-      ...process.env,
-      PORT: String(port),
-      ZCODE_AGENT_SERVER_ARGS_JSON: JSON.stringify([agentEntry, "app-server", "--stdio"]),
-      ZCODE_AGENT_SERVER_COMMAND: process.execPath,
-      ZCODE_SERVER_HOST: options.host,
-      ZCODE_SERVER_WORKSPACE: options.workspace,
-      ZCODE_WEB_STATIC_ROOT: webRoot,
-      // 显式关闭 token 时必须清空继承值，否则 --no-token 仍会开启后端鉴权。
-      ZCODE_SERVER_AUTH_TOKEN: token,
-      ...configEnv(options.passthrough),
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let shuttingDown = false;
-  child.on("error", (error) => {
-    console.error(`Unable to start Web server: ${error.message}`);
-    process.exit(1);
+  // Windows 强制结束启动器时不会转发信号；HTTP 必须由同一进程持有，不能遗留子进程占用端口。
+  // 浏览器仍使用启动时的环境，避免把服务专用配置传给外部程序。
+  const browserEnv = open ? { ...process.env } : undefined;
+  process.chdir(options.workspace);
+  process.argv = [process.execPath, serverEntry];
+  Object.assign(process.env, {
+    PORT: String(port),
+    ZCODE_AGENT_SERVER_ARGS_JSON: JSON.stringify([agentEntry, "app-server", "--stdio"]),
+    ZCODE_AGENT_SERVER_COMMAND: process.execPath,
+    ZCODE_SERVER_HOST: options.host,
+    ZCODE_SERVER_WORKSPACE: process.cwd(),
+    ZCODE_WEB_STATIC_ROOT: webRoot,
+    // 显式关闭 token 时必须清空继承值，否则 --no-token 仍会开启后端鉴权。
+    ZCODE_SERVER_AUTH_TOKEN: token,
+    ...configEnv(options.passthrough),
   });
 
-  child.stdout.on("data", (chunk) => process.stdout.write(chunk));
-  child.stderr.on("data", (chunk) => process.stderr.write(chunk));
-  child.on("exit", (code, signal) => {
-    if (shuttingDown) {
-      process.exit(0);
-    }
-    if (signal) {
-      process.exit(1);
-    }
-    process.exit(code ?? 0);
-  });
-
+  const shutdown = () => process.exit(0);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
   console.log("");
   console.log("ZCode Web is running");
   console.log(`Local:   ${localUrl}`);
@@ -304,19 +289,9 @@ async function serve(rawOptions) {
   console.log("");
 
   if (open) {
-    setTimeout(() => openBrowser(localUrl), 500);
+    setTimeout(() => openBrowser(localUrl, browserEnv), 500);
   }
 
-  const shutdown = () => {
-    if (shuttingDown) {
-      return;
-    }
-    shuttingDown = true;
-    child.kill("SIGTERM");
-    setTimeout(() => process.exit(0), 1500).unref();
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
   if (process.stdin.isTTY) {
     process.stdin.setRawMode?.(true);
     process.stdin.resume();
@@ -325,12 +300,9 @@ async function serve(rawOptions) {
         shutdown();
       }
     });
-    process.stdin.on("error", () => {
-      if (!shuttingDown) {
-        shutdown();
-      }
-    });
+    process.stdin.on("error", shutdown);
   }
+  await import(pathToFileURL(serverEntry).href);
 }
 
 try {

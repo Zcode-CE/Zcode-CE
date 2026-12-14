@@ -449,7 +449,7 @@ CLI 侧过去从不写这个字段，于是 `zcode -p "/workflow …"` 一直可
 | 独立发行包 | `pnpm build:zcode`（`scripts/build-zcode.mjs`）：组装 server 入口 + `agent/zcode.cjs` + `web/` 静态根；运行时 `zcode --web`（可选 `--host` / `--port` / `--workspace` / `--token` 或 `--no-token`）                                                                                  |
 | 安全默认值 | 默认只监听**回环 `127.0.0.1`**；**非回环监听必须带令牌**，否则拒绝启动（`packages/server/src/http.ts`、`packages/zcode-server-cli/src/server-core/http.ts` 同一判定口径）                                                                                                            |
 | 中继与遥测 | **不经任何中继**（浏览器直连你起的服务）、**不采集遥测**                                                                                                                                                                                                                             |
-| 解包级验证 | `scripts/zcode-distribution-smoke.mjs`：解包后在隔离环境跑 `--web`，验 `/` 壳、`/api/server-info`、WebSocket、优雅退出                                                                                                                                                               |
+| 解包级验证 | `scripts/zcode-distribution-smoke.mjs`：隔离验证 TUI、Web 页面、HTTP 和 WebSocket 鉴权、停止后端口复用及临时目录清理                                                                                                                                                                 |
 
 发行包与 npm 的发布条件、分发基址和验证方法见[无头服务](../operations/headless-server.md)。
 

@@ -6,7 +6,7 @@ import { networkInterfaces } from "node:os";
  * Web 模式的监听地址与端口编排（从 runner.mjs 按职责拆出，见 task-49）。
  *
  * 这里放的是「与进程编排无关」的那一半：默认地址/端口的**选择与回退**、URL 拼装、
- * 以及「用系统默认浏览器打开」。runner.mjs 只负责进程生命周期（spawn 服务、信号、退出码）。
+ * 以及「用系统默认浏览器打开」。runner.mjs 负责加载服务和处理退出信号。
  *
  * 拆分时保持行为与用户可见文案逐字节不变（包括 `端口 3030 已被占用…` 那条提示）。
  */
@@ -83,11 +83,12 @@ export function networkUrls(port, token) {
   return urls;
 }
 
-export function openBrowser(url) {
+export function openBrowser(url, env) {
   const command =
     process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
   const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
   const child = spawn(command, args, {
+    env,
     detached: true,
     stdio: "ignore",
   });

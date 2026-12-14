@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { promisify, stripVTControlCharacters } from "node:util";
+import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { extractTarGz } from "./tar-extract.mjs";
 
@@ -32,7 +32,8 @@ for (const key of ["PATH", "SystemRoot", "ComSpec", "TEMP", "TMP", "TMPDIR", "LA
   if (process.env[key]) env[key] = process.env[key];
 }
 let web;
-let terminal;
+let version;
+const webToken = randomBytes(32).toString("hex");
 try {
   // 固定解包权限；Node 实现在 Windows 不会把盘符当作远程归档。
   process.umask(0o022);
@@ -86,7 +87,10 @@ try {
   const versionOutput = (
     await exec(process.execPath, [runner, "--version"], { cwd: workspace, env })
   ).stdout.trim();
-  const [version, ...versionIdentityLines] = versionOutput.split("\n").map((line) => line.trim());
+  const [reportedVersion, ...versionIdentityLines] = versionOutput
+    .split("\n")
+    .map((line) => line.trim());
+  version = reportedVersion;
   assert.equal(
     version,
     packagedVersion,
@@ -137,7 +141,6 @@ try {
       assert.ok((await stat(native)).size > 0, `原生终端文件为空：${native}`);
     }
   }
-  const pty = require("node-pty");
   const runtimeCheck = join(root, "agent/check-tui.mjs");
   await writeFile(
     runtimeCheck,
@@ -146,102 +149,17 @@ try {
   const imported = await exec(process.execPath, [runtimeCheck], { cwd: workspace, env });
   assert.match(imported.stdout, /tui-runtime-ok/);
 
-  terminal = pty.spawn(process.execPath, [runner], { cwd: workspace, env, cols: 110, rows: 32 });
-  let screen = "";
-  let terminalExit;
-  terminal.onData((data) => {
-    screen += data;
-  });
-  const tuiExited = new Promise((done) =>
-    terminal.onExit((event) => {
-      terminalExit = event;
-      done(event);
-    }),
-  );
-  const diagnostic = () => stripVTControlCharacters(screen).replace(/\s+/g, " ").slice(-2000);
-  await until(
-    () => {
-      if (
-        terminalExit ||
-        /SQLite migration initialization failed|Cannot find (?:module|package)|ERR_MODULE_NOT_FOUND/.test(
-          screen,
-        )
-      ) {
-        throw new Error(`TUI 启动失败：${diagnostic()}`);
-      }
-      return /ZCode/.test(screen) && /(?:登录|\/login|输入提示词|Type a prompt)/i.test(screen);
-    },
-    "TUI initialized render",
-    diagnostic,
-  );
-  assert.ok((await stat(join(home, ".zcode/cli/db/db.sqlite"))).size > 0);
-  // 终端行规程可能截获按键。这里验收进程能被信号终止，不把它当作键盘退出测试。
-  process.kill(terminal.pid, "SIGTERM");
-  const tuiExit = await Promise.race([
-    tuiExited,
-    setTimeout(20_000).then(() => {
-      throw new Error("TUI did not exit after SIGTERM (可能挂死)");
-    }),
-  ]);
-  // Windows 的 TerminateProcess 不遵循 POSIX 的 128 + 信号号规则。
-  if (process.platform === "win32") {
-    assert.ok(
-      typeof tuiExit.exitCode === "number" || tuiExit.signal !== undefined,
-      `TUI 未被干净终止（exitCode=${String(tuiExit.exitCode)}, signal=${String(tuiExit.signal)}）\n${screen}`,
-    );
-    console.log(
-      "tui exit code: SKIPPED the POSIX 143 assertion on win32 —— 该平台无 128+signal 语义；" +
-        "「不挂死、无残留」仍由上面的超时与进程回收覆盖",
-    );
-  } else {
-    assert.equal(tuiExit.exitCode, 143, screen);
-  }
-  terminal = undefined;
-
-  let webOutput = "";
-  const webToken = randomBytes(32).toString("hex");
-  web = spawn(
+  // conpty.node 会一直锁到加载它的进程退出，不能在负责删除目录的进程里加载。
+  const tui = await exec(
     process.execPath,
-    [runner, "--web", "--workspace", workspace, "--no-open", "--token", webToken],
-    {
-      cwd: workspace,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    },
+    [join(import.meta.dirname, "zcode-distribution/smoke-tui.mjs"), runner],
+    { cwd: workspace, env, timeout: 45_000 },
   );
-  web.stdout.on("data", (data) => {
-    webOutput += data;
-  });
-  web.stderr.on("data", (data) => {
-    webOutput += data;
-  });
-  let base;
-  await until(
-    () => {
-      base = webOutput.match(/Local:\s+(http:\/\/127\.0\.0\.1:\d+\/)/)?.[1];
-      return Boolean(base);
-    },
-    "Web URL",
-    () => webOutput.replaceAll(webToken, "[redacted]"),
-  );
-  let info;
-  await until(
-    async () => {
-      try {
-        const response = await fetch(new URL("api/server-info?token=" + webToken, base), {
-          signal: AbortSignal.timeout(1000),
-        });
-        if (!response.ok) return false;
-        info = await response.json();
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    "Web readiness",
-    () => webOutput.replaceAll(webToken, "[redacted]"),
-  );
-  assert.equal(info.workspaces[0].path, workspace);
+  process.stdout.write(tui.stdout);
+
+  const base = await startWeb();
+  const { hostname, port } = new URL(base);
+  const { assertPortFree } = await import(pathToFileURL(join(binDir, "runner-web.mjs")).href);
   // 安全不变式 ①：无令牌 401、带令牌 200（面板壳本身仍可匿名取到，见下面的 `/` 200）
   const unauthenticated = await fetch(new URL("api/server-info", base));
   assert.equal(unauthenticated.status, 401, "server-info must be 401 without a token");
@@ -278,6 +196,15 @@ try {
     assert.deepEqual(webExit, [0, null]);
   }
   web = undefined;
+  await assertPortFree(hostname, Number(port));
+
+  // 不能只看启动器 exit：强杀不会转发信号，残留的 HTTP 进程会继续占用端口。
+  assert.equal(await startWeb(port), base);
+  const forcedExit = once(web, "exit", { signal: AbortSignal.timeout(20_000) });
+  assert.ok(web.kill("SIGKILL"));
+  await forcedExit;
+  web = undefined;
+  await assertPortFree(hostname, Number(port));
 
   // 安全不变式 ②：非回环 + 无令牌必须**拒绝启动**（退出码非 0 的数字），且日志给出可操作原因。
   // 真起服务而被超时杀掉时 exit code 是 null（signal）⇒ 下面的 typeof 断言会把这种情况判红，不会假通过。
@@ -297,33 +224,61 @@ try {
   );
   assert.match(refusal.output, /Refusing to start|拒绝启动/u);
   assert.match(refusal.output, /token|令牌/u);
-
-  console.log(
-    JSON.stringify({
-      version,
-      platform: process.platform,
-      arch: process.arch,
-      tui: "native import, isolated session DB, initialized render, SIGTERM exit passed",
-      web: "HTML, server-info, workspace, WebSocket, shutdown passed",
-      security: "401 without token, 200 with token, non-loopback without token refused",
-      isolated: true,
-    }),
-  );
 } finally {
-  terminal?.kill();
-  web?.kill();
-  // Windows 子进程退出后可能短暂持有原生模块，清理失败需报告路径，不覆盖首个错误。
-  try {
-    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  } catch (error) {
-    console.warn(
-      `[smoke] 临时目录清理失败（不影响本次判定）：${directory}\n        ${String(error)}`,
-    );
+  if (web && web.exitCode === null && web.signalCode === null) {
+    const exited = once(web, "exit", { signal: AbortSignal.timeout(20_000) });
+    web.kill("SIGKILL");
+    await exited;
   }
+  // 递归 rm 会在每层目录重新计算重试次数；必须先释放句柄，不能用嵌套重试等文件解锁。
+  await rm(directory, { recursive: true, force: true });
 }
 
-// Windows 的 ConPTY 句柄可能在子进程退出后仍留在事件循环中。
-process.exit(0);
+console.log(
+  JSON.stringify({
+    version,
+    platform: process.platform,
+    arch: process.arch,
+    tui: "native import, isolated session DB, initialized render, SIGTERM exit passed",
+    web: "HTML, server-info, workspace, WebSocket, shutdown and forced restart on the same port passed",
+    security: "401 without token, 200 with token, non-loopback without token refused",
+    isolated: true,
+    cleanup: "removed",
+  }),
+);
+
+async function startWeb(port) {
+  const args = [runner, "--web", "--workspace", workspace, "--no-open", "--token", webToken];
+  if (port) args.push("--port", port);
+  web = spawn(process.execPath, args, { cwd: workspace, env, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  const collect = (chunk) => {
+    output += chunk;
+  };
+  web.stdout.on("data", collect);
+  web.stderr.on("data", collect);
+  const diagnostic = () => output.replaceAll(webToken, "[redacted]");
+  let base;
+  await until(
+    async () => {
+      if (web.exitCode !== null || web.signalCode !== null) {
+        throw new Error(`Web exited before ready: ${diagnostic()}`);
+      }
+      base = output.match(/Local:\s+(http:\/\/127\.0\.0\.1:\d+\/)/)?.[1];
+      if (!base) return false;
+      const response = await fetch(new URL("api/server-info?token=" + webToken, base), {
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => undefined);
+      if (!response?.ok) return false;
+      const info = await response.json();
+      assert.equal(info.workspaces[0].path, workspace);
+      return true;
+    },
+    "Web readiness",
+    diagnostic,
+  );
+  return base;
+}
 
 /**
  * 断言文件权限位等于期望值，失败时给出「期望/实际 mode + 文件 + 为什么重要」。

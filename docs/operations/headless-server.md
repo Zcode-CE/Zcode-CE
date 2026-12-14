@@ -34,6 +34,8 @@ node bin/zcode.mjs --web --no-open --workspace "$PWD"
 
 默认监听 `127.0.0.1:3030`，端口占用时以启动日志为准。`--host` 和 `--port` 指定监听地址和端口；`--workspace` 指定工作区；`--open` 和 `--no-open` 控制是否打开本机浏览器。
 
+`zcode --web` 进程直接持有 HTTP 和 WebSocket 监听端口。前台按 Ctrl+C 停止；强制终止该进程也会释放监听端口，不应留下独立的 HTTP 服务。强制终止不保证未完成的任务已保存。启动配置、工作区、鉴权与令牌重载规则不变。
+
 使用访问令牌时，首次访问 `http://<host>:<port>/?token=<令牌>`，服务端校验后设置 Cookie。不要在截图、日志或共享命令中暴露链接。
 
 ## 4. 安全边界
@@ -103,7 +105,9 @@ VERSION="$(node -p "require('./package.json').version")"
 node scripts/zcode-distribution-smoke.mjs "dist/zcode/releases/$VERSION/zcode-$VERSION.tar.gz"
 ```
 
-指定精确版本，不用可能选中旧包的通配符。冒烟测试在临时主目录中启动，不继承宿主的 ZCode 配置、凭据和会话库。检查入口版本、技能文件、六个目标的终端载荷、当前平台的 TUI 首帧、临时会话库和 SIGTERM 退出。Web 部分检查页面、工作区、HTTP 与 WebSocket 的鉴权、关闭服务以及拒绝无令牌对外监听。
+指定精确版本，不用可能选中旧包的通配符。冒烟测试在临时主目录中启动，不继承宿主的 ZCode 配置、凭据和会话库。检查入口版本、技能文件和六个目标的终端载荷。独立进程加载随包终端，验证 TUI 首帧、临时会话库和 SIGTERM 退出。父进程等它释放原生模块后才能清理解包目录。
+
+Web 验收覆盖页面、工作区、HTTP 和 WebSocket 鉴权及拒绝无令牌对外监听。分别终止服务、在原端口重启并强制结束，验证原端口可重新绑定。进程未退出、端口仍被占用或临时目录未清理都算失败。全部检查和清理完成后才报告成功。
 
 部署后另从实际地址验证：`GET /` 返回 200；不带令牌的 `/api/server-info` 返回 401，带有效令牌时返回 200。确认浏览器能建立 WebSocket、执行终端操作并在重启后读回配置。发布到 CDN 见[上传与缓存](remote-assets-cdn.md)。
 
@@ -124,7 +128,7 @@ node scripts/zcode-distribution-smoke.mjs "dist/zcode/releases/$VERSION/zcode-$V
 
 ### 10.1 跨平台验证
 
-[三系统工作流](../../.github/workflows/cross-platform.yml) 每日或手动执行。它构建并解包无头包，不验证桌面安装器。Windows 没有 POSIX 执行位或相同的信号退出码，冒烟仍检查进程是否实际终止。浏览器内终端、远程设备和升级需要单独验证。
+[三系统工作流](../../.github/workflows/cross-platform.yml) 每日或手动构建并解包无头包。手动运行还会在 Windows 和两种 Mac 上执行[桌面包验收](ci.md#桌面包验收)。Windows 没有 POSIX 执行位或相同的信号退出码，仍须通过进程退出、端口复用和目录清理检查。浏览器内终端、远程设备和安装升级需要单独验证。
 
 ### 10.2 终端原生载荷
 
