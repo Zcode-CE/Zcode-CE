@@ -75,12 +75,12 @@ test("发布前拒绝其他源码版本和非 CE 标签", () => {
   }
 });
 
-test("macOS 两种架构各在对应 runner 上构建一次，保留 DMG 与升级 ZIP", () => {
+test("macOS 桌面只分发 Apple 芯片原生构建的 DMG 与 ZIP", () => {
   const mac = jobs.build.strategy.matrix.include.filter((entry) => entry.platform === "mac");
-  assert.deepEqual(mac.map(({ os, arch, artifact }) => `${os}/${arch}/${artifact}`).sort(), [
-    "macos-15-intel/x64/macos-x64",
-    "macos-15/arm64/macos-arm64",
-  ]);
+  assert.deepEqual(
+    mac.map(({ os, arch, artifact }) => `${os}/${arch}/${artifact}`),
+    ["macos-15/arm64/macos-arm64"],
+  );
   const paths = step(jobs.build, "Upload installers").with.path.trim().split("\n");
   for (const ext of ["dmg", "zip"]) assert.ok(paths.includes(`packages/desktop/dist/*.${ext}`));
 });

@@ -15,7 +15,8 @@ ZCode-CE 是 [ZCode](https://github.com/zai-org/ZCode) 的开源社区版。你�
 打开[最新稳定版](https://github.com/Zcode-CE/Zcode-CE/releases/latest)，在 Assets 中按系统和处理器选择安装包。无需安装 Node.js 或下载源码。试用预览版请在[全部版本](https://github.com/Zcode-CE/Zcode-CE/releases)中查找标有 **Pre-release** 的版本，先读升级说明。
 
 - Windows x64：运行 `.exe` 安装程序。安装包[未签名](docs/operations/code-signing-policy.md)；遇到 SmartScreen 提示时，先核实下载来源，再选「更多信息」→「仍要运行」。
-- macOS：Apple 芯片选 `darwin-arm64`，Intel 选 `darwin-x64`，下载 `.dmg` 或 `.zip`。应用采用临时签名，未经公证。首次打开若被 Gatekeeper 拦截，请核实来源后在「系统设置 → 隐私与安全性」中允许打开。更新需手动下载。
+- macOS（Apple 芯片）：下载 `darwin-arm64` 的 `.dmg` 或 `.zip`。应用采用临时签名，未经公证。首次打开若被 Gatekeeper 拦截，请核实来源后在「系统设置 → 隐私与安全性」中允许打开。更新需手动下载。
+  - Intel Mac：自 `4.2.0-ce.1.fix.1` 起不再提供新桌面包。可下载[最后一个 Intel 版本](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v4.2.0-ce.1)或尝试[从源码构建](docs/operations/ci.md#桌面包验收)，新版本不保证兼容。
 - Linux x64：选择 `.deb`、`.rpm` 或 `.pkg.tar.zst`，也可以给 `.AppImage` 添加执行权限（`chmod +x`）后直接运行。Arch 用户可从 AUR 安装 [zcode-ce-bin](https://aur.archlinux.org/packages/zcode-ce-bin)。
 
 社区稳定版、预览版和官方 ZCode 默认共用会话、凭据和设置。**不要让多个客户端同时写入同一份数据。** 首次启动新版本前先[完整备份](docs/operations/data-layout.md#备份)。升级数据库后，仅重装旧版可能无法回退。

@@ -8,6 +8,8 @@ ZCode-CE `4.2.0-ce.1.fix.1` 修复了登录后识别不到 Coding Plan、用过�
 - **升级后提示数据库由更新版本写入**：现在能识别官方 `3.17.1` 写入的任务分组记录，包括后来又用过 CE `3.17.2-ce.1` 的数据目录。保留任务分组、排序和置顶状态。遇到未知格式或校验失败仍会停止启动，以免写坏数据。
 - **无头 Web 服务**：结束 `zcode --web` 进程后可以在同一端口重新启动，Windows 强制结束进程也不会留下独立的 HTTP 服务。
 
+**macOS 下载变化**：从本版起，桌面安装包只提供 Apple 芯片版（`darwin-arm64`）。Intel Mac 可获取[上一版 `darwin-x64` 安装包](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v4.2.0-ce.1)，其中不含本次修复。连接到 Intel Mac 的远程工作区不受影响。
+
 ### 如何升级
 
 1. **退出桌面端、CLI 和后台服务，完整备份 `~/.zcode/`、自定义数据目录和另行指定的会话库，保留原凭据密钥。** 如果打不开应用，请从本页下载对应平台的安装包，直接覆盖安装。不要删除 `tasks-index.sqlite` 或修改迁移记录。
@@ -29,6 +31,8 @@ ZCode-CE `4.2.0-ce.1.fix.1` fixes Coding Plan detection after sign-in, startup f
 - **BigModel still showed “Disconnected” after sign-in.** BigModel and Z.AI Coding Plans now use short-lived project tokens for subscriptions, quota checks and model requests. Switching accounts invalidates the previous account’s token. Manually entered API keys remain separate.
 - **Startup reported that a newer version had written the database.** The app now recognizes task grouping records written by the official `3.17.1` release, including in data directories later used by CE `3.17.2-ce.1`. Task groups, ordering and pins are preserved. Startup still stops on unknown formats or failed integrity checks to protect your data.
 - **Headless Web server.** You can restart `zcode --web` on the same port after stopping it. Even forcibly ending the process on Windows no longer leaves a separate HTTP server running.
+
+**macOS downloads:** Starting with this release, desktop packages are available only for Apple silicon (`darwin-arm64`). The [last Intel Mac build](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v4.2.0-ce.1) does not include these fixes. Remote workspaces on Intel Macs are unaffected.
 
 ### How to upgrade
 

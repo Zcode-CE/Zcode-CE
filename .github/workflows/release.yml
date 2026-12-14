@@ -67,10 +67,6 @@ jobs:
             platform: win
             arch: x64
             artifact: windows
-          - os: macos-15-intel
-            platform: mac
-            arch: x64
-            artifact: macos-x64
           - os: macos-15
             platform: mac
             arch: arm64

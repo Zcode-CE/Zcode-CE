@@ -26,6 +26,14 @@ test("cross-platform.yml 覆盖 Linux / macOS / Windows 三个 OS", () => {
   }
 });
 
+test("手动桌面验收只在 Windows x64 和 Apple 芯片的原生 runner 上执行", () => {
+  const targets = workflow.jobs.desktop.strategy.matrix.include;
+  assert.deepEqual(targets.map(({ os, platform, arch }) => `${os}/${platform}/${arch}`).sort(), [
+    "macos-15/mac/arm64",
+    "windows-latest/win/x64",
+  ]);
+});
+
 test("一个 OS 失败不得连坐取消另外两个（fail-fast: false）", () => {
   assert.equal(
     job.strategy?.["fail-fast"],

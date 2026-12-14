@@ -128,7 +128,7 @@ Web 验收覆盖页面、工作区、HTTP 和 WebSocket 鉴权及拒绝无令牌
 
 ### 10.1 跨平台验证
 
-[三系统工作流](../../.github/workflows/cross-platform.yml) 每日或手动构建并解包无头包。手动运行还会在 Windows 和两种 Mac 上执行[桌面包验收](ci.md#桌面包验收)。Windows 没有 POSIX 执行位或相同的信号退出码，仍须通过进程退出、端口复用和目录清理检查。浏览器内终端、远程设备和安装升级需要单独验证。
+[三系统工作流](../../.github/workflows/cross-platform.yml) 每日或手动构建并解包无头包。手动运行还会在 Windows x64 和 macOS arm64 上执行[桌面包验收](ci.md#桌面包验收)。Windows 没有 POSIX 执行位或相同的信号退出码，仍须通过进程退出、端口复用和目录清理检查。浏览器内终端、远程设备和安装升级需要单独验证。
 
 ### 10.2 终端原生载荷
 

@@ -26,20 +26,22 @@ pnpm bundle:desktop --os linux --arch x64 --publish never
 打包检查按目标而非宿主选择二进制：
 
 - 搜索工具先核对归档 SHA-256，解包后检查文件格式和 CPU。Windows ZIP 不依赖 PowerShell 的解压重载；可在 Linux 校验 PE，但不能代替 Windows 执行。
-- 桌面包须包含目标架构的 `node-pty`。macOS 在最后一次重打包后、签名前将 `pty.node` 同目录下的 `spawn-helper` 设为 `0755`；缺失或无法设置权限时构建失败。Intel 和 Apple Silicon 分别用包内终端验证输入、输出与退出。
+- 桌面包须包含目标架构的 `node-pty`。macOS 在最后一次重打包后、签名前将 `pty.node` 同目录下的 `spawn-helper` 设为 `0755`；缺失或无法设置权限时构建失败。Apple 芯片的原生验收须通过包内终端的输入、输出与退出检查。
 - keyring 的裁剪范围由主包声明的可选依赖决定，包括不在桌面目标列表中的 musl 变体。应用和 Agent 只带目标平台变体；发现混入或缺失时打包失败。
 
 ## 桌面包验收
 
-在**一次性系统账户**和图形会话中运行。应用启动时会向系统注册 `zcode://`；改主目录不能隔离全部系统设置。Windows x64、macOS Intel 和 Apple Silicon 分别在本机架构上构建和验收，不用跨平台解包或转译结果代替。
+在**一次性系统账户**和图形会话中运行。应用启动时会向系统注册 `zcode://`；改主目录不能隔离全部系统设置。Windows x64 和 macOS arm64 分别在本机架构上构建和验收，不用跨平台解包或转译结果代替。
 
 ```sh
 # 与打包时使用相同的 ZCODE_ENV、ZCODE_PREVIEW_IDENTITY 和输出目录。
-# 示例为 macOS Intel；Apple Silicon 用 mac arm64，Windows 用 win x64。
+# 示例为 Apple 芯片；Windows 用 --os win --arch x64。
 export ZCODE_ENV=production
-pnpm bundle:desktop --os mac --arch x64 --publish never
-node packages/desktop/scripts/packaged-smoke.mjs --os mac --arch x64 --isolated-account
+pnpm bundle:desktop --os mac --arch arm64 --publish never
+node packages/desktop/scripts/packaged-smoke.mjs --os mac --arch arm64 --isolated-account
 ```
+
+Intel Mac 可在本机将上述命令的 `--arch arm64` 改为 `--arch x64` 尝试源码构建和验收。该目标不在[发行范围](release.md#发布一个版本需要哪些产物)内，不由 CI 验证。
 
 GitHub 托管 runner 使用其临时账户。macOS 托管任务为凭据探测创建并解锁一次性用户钥匙串，测试结束后删除。其他环境须明确指定 `--isolated-account`，使用已解锁系统凭据库的一次性账户，不在日常账户执行。按下列顺序验收 electron-builder 的解包目录：
 
@@ -76,4 +78,4 @@ Linux 发布任务只执行启动门 `node scripts/desktop-startup-smoke.mjs --a
 
 [跨平台工作流](../../.github/workflows/cross-platform.yml) 每日 03:23 UTC 或手动触发。Windows、macOS、Linux 分别构建无头 tarball，从解包后的真实入口执行 smoke。占位基址只适用于本地验证和不带安装站点的包。范围和限制见[无头服务](headless-server.md)。
 
-手动运行还会在 `windows-latest`、`macos-15-intel` 和 `macos-15` 分别构建并验收 Windows x64、macOS x64 和 macOS arm64 桌面包。按同一提交逐项核对结果，定时任务的成功不能证明桌面版通过。此工作流不发布。
+手动运行还会在 `windows-latest` 和 `macos-15` 分别构建并验收 Windows x64 和 macOS arm64 桌面包。按同一提交逐项核对结果，定时任务的成功不能证明桌面版通过。此工作流不发布。

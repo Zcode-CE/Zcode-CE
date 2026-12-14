@@ -14,10 +14,12 @@
 
 ## 发布一个版本需要哪些产物
 
-- 桌面安装包：按 [release.yml](../../.github/workflows/release.yml) 的平台矩阵构建，包含对应平台的更新清单、校验文件和必要的增量更新文件。任一目标失败都不能用残缺的矩阵发布。
+- 桌面安装包：[release.yml](../../.github/workflows/release.yml) 负责 Windows x64、Linux x64 和 macOS Apple 芯片（arm64）的构建和验收，包含对应平台的更新清单、校验文件和必要的增量更新文件。任一目标失败都不能用残缺的矩阵发布。macOS 的 `.dmg`、`.zip` 和 `latest-mac.yml` 必须对应 `darwin-arm64`。
 - [发布说明](../../release-notes.md)：中文在前、英文在后。写变化、升级条件和已知限制，不列内部任务号或提交清单。说明对用户可用的能力，标明没有实际验证的平台。
 - [无头分发包](headless-server.md)：npm 包名 `zcode-ce`，发布到 `next`。仅配置 `ZCODE_DIST_BASE_URL` 时才分发含安装站点地址的产物。Docker 镜像由用户本地构建。
 - [远端资源](remote-assets-cdn.md)：校验过的资源作为工作流产物保存；发布到对象存储需单独选择。客户端的 `ZCODE_REMOTE_ASSET_CDN_BASE_URL` 和 `ZCODE_CDN_BASE_URL` 都指向可直接读取资源的发布根。
+
+从 `4.2.0-ce.1.fix.1` 起不再发布 Intel Mac 桌面安装包，也不安排 Intel Mac 原生 CI 验收。保留[历史安装包](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v4.2.0-ce.1)和[本地源码构建入口](ci.md#桌面包验收)，不保证新版本能在 Intel Mac 上运行。此策略不改变 macOS x64 远端资源和无头包的终端载荷。
 
 ## 发布一个版本
 
