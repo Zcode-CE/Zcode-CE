@@ -23,7 +23,7 @@
 - 本项目的 GitHub Releases 安装包通过 `ZCODE_CDN_BASE_URL` 指向社区 CDN `https://cdn.wsdaxl.tech`。安装包不含远端运行时，首次连接需要发布根提供与客户端**完全同版本**的清单和组件。
 - 从源码构建且没有配置发布根时，客户端使用官方 CDN `https://cdn-zcode.z.ai`。CE 版本请按 §3 指向提供对应资产的发布根。
 
-**社区 CDN 核对（2026-12-13）**：[稳定版 `4.2.0-ce.1`](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v4.2.0-ce.1) 的[发布清单](https://cdn.wsdaxl.tech/4.2.0-ce.1/publish.json)覆盖 Linux 和 macOS 的 x64、arm64。四份平台清单的版本、架构和挂载位置匹配。Linux 每个架构 7 个组件，macOS 每个架构 5 个；24 个文件下载后的大小和 SHA-256 均与清单一致。发布客户端前仍需[单独发布同版本组件](../operations/remote-assets-cdn.md#12-用-github-actions-手动发布)。
+**社区 CDN 核对（2026-12-15，UTC+8）**：[稳定版 `4.2.0-ce.1.fix.1`](https://github.com/Zcode-CE/Zcode-CE/releases/tag/v4.2.0-ce.1.fix.1) 的[发布清单](https://cdn.wsdaxl.tech/4.2.0-ce.1.fix.1/publish.json)覆盖 Linux 和 macOS 的 x64、arm64。Intel Mac 可作为远端目标，不依赖 Intel 桌面安装包。四份平台清单的版本、架构和挂载位置匹配。Linux 每个架构 7 个组件，macOS 每个架构 5 个；24 个文件下载后的大小和 SHA-256 均与清单一致。发布客户端前仍需[单独发布同版本组件](../operations/remote-assets-cdn.md#12-用-github-actions-手动发布)。
 
 社区 CDN 是本项目自建的对象存储 + 自定义域名：**不中继请求**（客户端直连该域名，我们不转发你的流量），
 **不采集遥测**；资产请求只带 HTTP 客户端默认头，不带设备标识、账号或 Cookie。
